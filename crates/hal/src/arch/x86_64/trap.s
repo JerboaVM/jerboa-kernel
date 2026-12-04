@@ -115,10 +115,20 @@ jk_iret_to_user:
     addq    $16, %rsp
     iretq
 
-# fn jk_return_to_user(frame: *const TrapFrame) -> !
-.global jk_return_to_user
-jk_return_to_user:
-    movq    %rdi, %rsp
+# fn jk_enter_user(frame: *const TrapFrame, stack_top: usize) -> !
+# Copies the frame to the top of the kernel stack and returns to user mode
+# through it. The copy is done here, on registers alone and from the last
+# word down: the frame may itself be on this stack, and the destination
+# covers the stack frames of whoever called.
+.global jk_enter_user
+jk_enter_user:
+    leaq    -176(%rsi), %rdx
+    movq    $22, %rcx
+1:  movq    -8(%rdi,%rcx,8), %rax
+    movq    %rax, -8(%rdx,%rcx,8)
+    decq    %rcx
+    jnz     1b
+    movq    %rdx, %rsp
     jmp     jk_iret_to_user
 
 # fn jk_switch_stacks(prev_sp: *mut usize, next_sp: usize)

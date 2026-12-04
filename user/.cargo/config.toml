@@ -1,0 +1,14 @@
+# Link with the LLD that ships with Rust and the C runtime that ships with
+# the musl targets, so no cross toolchain is needed on the host.
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = ["-Clink-self-contained=yes", "-Ctarget-feature=+crt-static"]
+
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = ["-Clink-self-contained=yes", "-Ctarget-feature=+crt-static"]
+
+# hello-raw has no C library at all, so it is built for the bare-metal
+# targets: a static ELF with nothing linked in but the program itself.
+[target.x86_64-unknown-none]
+rustflags = ["-Crelocation-model=static"]

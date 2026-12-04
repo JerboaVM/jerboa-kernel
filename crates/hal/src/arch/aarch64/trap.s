@@ -141,11 +141,20 @@ bad_trap:
     bl      jk_hal_bad_trap
 1:  b       1b
 
-// fn jk_return_to_user(frame: *const TrapFrame) -> !
-// `frame` is at the top of the running thread's kernel stack.
-.global jk_return_to_user
-jk_return_to_user:
-    mov     sp, x0
+// fn jk_enter_user(frame: *const TrapFrame, stack_top: usize) -> !
+// Copies the frame to the top of the kernel stack and returns to user mode
+// through it. The copy is done here, on registers alone and from the last
+// word down: the frame may itself be on this stack, and the destination
+// covers the stack frames of whoever called.
+.global jk_enter_user
+jk_enter_user:
+    sub     x2, x1, #272
+    mov     x3, #272
+1:  sub     x3, x3, #8
+    ldr     x4, [x0, x3]
+    str     x4, [x2, x3]
+    cbnz    x3, 1b
+    mov     sp, x2
     RESTORE_REGS 0
 
 // fn jk_switch_stacks(prev_sp: *mut usize, next_sp: usize)

@@ -308,7 +308,8 @@ extern "C" fn jk_hal_start(start_info: u64) -> ! {
         .then(|| unsafe { phys_bytes(modlist, 32) })
         .flatten()
         .map(|m| (PhysAddr(le64(m, 0)), le64(m, 8) as usize))
-        .filter(|&(_, len)| len > 0);
+        .filter(|&(_, len)| len > 0)
+        .or_else(|| boot::payload_from_cmdline(cmdline, &ram));
 
     let boot_apic_id = apic::init_cpu();
     let cpus = find_cpus(if rsdp != 0 { rsdp } else { scan_for_rsdp() }, boot_apic_id);

@@ -1,0 +1,145 @@
+//! The test suite: programs booted under QEMU and judged by what a user
+//! would see, their console output and exit status.
+
+use std::time::Duration;
+
+use crate::qemu::Vm;
+use crate::symbols::Symbols;
+use crate::{Arch, Options, build_kernel, build_program};
+
+struct Test {
+    name: &'static str,
+    program: &'static str,
+    /// Kernel options.
+    append: &'static str,
+    /// Arguments after the program's name.
+    args: &'static [&'static str],
+    smp: u32,
+    exit: i32,
+    /// Lines the console must contain, in this order.
+    expect: &'static [&'static str],
+}
+
+const TESTS: &[Test] = &[
+    Test {
+        name: "raw-hello",
+        program: "hello-raw",
+        append: "",
+        args: &["one", "two"],
+        smp: 4,
+        exit: 14,
+        expect: &["Hello from user mode (raw system calls)", "arg: hello-raw", "arg: one", "arg: two", "raw: ok"],
+    },
+    Test {
+        name: "raw-hello-one-cpu",
+        program: "hello-raw",
+        append: "",
+        args: &[],
+        smp: 1,
+        exit: 0,
+        expect: &["1 of 1 CPUs online", "raw: ok"],
+    },
+    Test {
+        name: "std-hello",
+        program: "hello-std",
+        append: "env.GREETING=hola",
+        args: &["one"],
+        smp: 4,
+        exit: 1,
+        expect: &[
+            "4 of 4 CPUs online",
+            "Hello from user mode (Rust std on musl)",
+            "arg 0: hello-std",
+            "arg 1: one",
+            "env GREETING=hola",
+            "heap: 4096 pages touched, checksum 522240, 10000 entries",
+            "float: 671.462947",
+            "std: ok",
+        ],
+    },
+    Test {
+        name: "glibc-hello",
+        program: "hello-glibc",
+        append: "env.GREETING=hola",
+        args: &["one", "two"],
+        smp: 2,
+        exit: 2,
+        expect: &["Hello from user mode (C on glibc)", "arg 1: one", "arg 2: two", "GREETING=hola", "glibc: ok"],
+    },
+    // A program that faults must end as it would on Linux, 128 + SIGSEGV,
+    // and take the VM down with it instead of hanging.
+    Test {
+        name: "raw-fault",
+        program: "hello-raw",
+        append: "",
+        args: &["--fault"],
+        smp: 2,
+        exit: 139,
+        expect: &["fatal Page"],
+    },
+    // A kernel panic must say where it happened, dump the kernel's state
+    // and stop the VM with a failure instead of hanging.
+    Test {
+        name: "kernel-panic",
+        program: "hello-raw",
+        append: "selftest=panic",
+        args: &[],
+        smp: 4,
+        exit: 255,
+        expect: &["KERNEL PANIC on cpu 0", "self-test: panic requested", "  at 0x", "jk: exit 255"],
+    },
+];
+
+/// Whether `expect` appears in `console` in order, each on a line of its own
+/// or inside one (kernel lines carry a time stamp).
+fn missing<'a>(console: &[String], expect: &[&'a str]) -> Option<&'a str> {
+    let mut lines = console.iter();
+    expect.iter().find(|want| !lines.any(|l| l.contains(**want))).copied()
+}
+
+pub fn run(o: &Options) -> Result<u8, String> {
+    let (mut passed, mut failed, mut skipped) = (0, 0, 0);
+    for &arch in &o.archs {
+        let kernel = build_kernel(arch, o.release)?;
+        // Emulated x86_64 on an ARM64 host is an order of magnitude slower.
+        let timeout = Duration::from_secs(if arch == Arch::host() { 30 } else { 120 });
+        for t in TESTS.iter().filter(|t| o.filter.as_ref().is_none_or(|f| t.name.contains(f.as_str()))) {
+            let label = format!("{:8} {}", arch.name(), t.name);
+            let Some(payload) = build_program(arch, t.program)? else {
+                println!("SKIP  {label}: no {}-linux-gnu-gcc to build it", arch.name());
+                skipped += 1;
+                continue;
+            };
+            let mut argv = vec![t.program.to_string()];
+            argv.extend(t.args.iter().map(|a| a.to_string()));
+            let vm = Vm { arch, kernel: &kernel, payload: &payload, smp: t.smp, mem_mib: 256, append: t.append, args: &argv, gdb: false };
+            let out = vm.boot(Some(timeout), |_| {})?;
+            let problem = if out.timed_out {
+                Some(format!("no exit after {} s", timeout.as_secs()))
+            } else if out.guest_exit != Some(t.exit) {
+                Some(format!("exit status {:?}, expected {}", out.guest_exit, t.exit))
+            } else if arch == Arch::X86_64 && out.qemu_exit != Some(((t.exit & 0x7f) << 1) | 1) {
+                // isa-debug-exit: QEMU exits with (value << 1) | 1.
+                Some(format!("QEMU exit status {:?} does not carry the guest's {}", out.qemu_exit, t.exit))
+            } else {
+                missing(&out.console, t.expect).map(|want| format!("console lacks {want:?}"))
+            };
+            match problem {
+                None => {
+                    println!("PASS  {label}  ({:.2} s)", out.elapsed.as_secs_f64());
+                    passed += 1;
+                }
+                Some(why) => {
+                    println!("FAIL  {label}: {why}");
+                    let symbols = Symbols::load(&kernel).ok();
+                    for line in &out.console {
+                        println!("    | {}", symbols.as_ref().map_or(line.clone(), |s| s.annotate(line)));
+                    }
+                    failed += 1;
+                }
+            }
+        }
+    }
+    println!("{passed} passed, {failed} failed, {skipped} skipped");
+    Ok(if failed == 0 { 0 } else { 1 })
+}

@@ -43,6 +43,16 @@ pub fn write(pa: PhysAddr, off: usize, buf: &[u8]) {
     unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), pa.as_ptr::<u8>().add(off), buf.len()) };
 }
 
+/// Copies `len` bytes of the boot payload at `src` into the frame at `off`.
+/// `src..src + len` must lie inside the payload.
+pub fn write_from_phys(pa: PhysAddr, off: usize, src: PhysAddr, len: usize) {
+    check(pa, off, len);
+    // SAFETY: the destination range is inside one owned frame; the source is
+    // the boot payload, which is in the direct map and never a frame of the
+    // allocator, so the two cannot overlap.
+    unsafe { core::ptr::copy_nonoverlapping(src.as_ptr::<u8>(), pa.as_ptr::<u8>().add(off), len) };
+}
+
 /// Reads bytes from physical memory that is not a frame of the allocator:
 /// the boot payload. `pa..pa + buf.len()` must lie inside RAM.
 pub fn read_phys(pa: PhysAddr, buf: &mut [u8]) {

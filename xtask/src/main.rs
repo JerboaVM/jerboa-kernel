@@ -1,1 +1,258 @@
-fn main() {}
+//! `cargo xtask`: builds the kernel and its test programs, runs them under
+//! QEMU and checks what they print.
+//!
+//! QEMU is the reference hardware until the Jerboa VMM boots guests. The
+//! machines started here are the ones of the VMM contract (`../contract`):
+//! `virt` with GICv3 on ARM64, `q35` booted through PVH on x86_64.
+
+mod qemu;
+mod suite;
+mod symbols;
+mod syscalls;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+/// A guest architecture.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Arch {
+    Aarch64,
+    X86_64,
+}
+
+impl Arch {
+    pub const ALL: [Arch; 2] = [Arch::Aarch64, Arch::X86_64];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Arch::Aarch64 => "aarch64",
+            Arch::X86_64 => "x86_64",
+        }
+    }
+
+    fn parse(s: &str) -> Result<Vec<Arch>, String> {
+        match s {
+            "aarch64" | "arm64" => Ok(vec![Arch::Aarch64]),
+            "x86_64" | "amd64" => Ok(vec![Arch::X86_64]),
+            "all" => Ok(Arch::ALL.to_vec()),
+            _ => Err(format!("unknown architecture {s:?}: aarch64, x86_64 or all")),
+        }
+    }
+
+    /// The architecture of the machine running this command.
+    pub fn host() -> Arch {
+        if cfg!(target_arch = "x86_64") { Arch::X86_64 } else { Arch::Aarch64 }
+    }
+
+    /// The target the kernel is built for.
+    pub fn kernel_target(self) -> &'static str {
+        match self {
+            Arch::Aarch64 => "aarch64-unknown-none-softfloat",
+            Arch::X86_64 => "x86_64-unknown-none",
+        }
+    }
+}
+
+/// How a test program is built.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// Rust without a C library, raw system calls.
+    Raw,
+    /// Rust `std` on musl, statically linked.
+    Musl,
+    /// C on glibc, statically linked, from `user/c/NAME.c`. Built only
+    /// when the cross compiler is installed.
+    Glibc,
+}
+
+/// The test programs of `user/`.
+pub const PROGRAMS: &[(&str, Kind)] = &[("hello-raw", Kind::Raw), ("hello-std", Kind::Musl), ("hello-glibc", Kind::Glibc)];
+
+pub struct Options {
+    pub archs: Vec<Arch>,
+    pub release: bool,
+    pub smp: u32,
+    pub mem_mib: u32,
+    pub gdb: bool,
+    pub append: String,
+    pub filter: Option<String>,
+    pub check: bool,
+    pub timeout_secs: u64,
+    pub rest: Vec<String>,
+}
+
+pub fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("xtask is inside the workspace").to_path_buf()
+}
+
+/// The directory of LLVM tools that comes with the toolchain.
+pub fn llvm_tool(name: &str) -> Result<PathBuf, String> {
+    let out = Command::new("rustc").arg("--print").arg("sysroot").output().map_err(|e| format!("rustc: {e}"))?;
+    let sysroot = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    let rustlib = sysroot.join("lib/rustlib");
+    for entry in std::fs::read_dir(&rustlib).map_err(|e| format!("{}: {e}", rustlib.display()))?.flatten() {
+        let tool = entry.path().join("bin").join(name);
+        if tool.exists() {
+            return Ok(tool);
+        }
+    }
+    Err(format!("{name} not found: install it with `rustup component add llvm-tools`"))
+}
+
+fn profile(release: bool) -> &'static str {
+    if release { "release" } else { "debug" }
+}
+
+pub fn kernel_path(arch: Arch, release: bool) -> PathBuf {
+    root().join("target").join(arch.kernel_target()).join(profile(release)).join("jkernel")
+}
+
+fn run(cmd: &mut Command) -> Result<(), String> {
+    let status = cmd.status().map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
+    if status.success() { Ok(()) } else { Err(format!("{:?} failed: {status}", cmd.get_program())) }
+}
+
+fn cargo(dir: &Path) -> Command {
+    let mut c = Command::new("cargo");
+    // The flags cargo set for building xtask itself must not reach a build
+    // for another target.
+    c.current_dir(dir).env_remove("RUSTFLAGS").env_remove("CARGO_ENCODED_RUSTFLAGS");
+    c
+}
+
+pub fn build_kernel(arch: Arch, release: bool) -> Result<PathBuf, String> {
+    let mut c = cargo(&root());
+    c.args(["build", "-p", "jk-image", "--target", arch.kernel_target()]);
+    if release {
+        c.arg("--release");
+    }
+    run(&mut c)?;
+    Ok(kernel_path(arch, release))
+}
+
+/// The C cross compiler for static glibc programs, if it is installed.
+fn glibc_cc(arch: Arch) -> Option<String> {
+    let cc = format!("{}-linux-gnu-gcc", arch.name());
+    Command::new(&cc).arg("--version").output().ok().filter(|o| o.status.success()).map(|_| cc)
+}
+
+/// Builds a test program and returns its path, or `None` when the tool it
+/// needs is not installed.
+pub fn build_program(arch: Arch, name: &str) -> Result<Option<PathBuf>, String> {
+    let user = root().join("user");
+    let kind = PROGRAMS.iter().find(|(n, _)| *n == name).map(|(_, k)| *k).ok_or_else(|| {
+        let names: Vec<&str> = PROGRAMS.iter().map(|(n, _)| *n).collect();
+        format!("unknown program {name:?}: one of {}", names.join(", "))
+    })?;
+    let target = match kind {
+        Kind::Raw => arch.kernel_target().to_string(),
+        Kind::Musl => format!("{}-unknown-linux-musl", arch.name()),
+        Kind::Glibc => {
+            let Some(cc) = glibc_cc(arch) else { return Ok(None) };
+            let dir = user.join("target").join(format!("{}-linux-gnu", arch.name()));
+            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            let out = dir.join(name);
+            run(Command::new(cc).args(["-static", "-O1", "-Wall", "-Werror", "-pthread", "-o"]).arg(&out).arg(user.join("c").join(format!("{name}.c"))))?;
+            return Ok(Some(out));
+        }
+    };
+    run(cargo(&user).args(["build", "-p", name, "--target", &target]))?;
+    Ok(Some(user.join("target").join(target).join("debug").join(name)))
+}
+
+fn parse(args: &[String]) -> Result<Options, String> {
+    let mut o = Options {
+        archs: vec![Arch::host()],
+        release: false,
+        smp: 4,
+        mem_mib: 256,
+        gdb: false,
+        append: String::new(),
+        filter: None,
+        check: false,
+        timeout_secs: 0,
+        rest: Vec::new(),
+    };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut value = |name: &str| it.next().cloned().ok_or_else(|| format!("{name} needs a value"));
+        match a.as_str() {
+            "--arch" => o.archs = Arch::parse(&value("--arch")?)?,
+            "--release" => o.release = true,
+            "--smp" => o.smp = value("--smp")?.parse().map_err(|e| format!("--smp: {e}"))?,
+            "--mem" => o.mem_mib = value("--mem")?.parse().map_err(|e| format!("--mem: {e}"))?,
+            "--gdb" => o.gdb = true,
+            "--append" => o.append = value("--append")?,
+            "--filter" => o.filter = Some(value("--filter")?),
+            "--timeout" => o.timeout_secs = value("--timeout")?.parse().map_err(|e| format!("--timeout: {e}"))?,
+            "--check" => o.check = true,
+            "--" => {
+                o.rest.extend(it.by_ref().cloned());
+            }
+            s if s.starts_with("--") => return Err(format!("unknown option {s}")),
+            _ => o.rest.push(a.clone()),
+        }
+    }
+    Ok(o)
+}
+
+const USAGE: &str = "\
+cargo xtask <command> [options]
+
+  build      build the kernel and the test programs
+  run        boot a program: run [options] PROGRAM [-- ARGUMENTS]
+             PROGRAM is a test program's name or the path of a static ELF
+  test       run the test suite under QEMU
+  syscalls   write docs/SYSCALLS.md from the kernel's table (--check: verify)
+  symbolize  read a console log on standard input, name the kernel addresses
+
+  --arch aarch64|x86_64|all   guest architecture (default: the host's; test: all)
+  --release                   optimized kernel
+  --smp N  --mem MiB          virtual CPUs (4) and memory (256)
+  --append 'OPTIONS'          kernel options: trace=sched,syscall,mm,irq,proc,all,echo
+                              env.KEY=VALUE  dump
+  --gdb                       run: wait for a debugger on localhost:1234
+  --timeout SECONDS           run: stop the VM after this long
+  --filter TEXT               test: only the tests whose name contains TEXT";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some((command, rest)) = args.split_first() else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    let result = parse(rest).and_then(|mut o| match command.as_str() {
+        "build" => {
+            for &arch in &o.archs {
+                build_kernel(arch, o.release)?;
+                for (name, _) in PROGRAMS {
+                    if build_program(arch, name)?.is_none() {
+                        eprintln!("{name} ({}): not built, no cross compiler", arch.name());
+                    }
+                }
+            }
+            Ok(0)
+        }
+        "run" => qemu::run_command(&o),
+        "test" => {
+            if !rest.iter().any(|a| a == "--arch") {
+                o.archs = Arch::ALL.to_vec();
+            }
+            suite::run(&o)
+        }
+        "syscalls" => syscalls::run(o.check),
+        "symbolize" => symbols::filter_stdin(&o),
+        "help" | "--help" | "-h" => {
+            println!("{USAGE}");
+            Ok(0)
+        }
+        other => Err(format!("unknown command {other:?}\n\n{USAGE}")),
+    });
+    match result {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            eprintln!("xtask: {e}");
+            ExitCode::from(2)
+        }
+    }
+}

@@ -10,5 +10,7 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod abi;
 pub mod buddy;
+pub mod elf;
 pub mod fdt;

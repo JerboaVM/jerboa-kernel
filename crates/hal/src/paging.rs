@@ -140,6 +140,7 @@ pub(crate) fn kernel_map(va: usize, pa: u64, len: usize, prot: Prot, large: bool
 
 /// Makes sure the root entry covering `va` exists, so that every user root
 /// created later shares it (x86 copies the kernel half of the root).
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn kernel_reserve_root_entry(va: usize) {
     let _guard = KERNEL_LOCK.lock();
     // SAFETY: under `KERNEL_LOCK`.
@@ -165,6 +166,7 @@ impl Mmio {
     }
 
     /// Virtual address of the first register.
+    #[cfg(target_arch = "aarch64")]
     pub(crate) fn base(&self) -> usize {
         self.base
     }

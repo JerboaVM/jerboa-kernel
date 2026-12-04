@@ -1,0 +1,19 @@
+# Test programs: ordinary static Linux binaries the kernel must run.
+# A workspace of its own, because these build for Linux targets and the
+# kernel does not.
+[workspace]
+resolver = "3"
+members = ["hello-raw", "hello-std"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[profile.dev]
+opt-level = 1
+panic = "abort"
+
+[profile.release]
+panic = "abort"

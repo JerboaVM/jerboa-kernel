@@ -1,6 +1,7 @@
 //! Kernel stacks, the context switch and the way into user mode.
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -127,9 +128,12 @@ impl Drop for Context {
 
 /// Switches this CPU from `prev`, which must be the running context, to
 /// `next`. Returns when something switches back to `prev`, possibly on
-/// another CPU. Interrupts must be off; `prev` and `next` must stay alive
-/// until the switch has ended on the other side.
-pub fn switch(prev: &Context, next: &Context) {
+/// another CPU. Interrupts must be off.
+///
+/// The contexts are taken by value and parked in the per-CPU area, not on
+/// the stack: the stack of a thread that never runs again is never unwound,
+/// and a reference left on it would never be released.
+pub fn switch(prev: Arc<Context>, next: Arc<Context>) {
     assert!(!cpu::irqs_enabled(), "context switch with interrupts on");
     // `next` may still be on its way out of another CPU: wait for that CPU
     // to save it. Anything else found RUNNING here is a kernel bug, and
@@ -138,29 +142,43 @@ pub fn switch(prev: &Context, next: &Context) {
         core::hint::spin_loop();
     }
     let this = cpu::this();
+    let next = Arc::into_raw(next);
+    let was_running = this.running.replace(next);
+    if !was_running.is_null() {
+        // SAFETY: `running` holds a reference taken with `Arc::into_raw` by
+        // the switch that started that context. It is `prev`, which the
+        // caller's reference keeps alive, so this only drops a count.
+        drop(unsafe { Arc::from_raw(was_running) });
+    }
+    let prev = Arc::into_raw(prev);
     this.switched_from.set(prev);
     // SAFETY: `prev` runs on this CPU and `next` is ours by the exchange
-    // above, so both user states and stack pointers are exclusively ours.
+    // above, so both user states and stack pointers are exclusively ours;
+    // the references parked above keep both alive across the switch.
     unsafe {
-        if let Some(user) = &prev.user {
+        if let Some(user) = &(*prev).user {
             arch::save_user_state(&mut *(&raw const **user).cast_mut());
         }
-        if let Some(user) = &next.user {
+        if let Some(user) = &(*next).user {
             arch::load_user_state(user);
         }
-        arch::set_kernel_stack(next.stack_top());
-        arch::switch_stacks(prev.sp.get(), *next.sp.get());
+        arch::set_kernel_stack((*next).stack_top());
+        arch::switch_stacks((*prev).sp.get(), *(*next).sp.get());
     }
     finish_switch();
 }
 
-/// Marks the context this CPU switched away from as saved. Runs on the new
-/// stack, first thing after every switch.
+/// Marks the context this CPU switched away from as saved and lets go of
+/// it. Runs on the new stack, first thing after every switch.
 fn finish_switch() {
     let from = cpu::this().switched_from.replace(core::ptr::null());
     if !from.is_null() {
-        // SAFETY: the caller of `switch` keeps `prev` alive until here.
-        unsafe { (*from).state.store(SUSPENDED, Ordering::Release) };
+        // SAFETY: `from` is the reference `switch` parked with
+        // `Arc::into_raw`; nothing else releases it.
+        unsafe {
+            (*from).state.store(SUSPENDED, Ordering::Release);
+            drop(Arc::from_raw(from));
+        }
     }
 }
 
@@ -179,14 +197,10 @@ pub fn enter_user(frame: &TrapFrame) -> ! {
     cpu::irq_disable();
     let top = cpu::this().kernel_sp.get();
     assert!(top != 0, "enter_user on a context without a kernel stack");
-    // SAFETY: the frame goes at the very top of this thread's kernel stack,
-    // above every live stack frame except those of functions that never
-    // return; `return_to_user` never comes back.
-    unsafe {
-        let dst = (top - core::mem::size_of::<TrapFrame>()) as *mut TrapFrame;
-        core::ptr::copy(frame, dst, 1);
-        arch::return_to_user(dst)
-    }
+    // SAFETY: `top` is the top of this thread's kernel stack, interrupts
+    // are off, and this function never returns, so nothing uses what the
+    // frame overwrites there.
+    unsafe { arch::enter_user(frame, top) }
 }
 
 /// Sets the user thread pointer of the running thread (`arch_prctl`, `clone`).

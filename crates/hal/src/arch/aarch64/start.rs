@@ -114,6 +114,7 @@ extern "C" fn jk_hal_start(x0: u64) -> ! {
         let (start, end) = (c.prop_u64("linux,initrd-start")?, c.prop_u64("linux,initrd-end")?);
         (start < end).then_some((PhysAddr(start), (end - start) as usize))
     });
+    let payload = payload.or_else(|| boot::payload_from_cmdline(cmdline, &ram));
 
     // Everything that is RAM but already holds something.
     let mut free = ram;

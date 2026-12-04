@@ -77,6 +77,12 @@ pub fn usage() -> (usize, usize) {
     (table().total, ALLOCATED.load(Ordering::Relaxed))
 }
 
+/// References held on the frame at `pa`.
+pub fn refs(pa: PhysAddr) -> u32 {
+    let t = table();
+    t.refs[pa.pfn() - t.base].load(Ordering::Acquire)
+}
+
 /// One reference to a single frame. The frame is freed when the last
 /// reference is dropped.
 pub struct Frame(PhysAddr);

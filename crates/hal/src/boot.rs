@@ -108,6 +108,22 @@ pub struct BootInfo {
     pub cpus: usize,
 }
 
+/// A payload named on the command line as `payload=ADDRESS,LENGTH` (both
+/// hexadecimal with `0x`, or decimal): how a loader that has no notion of a
+/// boot module (QEMU's generic loader) says where it put the program. The
+/// range is accepted only if it lies inside `ram`.
+pub(crate) fn payload_from_cmdline(cmdline: &str, ram: &Regions) -> Option<(PhysAddr, usize)> {
+    let number = |s: &str| match s.strip_prefix("0x") {
+        Some(hex) => u64::from_str_radix(hex, 16).ok(),
+        None => s.parse().ok(),
+    };
+    let spec = cmdline.split_ascii_whitespace().take_while(|w| *w != "--").find_map(|w| w.strip_prefix("payload="))?;
+    let (addr, len) = spec.split_once(',')?;
+    let (addr, len) = (number(addr)?, number(len)?);
+    let end = addr.checked_add(len)?;
+    (len > 0 && ram.as_slice().iter().any(|r| r.start <= addr && end <= r.end)).then_some((PhysAddr(addr), len as usize))
+}
+
 /// RAM nobody owns yet. The hardware layer takes its page tables from here
 /// while it boots; the kernel takes the rest for its frame allocator.
 struct BootMem {

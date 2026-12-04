@@ -344,7 +344,7 @@ impl UserState {
 unsafe extern "C" {
     fn jk_switch_stacks(prev_sp: *mut usize, next_sp: usize);
     fn jk_thread_start();
-    fn jk_return_to_user(frame: *const TrapFrame) -> !;
+    fn jk_enter_user(frame: *const TrapFrame, stack_top: usize) -> !;
     fn jk_copy_user(dst: *mut u8, src: *const u8, len: usize) -> usize;
     fn jk_fp_save(state: *mut UserState);
     fn jk_fp_restore(state: *const UserState);
@@ -394,9 +394,10 @@ pub(crate) fn set_user_tls(value: usize) {
     unsafe { asm!("msr tpidr_el0, {}", in(reg) value, options(nomem, nostack, preserves_flags)) };
 }
 
-pub(crate) unsafe fn return_to_user(frame: *const TrapFrame) -> ! {
-    // SAFETY: the caller placed `frame` at the top of the kernel stack.
-    unsafe { jk_return_to_user(frame) }
+pub(crate) unsafe fn enter_user(frame: *const TrapFrame, stack_top: usize) -> ! {
+    // SAFETY: the caller passes a valid frame and the top of the running
+    // thread's kernel stack, and never uses that stack's contents again.
+    unsafe { jk_enter_user(frame, stack_top) }
 }
 
 pub(crate) unsafe fn copy_user(dst: *mut u8, src: *const u8, len: usize) -> usize {

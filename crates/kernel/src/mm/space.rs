@@ -1,0 +1,412 @@
+//! Address spaces.
+//!
+//! An address space is a set of mappings (what the application asked for)
+//! and a page table (what the CPU sees). Pages are created on first touch:
+//! a fault looks the address up in the mappings and maps a frame, zeroed or
+//! filled from the mapping's backing. Frames are reference counted, so a
+//! frame shared by two address spaces is copied only when one of them
+//! writes to it.
+
+use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
+
+use jk_core::abi::errno::Errno;
+use jk_hal::addr::{PAGE_SIZE, PhysAddr, USER_END, align_down, align_up};
+use jk_hal::paging::{MapError, PageTable, Prot};
+use jk_hal::sync::SpinLock;
+
+use super::frames::{self, Frame};
+
+/// What the application may do with a mapping: `PROT_READ`, `PROT_WRITE`,
+/// `PROT_EXEC`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Perm(pub u8);
+
+impl Perm {
+    pub const NONE: Perm = Perm(0);
+    pub const R: Perm = Perm(1);
+    pub const W: Perm = Perm(2);
+    pub const X: Perm = Perm(4);
+    pub const RW: Perm = Perm(3);
+
+    /// Whether every permission of `other` is in `self`.
+    pub fn allows(self, other: Perm) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// The page table permissions, or `None` when nothing is allowed. A
+    /// page that may be written or executed can also be read: neither
+    /// architecture can express otherwise.
+    fn prot(self) -> Option<Prot> {
+        if self.0 & 7 == 0 {
+            return None;
+        }
+        let mut p = Prot::READ;
+        if self.allows(Perm::W) {
+            p = p | Prot::WRITE;
+        }
+        if self.allows(Perm::X) {
+            p = p | Prot::EXEC;
+        }
+        Some(p)
+    }
+}
+
+/// Where the first contents of a mapping's pages come from.
+#[derive(Clone, Copy, Debug)]
+pub enum Backing {
+    /// Zeroes.
+    Anonymous,
+    /// The boot payload: the bytes at `addr` for the first `len` bytes of
+    /// the mapping (counted from the mapping's first page), zeroes after.
+    Payload { addr: PhysAddr, len: usize },
+}
+
+#[derive(Clone, Copy)]
+struct Mapping {
+    end: usize,
+    perm: Perm,
+    backing: Backing,
+}
+
+impl Mapping {
+    /// The mapping that starts `skip` bytes into this one.
+    fn tail(&self, skip: usize) -> Mapping {
+        let backing = match self.backing {
+            Backing::Anonymous => Backing::Anonymous,
+            Backing::Payload { addr, len } => Backing::Payload { addr: PhysAddr(addr.0 + skip as u64), len: len.saturating_sub(skip) },
+        };
+        Mapping { end: self.end, perm: self.perm, backing }
+    }
+}
+
+/// Why a fault could not be resolved.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FaultError {
+    /// No mapping covers the address.
+    Unmapped,
+    /// The mapping does not allow the access.
+    Denied,
+    /// No memory for the page.
+    OutOfMemory,
+}
+
+/// Lowest address a mapping may have: keeps null pointer dereferences faults.
+pub const MAP_MIN: usize = 0x1_0000;
+/// Where automatic placement starts, growing down.
+pub const MAP_TOP: usize = 0x7f00_0000_0000;
+/// Top of the initial stack.
+pub const STACK_TOP: usize = USER_END;
+/// Most the initial stack may grow to.
+pub const STACK_SIZE: usize = 8 << 20;
+
+struct Inner {
+    table: PageTable,
+    /// Mappings by start address; they never overlap.
+    mappings: BTreeMap<usize, Mapping>,
+    /// Frames of pages made inaccessible with `PROT_NONE`, kept so the
+    /// contents are back if the pages are made accessible again.
+    hidden: BTreeMap<usize, Frame>,
+    brk_start: usize,
+    brk: usize,
+    /// Whether frames of this address space may be shared with another one.
+    shared: bool,
+}
+
+/// The memory of a process.
+pub struct AddressSpace {
+    inner: SpinLock<Inner>,
+}
+
+impl AddressSpace {
+    /// An empty address space.
+    pub fn new() -> Option<Arc<Self>> {
+        let table = PageTable::new()?;
+        Some(Arc::new(Self {
+            inner: SpinLock::new(Inner { table, mappings: BTreeMap::new(), hidden: BTreeMap::new(), brk_start: 0, brk: 0, shared: false }),
+        }))
+    }
+
+    /// Makes this the address space of the running CPU.
+    pub fn activate(&self) {
+        self.inner.lock().table.activate();
+    }
+
+    /// Maps `len` bytes. With `fixed`, exactly there, replacing what was
+    /// mapped; otherwise at an address the kernel picks. Returns the address.
+    pub fn map(&self, fixed: Option<usize>, len: usize, perm: Perm, backing: Backing) -> Result<usize, Errno> {
+        if len == 0 {
+            return Err(Errno::EINVAL);
+        }
+        let len = align_up(len, PAGE_SIZE);
+        let mut inner = self.inner.lock();
+        let start = match fixed {
+            Some(addr) => {
+                if addr % PAGE_SIZE != 0 || addr < MAP_MIN || addr.checked_add(len).is_none_or(|end| end > USER_END) {
+                    return Err(Errno::EINVAL);
+                }
+                inner.remove(addr, addr + len);
+                addr
+            }
+            None => inner.find_gap(len).ok_or(Errno::ENOMEM)?,
+        };
+        inner.mappings.insert(start, Mapping { end: start + len, perm, backing });
+        inner.merge(start);
+        Ok(start)
+    }
+
+    /// Removes every mapping in `addr..addr + len`.
+    pub fn unmap(&self, addr: usize, len: usize) -> Result<(), Errno> {
+        let end = check_range(addr, len)?;
+        self.inner.lock().remove(addr, end);
+        Ok(())
+    }
+
+    /// Changes the permissions of `addr..addr + len`, which must be mapped
+    /// throughout.
+    pub fn protect(&self, addr: usize, len: usize, perm: Perm) -> Result<(), Errno> {
+        let end = check_range(addr, len)?;
+        let mut inner = self.inner.lock();
+        // Refuse before changing anything if part of the range is unmapped.
+        let mut at = addr;
+        while at < end {
+            let (_, m) = inner.find(at).ok_or(Errno::ENOMEM)?;
+            at = m.end;
+        }
+        inner.split(addr);
+        inner.split(end);
+        let Inner { table, mappings, hidden, shared, .. } = &mut *inner;
+        for (_, m) in mappings.range_mut(addr..end) {
+            m.perm = perm;
+        }
+        match perm.prot() {
+            // Until this address space shares frames with another (fork),
+            // every page is its own and can take the new permissions as
+            // they are. Shared pages stay read-only: the write fault makes
+            // the private copy.
+            Some(prot) if !*shared => table.protect(addr, end, prot),
+            Some(prot) => {
+                table.protect(addr, end, prot.without(Prot::WRITE));
+                if perm.allows(Perm::W) {
+                    let mut va = addr;
+                    while va < end {
+                        if let Some((pa, _)) = table.translate(va)
+                            && frames::refs(pa) == 1
+                        {
+                            table.protect(va, va + PAGE_SIZE, prot);
+                        }
+                        va += PAGE_SIZE;
+                    }
+                }
+            }
+            // No access: the pages leave the page table but keep their
+            // contents, in case access is given back.
+            None => table.unmap(addr, end, |va, pa| {
+                hidden.insert(va, Frame::from_raw(pa));
+            }),
+        }
+        inner.merge(addr);
+        inner.merge(end);
+        Ok(())
+    }
+
+    /// Sets where the heap starts (the end of the program image).
+    pub fn set_brk_start(&self, addr: usize) {
+        let mut inner = self.inner.lock();
+        inner.brk_start = align_up(addr, PAGE_SIZE);
+        inner.brk = inner.brk_start;
+    }
+
+    /// `brk`: moves the end of the heap to `new` if it can, and returns
+    /// where the end is.
+    pub fn brk(&self, new: usize) -> usize {
+        let mut inner = self.inner.lock();
+        let (start, old) = (inner.brk_start, inner.brk);
+        if new < start || new > MAP_TOP {
+            return old;
+        }
+        let (old_end, new_end) = (align_up(old, PAGE_SIZE), align_up(new, PAGE_SIZE));
+        if new_end > old_end {
+            if inner.mappings.range(..new_end).next_back().is_some_and(|(_, m)| m.end > old_end) {
+                return old;
+            }
+            // The heap is not one mapping: the C library changes the
+            // permissions of parts of it, which splits it. The new piece
+            // joins what is before it when the two are alike.
+            inner.mappings.insert(old_end, Mapping { end: new_end, perm: Perm::RW, backing: Backing::Anonymous });
+            inner.merge(old_end);
+        } else if new_end < old_end {
+            inner.remove(new_end, old_end);
+        }
+        inner.brk = new;
+        new
+    }
+
+    /// Writes the list of mappings to the log: what a fatal fault and the
+    /// state dump show.
+    pub fn dump(&self) {
+        let inner = self.inner.lock();
+        for (start, m) in inner.mappings.iter() {
+            crate::klog!("  {:012x}-{:012x} perm {:03b} {}", start, m.end, m.perm.0, match m.backing {
+                Backing::Anonymous => "anonymous",
+                Backing::Payload { .. } => "image",
+            });
+        }
+        crate::klog!("  brk {:x}-{:x}", inner.brk_start, inner.brk);
+    }
+
+    /// Resolves a fault at `addr`: maps the page if the access is one the
+    /// mapping allows.
+    pub fn handle_fault(&self, addr: usize, write: bool, exec: bool) -> Result<(), FaultError> {
+        let mut inner = self.inner.lock();
+        let (start, mapping) = inner.find(addr).ok_or(FaultError::Unmapped)?;
+        let needed = if exec { Perm::X } else if write { Perm::W } else { Perm::R };
+        let prot = mapping.perm.prot().ok_or(FaultError::Denied)?;
+        if !mapping.perm.allows(needed) && !(needed == Perm::R && mapping.perm.0 != 0) {
+            return Err(FaultError::Denied);
+        }
+        let page = align_down(addr, PAGE_SIZE);
+        if let Some((pa, have)) = inner.table.translate(page) {
+            if write && !have.contains(Prot::WRITE) {
+                // A page shared with another address space, or made
+                // read-only to find this write.
+                if frames::refs(pa) == 1 {
+                    inner.table.protect(page, page + PAGE_SIZE, prot);
+                } else {
+                    let copy = Frame::alloc().ok_or(FaultError::OutOfMemory)?;
+                    jk_hal::frame::copy(copy.addr(), pa);
+                    let old = inner.table.replace(page, copy.into_raw(), prot).expect("page was mapped");
+                    drop(Frame::from_raw(old));
+                }
+            }
+            // Otherwise another thread resolved the same fault first.
+            return Ok(());
+        }
+        let frame = match inner.hidden.remove(&page) {
+            Some(frame) => frame,
+            None => {
+                let frame = Frame::alloc().ok_or(FaultError::OutOfMemory)?;
+                if let Backing::Payload { addr: src, len } = mapping.backing {
+                    let off = page - start;
+                    if off < len {
+                        let n = (len - off).min(PAGE_SIZE);
+                        jk_hal::frame::write_from_phys(frame.addr(), 0, PhysAddr(src.0 + off as u64), n);
+                    }
+                }
+                frame
+            }
+        };
+        match inner.table.map(page, frame.addr(), prot) {
+            Ok(()) => {
+                // The page table entry now owns the reference.
+                let _ = frame.into_raw();
+                Ok(())
+            }
+            Err(MapError::NoMemory) => Err(FaultError::OutOfMemory),
+            Err(e) => unreachable!("mapping a faulting page failed: {e:?}"),
+        }
+    }
+
+    /// Writes `data` at `addr` whether or not this address space is the
+    /// active one: how the kernel builds a new program's stack.
+    pub fn write(&self, addr: usize, data: &[u8]) -> Result<(), Errno> {
+        let mut done = 0;
+        while done < data.len() {
+            let va = addr + done;
+            let page = align_down(va, PAGE_SIZE);
+            let n = (PAGE_SIZE - (va - page)).min(data.len() - done);
+            self.handle_fault(va, true, false).map_err(|_| Errno::EFAULT)?;
+            let inner = self.inner.lock();
+            let (pa, _) = inner.table.translate(page).ok_or(Errno::EFAULT)?;
+            jk_hal::frame::write(pa, va - page, &data[done..done + n]);
+            done += n;
+        }
+        Ok(())
+    }
+
+    /// `(mappings, bytes mapped)`, for the state dump.
+    pub fn stats(&self) -> (usize, usize) {
+        let inner = self.inner.lock();
+        (inner.mappings.len(), inner.mappings.iter().map(|(s, m)| m.end - s).sum())
+    }
+}
+
+fn check_range(addr: usize, len: usize) -> Result<usize, Errno> {
+    if addr % PAGE_SIZE != 0 || len == 0 {
+        return Err(Errno::EINVAL);
+    }
+    let end = addr.checked_add(align_up(len, PAGE_SIZE)).ok_or(Errno::EINVAL)?;
+    if end > USER_END { Err(Errno::EINVAL) } else { Ok(end) }
+}
+
+impl Inner {
+    /// The mapping that covers `addr`, with its start.
+    fn find(&self, addr: usize) -> Option<(usize, Mapping)> {
+        self.mappings.range(..=addr).next_back().filter(|(_, m)| addr < m.end).map(|(s, m)| (*s, *m))
+    }
+
+    /// Splits the mapping that spans `at`, if any, so that `at` is a boundary.
+    fn split(&mut self, at: usize) {
+        if let Some((start, m)) = self.find(at)
+            && start < at
+        {
+            self.mappings.insert(at, m.tail(at - start));
+            self.mappings.get_mut(&start).expect("mapping found above").end = at;
+        }
+    }
+
+    /// Joins the mapping that starts at `at` with the one that ends there
+    /// when both are anonymous and have the same permissions, so that a
+    /// program that maps or protects page by page does not leave one
+    /// mapping per page behind.
+    fn merge(&mut self, at: usize) {
+        let Some(&next) = self.mappings.get(&at) else { return };
+        let Some((_, prev)) = self.mappings.range_mut(..at).next_back() else { return };
+        if prev.end == at
+            && prev.perm == next.perm
+            && matches!((prev.backing, next.backing), (Backing::Anonymous, Backing::Anonymous))
+        {
+            prev.end = next.end;
+            self.mappings.remove(&at);
+        }
+    }
+
+    /// Removes the mappings and pages of `start..end`.
+    fn remove(&mut self, start: usize, end: usize) {
+        self.split(start);
+        self.split(end);
+        let gone: alloc::vec::Vec<usize> = self.mappings.range(start..end).map(|(s, _)| *s).collect();
+        if gone.is_empty() {
+            return;
+        }
+        for s in gone {
+            self.mappings.remove(&s);
+        }
+        self.table.unmap(start, end, |_, pa| drop(Frame::from_raw(pa)));
+        let hidden: alloc::vec::Vec<usize> = self.hidden.range(start..end).map(|(va, _)| *va).collect();
+        for va in hidden {
+            self.hidden.remove(&va);
+        }
+    }
+
+    /// The highest free range of `len` bytes below `MAP_TOP`.
+    fn find_gap(&self, len: usize) -> Option<usize> {
+        let mut top = MAP_TOP;
+        for (&start, m) in self.mappings.range(..MAP_TOP).rev() {
+            if m.end <= top && top - m.end >= len {
+                break;
+            }
+            top = top.min(start);
+        }
+        let start = top.checked_sub(len)?;
+        (start >= MAP_MIN && start >= align_up(self.brk, PAGE_SIZE)).then_some(start)
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // Give back every frame the page table still references; the table
+        // itself frees its own pages when it is dropped after this.
+        self.table.unmap(0, USER_END, |_, pa| drop(Frame::from_raw(pa)));
+    }
+}

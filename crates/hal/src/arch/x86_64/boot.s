@@ -51,7 +51,10 @@ jk_long_entry:
     movabsq $__boot_stack_top, %rsp
     xorl    %ebp, %ebp
     movabsq $jk_hal_start, %rax
-    jmp     *%rax
+    # A call, not a jump: the callee expects a return address on the stack,
+    # both for its alignment and so that a backtrace ends inside the stack.
+    call    *%rax
+    ud2
 
 .section .boot.data, "aw"
 .balign 4096

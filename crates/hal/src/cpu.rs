@@ -25,6 +25,8 @@ pub(crate) struct PerCpu {
     pub emergency_sp: Cell<usize>,
     /// The context this CPU is switching away from, until the switch ends.
     pub switched_from: Cell<*const Context>,
+    /// The context this CPU runs, once it has switched at least once.
+    pub running: Cell<*const Context>,
     /// Another CPU, or an interrupt, asked this CPU to reschedule.
     pub need_resched: AtomicBool,
     /// Architecture state: descriptor tables, interrupt controller, timer.
@@ -45,6 +47,7 @@ static CPUS: [PerCpuSlot; MAX_CPUS] = [const {
         id: Cell::new(0),
         emergency_sp: Cell::new(0),
         switched_from: Cell::new(core::ptr::null()),
+        running: Cell::new(core::ptr::null()),
         need_resched: AtomicBool::new(false),
         arch: arch::ArchCpu::new(),
     }))
