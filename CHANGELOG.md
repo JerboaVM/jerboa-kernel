@@ -30,11 +30,59 @@ Not verified: x86_64 with hardware virtualization (KVM, WHP), ARM64 under
 KVM, glibc on x86_64 (no cross compiler on the development machine), and
 anything on the Jerboa VMM, which does not boot guests yet.
 
+Limits of B1 lifted since: threads, signals, futex, epoll, the vDSO, secure
+random numbers and address space randomization arrived in B2.
+
+### B2. Linux compatibility
+
+Exit criterion: Go, Rust and C binaries with glibc and musl, and a system
+call conformance battery. Met on ARM64; on x86_64 met except for glibc,
+which was not run.
+
+- Threads (`clone`, thread-local storage, `set_tid_address`,
+  robust lists), futexes with timeouts and requeue, and per-CPU scheduling
+  of every thread of the program.
+- Signals: handlers on the normal or an alternate stack, masks, `SA_RESTART`,
+  `sigtimedwait`, signals to one thread or to the process, default actions,
+  and synchronous faults delivered as `SIGSEGV`, `SIGBUS`, `SIGILL` and
+  `SIGFPE`.
+- Descriptors: pipes, `eventfd`, `timerfd`, `epoll` (level and edge
+  triggered, one-shot), `poll`, `ppoll`, `select`, `dup`, `fcntl`, and the
+  devices `/dev/null`, `/dev/zero`, `/dev/urandom`.
+- Timers and clocks: `nanosleep`, `clock_nanosleep`, interval timers, and a
+  vDSO that answers `clock_gettime`, `gettimeofday` and `time` without
+  entering the kernel.
+- Random numbers from ChaCha20, seeded from the VMM (`/chosen/rng-seed`) or
+  the processor (`RDRAND`, `RNDR`); `getrandom`, `AT_RANDOM` and stack
+  canaries use it.
+- The program's stack, heap, mappings and, for position-independent
+  programs, load address are randomized at every boot. `aslr=off` on the
+  kernel command line fixes them for debugging.
+- 116 system calls: 58 full, 48 partial, 10 stubs (`docs/SYSCALLS.md`).
+- A conformance battery (`user/conform`, 146 checks) that compares each
+  call's results and error codes with Linux's.
+
+Verified on an Apple Silicon Mac with QEMU 11, ARM64 under HVF and x86_64
+under TCG: `cargo xtask test` and `cargo xtask test --release` (41 passed,
+3 skipped) and `cargo test -p jk-core` (32 passed). The suite runs Rust on
+musl, Go 1.27 static binaries and, on ARM64, C on glibc, each with one and
+with several CPUs.
+
+Verified on the Jerboa VMM (`spark`, ARM64 under HVF, 4 vCPUs) by hand:
+`conform`, `events`, `signals`, `threads`, `hello-glibc` and
+`threads-glibc` end with `jk: exit 0`.
+
+Measurements: `docs/benchmarks/b2-linux-compat.md`.
+
+Not verified: glibc on x86_64 (no cross compiler on the development
+machine; the three tests are reported as skipped), x86_64 with hardware
+virtualization, ARM64 under KVM, the suite as a whole on `spark` (the test
+driver only knows QEMU), and a comparison with the C kernel, which waits
+for B3.
+
 Known limits, to be lifted in the phase named:
 
 - The program is passed in memory by the test driver; there is no block
   device or file system (B3).
 - No control channel: the exit status is printed as `jk: exit N` (B3).
-- One thread per program; no signals, futex, epoll or vDSO (B2).
-- Random numbers are not cryptographically secure, and the program's
-  address space is not randomized (B2).
+- No sockets (B4), no files beyond the devices above (B3), no `fork` (B6).

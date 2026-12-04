@@ -71,7 +71,14 @@ impl File for Reader {
                 if n == 0 && state.writers == 0 {
                     return Ok(0);
                 }
-                state.data.drain(..n).collect()
+                // Whole slices at a time: a pipe moves kilobytes per call.
+                let mut taken = alloc::vec::Vec::with_capacity(n);
+                let (front, back) = state.data.as_slices();
+                let first = front.len().min(n);
+                taken.extend_from_slice(&front[..first]);
+                taken.extend_from_slice(&back[..n - first]);
+                state.data.drain(..n);
+                taken
             };
             if !taken.is_empty() {
                 let before = io.done();
@@ -170,7 +177,7 @@ impl File for Writer {
                     } else {
                         room.min(want)
                     };
-                    state.data.extend(&bytes[sent..sent + take]);
+                    state.data.extend(bytes[sent..sent + take].iter());
                     take
                 };
                 if pushed > 0 {

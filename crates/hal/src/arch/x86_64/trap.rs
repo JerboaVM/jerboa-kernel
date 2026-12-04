@@ -225,7 +225,9 @@ impl fmt::Display for TrapFrame {
 }
 
 unsafe extern "C" {
-    static jk_copy_user: u8;
+    // The routine itself is declared as a function elsewhere: one symbol
+    // must not have two types, so its range starts at a label of its own.
+    static jk_copy_user_start: u8;
     static jk_copy_user_end: u8;
     static jk_copy_user_fixup: u8;
 }
@@ -269,7 +271,7 @@ fn kernel_exception(frame: &mut TrapFrame) {
                 return;
             }
             let pc = frame.rip as usize;
-            if (&raw const jk_copy_user as usize..&raw const jk_copy_user_end as usize)
+            if (&raw const jk_copy_user_start as usize..&raw const jk_copy_user_end as usize)
                 .contains(&pc)
             {
                 frame.rip = &raw const jk_copy_user_fixup as u64;

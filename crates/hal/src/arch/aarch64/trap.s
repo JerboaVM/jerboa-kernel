@@ -192,10 +192,21 @@ jk_thread_start:
 // Returns 0, or 1 if an access faulted and could not be resolved: the trap
 // handler resumes at jk_copy_user_fixup for a fault between the two labels.
 .global jk_copy_user
+.global jk_copy_user_start
 .global jk_copy_user_end
 .global jk_copy_user_fixup
+jk_copy_user_start:
 jk_copy_user:
-    cmp     x2, #8
+    cmp     x2, #32
+    b.lo    5f
+0:  ldp     x3, x4, [x1], #16
+    ldp     x5, x6, [x1], #16
+    stp     x3, x4, [x0], #16
+    stp     x5, x6, [x0], #16
+    sub     x2, x2, #32
+    cmp     x2, #32
+    b.hs    0b
+5:  cmp     x2, #8
     b.lo    2f
 1:  ldr     x3, [x1], #8
     str     x3, [x0], #8

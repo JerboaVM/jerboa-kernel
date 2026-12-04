@@ -173,8 +173,10 @@ jk_ap_high:
 # Returns 0, or 1 if an access faulted and could not be resolved: the trap
 # handler resumes at jk_copy_user_fixup for a fault between the two labels.
 .global jk_copy_user
+.global jk_copy_user_start
 .global jk_copy_user_end
 .global jk_copy_user_fixup
+jk_copy_user_start:
 jk_copy_user:
     movq    %rdx, %rcx
     rep movsb
