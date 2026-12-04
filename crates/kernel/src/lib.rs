@@ -41,12 +41,15 @@ struct Options {
     dump: bool,
     /// `selftest=panic`: panic instead of starting the program.
     selftest_panic: bool,
+    /// `time=SECONDS`: the wall-clock time at boot, in seconds since the
+    /// Unix epoch, for a machine without a clock.
+    time: Option<u64>,
 }
 
 static OPTIONS: Once<Options> = Once::new();
 
 fn parse_cmdline(cmdline: &str) -> Options {
-    let mut options = Options { args: Vec::new(), env: Vec::new(), dump: false, selftest_panic: false };
+    let mut options = Options { args: Vec::new(), env: Vec::new(), dump: false, selftest_panic: false, time: None };
     let mut words = cmdline.split_ascii_whitespace();
     for word in words.by_ref() {
         if word == "--" {
@@ -60,6 +63,8 @@ fn parse_cmdline(cmdline: &str) -> Options {
             options.dump = true;
         } else if word == "selftest=panic" {
             options.selftest_panic = true;
+        } else if let Some(seconds) = word.strip_prefix("time=") {
+            options.time = seconds.parse().ok();
         }
         // Anything else is for another kernel or a loader: ignore it.
     }
@@ -72,6 +77,12 @@ pub fn main(boot: &'static BootInfo) -> ! {
     mm::frames::init(boot);
     sched::init_cpu();
     let options = OPTIONS.call_once(|| parse_cmdline(boot.cmdline));
+    random::init(boot);
+    // The machine's clock where it has one; a `time=` option otherwise,
+    // until the control channel brings the time.
+    if let Some(seconds) = boot.wall_clock.or(options.time) {
+        time::set_realtime(seconds.saturating_mul(1_000_000_000));
+    }
     let ram: u64 = boot.ram.as_slice().iter().map(|r| r.len()).sum();
     klog!("Jerboa kernel {} on {}, {} MiB of RAM", env!("CARGO_PKG_VERSION"), arch::NAME, ram >> 20);
     let cpus = cpu::start_secondaries();

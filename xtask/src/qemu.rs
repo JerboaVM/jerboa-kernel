@@ -66,6 +66,11 @@ impl Vm<'_> {
                 // The program's exit status reaches QEMU's through this port.
                 c.args(["-device", "isa-debug-exit,iobase=0x501,iosize=1"]);
                 c.arg("-initrd").arg(self.payload);
+                // The contract's x86_64 machine has no clock chip: the time
+                // comes over the control channel, and until the kernel
+                // drives it, from here.
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                cmdline.push_str(&format!("time={now} "));
             }
         }
         c.args(["-accel", accel, "-cpu", if accel == "tcg" { "max" } else { "host" }]);

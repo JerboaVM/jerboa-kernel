@@ -348,7 +348,16 @@ pub fn uname(buf: usize) -> SysResult {
     Ok(0)
 }
 
-pub fn getrandom(buf: usize, len: usize) -> SysResult {
+pub fn getrandom(buf: usize, len: usize, flags: usize) -> SysResult {
+    const GRND_NONBLOCK: usize = 1;
+    const GRND_RANDOM: usize = 2;
+    const GRND_INSECURE: usize = 4;
+    if flags & !(GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE) != 0 || flags & (GRND_RANDOM | GRND_INSECURE) == GRND_RANDOM | GRND_INSECURE {
+        return Err(Errno::EINVAL);
+    }
+    // Linux blocks here until its generator is seeded. This kernel seeds
+    // at boot or not at all until the entropy device is read, and says so
+    // on the console: a call that waited could wait for ever.
     // As on Linux, one call returns at most 32 MiB - 1.
     let len = len.min(0x1ff_ffff);
     let mut chunk = [0u8; 256];

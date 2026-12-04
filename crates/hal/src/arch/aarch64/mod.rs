@@ -447,6 +447,21 @@ pub(crate) unsafe fn enter_user(frame: *const TrapFrame, stack_top: usize) -> ! 
     unsafe { jk_enter_user(frame, stack_top) }
 }
 
+/// A number from RNDR (ARMv8.5), if the processor has it.
+pub(crate) fn hardware_random() -> Option<u64> {
+    let isar0: u64;
+    // SAFETY: reading an identification register has no effect.
+    unsafe { asm!("mrs {}, id_aa64isar0_el1", out(reg) isar0, options(nomem, nostack)) };
+    if isar0 >> 60 == 0 {
+        return None;
+    }
+    let (value, failed): (u64, u64);
+    // SAFETY: the identification register says RNDR (s3_3_c2_c4_0)
+    // exists; it sets the Z flag when it has no number to give.
+    unsafe { asm!("mrs {v}, s3_3_c2_c4_0", "cset {f}, eq", v = out(reg) value, f = out(reg) failed, options(nomem, nostack)) };
+    (failed == 0).then_some(value)
+}
+
 pub(crate) unsafe fn copy_user(dst: *mut u8, src: *const u8, len: usize) -> usize {
     // SAFETY: the caller checked the user range; faults are fixed up.
     unsafe { jk_copy_user(dst, src, len) }

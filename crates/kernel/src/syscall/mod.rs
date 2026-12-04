@@ -209,7 +209,7 @@ fn call(sys: Sys, a: [usize; 6], c: &Caller) -> SysResult {
         Sys::Getitimer => time::getitimer(c, a[0], a[1]),
         Sys::Alarm => time::alarm(c, a[0]),
         // System.
-        Sys::Getrandom => task::getrandom(a[0], a[1]),
+        Sys::Getrandom => task::getrandom(a[0], a[1], a[2]),
     }
 }
 

@@ -15,7 +15,12 @@ const MAP_FIXED_NOREPLACE: usize = 0x10_0000;
 
 pub fn mmap(c: &Caller, a: [usize; 6]) -> SysResult {
     let (addr, len, prot, flags) = (a[0], a[1], a[2], a[3]);
+    if a[5] % PAGE_SIZE != 0 {
+        return Err(Errno::EINVAL);
+    }
     if flags & MAP_ANONYMOUS == 0 {
+        // No kind of file can be mapped until the file system exists.
+        c.process.files.get(a[4])?;
         return Err(Errno::ENODEV);
     }
     // Shared anonymous memory is only different from private once there is
@@ -23,8 +28,11 @@ pub fn mmap(c: &Caller, a: [usize; 6]) -> SysResult {
     if flags & (MAP_PRIVATE | MAP_SHARED) == 0 {
         return Err(Errno::EINVAL);
     }
-    if len == 0 || len > USER_END {
+    if len == 0 {
         return Err(Errno::EINVAL);
+    }
+    if len > USER_END {
+        return Err(Errno::ENOMEM);
     }
     let place = if flags & MAP_FIXED_NOREPLACE != 0 {
         Place::FixedNoReplace(addr)

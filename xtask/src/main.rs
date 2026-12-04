@@ -75,6 +75,7 @@ pub const PROGRAMS: &[(&str, Kind)] = &[
     ("threads", Kind::Musl),
     ("signals", Kind::Musl),
     ("events", Kind::Musl),
+    ("conform", Kind::Musl),
     ("hello-glibc", Kind::Glibc),
     ("threads-glibc", Kind::Glibc),
     ("go-hello", Kind::Go),

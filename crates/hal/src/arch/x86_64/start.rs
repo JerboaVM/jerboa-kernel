@@ -333,7 +333,9 @@ extern "C" fn jk_hal_start(start_info: u64) -> ! {
     ONLINE_MASK.fetch_or(1, Ordering::AcqRel);
     cpu::mark_online();
 
-    upcall::jk_main(BOOT_INFO.call_once(|| BootInfo { ram, cmdline, payload, cpus }))
+    // Neither a seed nor a clock comes with the machine: the CPU gives
+    // random numbers and the control channel gives the time.
+    upcall::jk_main(BOOT_INFO.call_once(|| BootInfo { ram, cmdline, payload, cpus, seed: boot::Seed::from_bytes(&[]), wall_clock: None }))
 }
 
 /// Replaces the boot tables: all memory up to the end of RAM in the direct

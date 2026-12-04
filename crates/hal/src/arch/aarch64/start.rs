@@ -115,6 +115,7 @@ extern "C" fn jk_hal_start(x0: u64) -> ! {
         (start < end).then_some((PhysAddr(start), (end - start) as usize))
     });
     let payload = payload.or_else(|| boot::payload_from_cmdline(cmdline, &ram));
+    let seed = chosen.and_then(|c| c.prop("rng-seed")).map_or(boot::Seed::empty(), boot::Seed::from_bytes);
 
     // Everything that is RAM but already holds something.
     let mut free = ram;
@@ -170,7 +171,14 @@ extern "C" fn jk_hal_start(x0: u64) -> ! {
     super::set_timer(None);
     cpu::mark_online();
 
-    upcall::jk_main(BOOT_INFO.call_once(|| BootInfo { ram, cmdline, payload, cpus }))
+    // The PL031 real-time clock: its data register counts seconds since
+    // the Unix epoch. Read once; time is kept by the counter from here on.
+    let wall_clock = fdt.find_compatible("arm,pl031").and_then(|(rtc, cells)| rtc.reg(cells).next()).map(|(addr, _)| {
+        let rtc = Mmio::map(PhysAddr(addr), 0x1000);
+        u64::from(rtc.read::<u32>(0))
+    });
+
+    upcall::jk_main(BOOT_INFO.call_once(|| BootInfo { ram, cmdline, payload, cpus, seed, wall_clock }))
 }
 
 /// Replaces the boot tables: RAM in the direct map without execute

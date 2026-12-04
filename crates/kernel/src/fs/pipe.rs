@@ -62,8 +62,20 @@ impl File for Reader {
                 state.data.drain(..n).collect()
             };
             if !taken.is_empty() {
+                let before = io.done();
+                let result = io.put(&taken);
+                let copied = io.done() - before;
+                if copied < taken.len() {
+                    // The application's buffer was not all there: what did
+                    // not reach it goes back to the front of the pipe, as
+                    // if it had never been read.
+                    let mut state = pipe.state.lock();
+                    for &byte in taken[copied..].iter().rev() {
+                        state.data.push_front(byte);
+                    }
+                }
                 pipe.hub.notify();
-                return io.put(&taken);
+                return if copied > 0 { Ok(copied) } else { result };
             }
             if nonblock {
                 return Err(Errno::EAGAIN);

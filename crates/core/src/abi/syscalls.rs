@@ -115,7 +115,7 @@ syscalls! {
     Clone3, "clone3", Some(435), Some(435), Stub, "ENOSYS: C libraries fall back to clone";
     Futex, "futex", Some(202), Some(98), Partial, "WAIT, WAKE, REQUEUE, CMP_REQUEUE, WAIT_BITSET and WAKE_BITSET; no priority inheritance, no WAKE_OP";
     SetTidAddress, "set_tid_address", Some(218), Some(96), Full, "";
-    SetRobustList, "set_robust_list", Some(273), Some(99), Partial, "the list is recorded but not walked when a thread dies";
+    SetRobustList, "set_robust_list", Some(273), Some(99), Partial, "locks of a dying thread are released with FUTEX_OWNER_DIED; priority-inheriting locks are not woken";
     GetRobustList, "get_robust_list", Some(274), Some(100), Partial, "the calling thread only";
     Rseq, "rseq", Some(334), Some(293), Stub, "ENOSYS: restartable sequences are optional";
     Getpid, "getpid", Some(39), Some(172), Full, "";
@@ -169,7 +169,7 @@ syscalls! {
     Getitimer, "getitimer", Some(36), Some(102), Partial, "ITIMER_REAL only";
     Alarm, "alarm", Some(37), None, Full, "";
     // System.
-    Getrandom, "getrandom", Some(318), Some(278), Partial, "not yet seeded from the host's entropy device";
+    Getrandom, "getrandom", Some(318), Some(278), Partial, "never blocks: if the machine gives no entropy at boot the kernel says so and goes on";
 }
 
 /// Architectures the table has numbers for.

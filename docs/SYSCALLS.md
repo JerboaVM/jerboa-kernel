@@ -78,7 +78,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `clone3` | 435 | 435 | stub | ENOSYS: C libraries fall back to clone |
 | `futex` | 202 | 98 | partial | WAIT, WAKE, REQUEUE, CMP_REQUEUE, WAIT_BITSET and WAKE_BITSET; no priority inheritance, no WAKE_OP |
 | `set_tid_address` | 218 | 96 | full |  |
-| `set_robust_list` | 273 | 99 | partial | the list is recorded but not walked when a thread dies |
+| `set_robust_list` | 273 | 99 | partial | locks of a dying thread are released with FUTEX_OWNER_DIED; priority-inheriting locks are not woken |
 | `get_robust_list` | 274 | 100 | partial | the calling thread only |
 | `rseq` | 334 | 293 | stub | ENOSYS: restartable sequences are optional |
 | `getpid` | 39 | 172 | full |  |
@@ -129,4 +129,4 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `setitimer` | 38 | 103 | partial | ITIMER_REAL only |
 | `getitimer` | 36 | 102 | partial | ITIMER_REAL only |
 | `alarm` | 37 | n/a | full |  |
-| `getrandom` | 318 | 278 | partial | not yet seeded from the host's entropy device |
+| `getrandom` | 318 | 278 | partial | never blocks: if the machine gives no entropy at boot the kernel says so and goes on |

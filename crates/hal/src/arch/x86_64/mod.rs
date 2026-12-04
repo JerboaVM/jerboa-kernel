@@ -62,6 +62,32 @@ pub(crate) fn cpuid(leaf: u32, subleaf: u32) -> [u32; 4] {
     [r.eax, r.ebx, r.ecx, r.edx]
 }
 
+/// A number from RDSEED, or from RDRAND where there is no RDSEED.
+pub(crate) fn hardware_random() -> Option<u64> {
+    let rdrand = cpuid(1, 0)[2] & (1 << 30) != 0;
+    let rdseed = cpuid(0, 0)[0] >= 7 && cpuid(7, 0)[1] & (1 << 18) != 0;
+    // Both may fail for a moment when the generator is drained: try a few
+    // times, as the manufacturers recommend.
+    for _ in 0..16 {
+        let (value, ok): (u64, u8);
+        if rdseed {
+            // SAFETY: CPUID says the instruction exists; it only writes
+            // the two registers named.
+            unsafe { asm!("rdseed {v}", "setc {ok}", v = out(reg) value, ok = out(reg_byte) ok, options(nomem, nostack)) };
+        } else if rdrand {
+            // SAFETY: as above.
+            unsafe { asm!("rdrand {v}", "setc {ok}", v = out(reg) value, ok = out(reg_byte) ok, options(nomem, nostack)) };
+        } else {
+            return None;
+        }
+        if ok != 0 {
+            return Some(value);
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
+
 /// What this CPU model supports, read once.
 pub(crate) struct Features {
     pub x2apic: bool,

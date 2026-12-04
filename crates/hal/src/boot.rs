@@ -106,6 +106,42 @@ pub struct BootInfo {
     pub payload: Option<(PhysAddr, usize)>,
     /// CPUs the machine has, the boot CPU included.
     pub cpus: usize,
+    /// Random bytes the VMM generated for this boot (`/chosen/rng-seed`),
+    /// empty where the machine has no way to pass them.
+    pub seed: Seed,
+    /// The wall-clock time read from the machine's clock at boot, in
+    /// seconds since the Unix epoch, where the machine has one.
+    pub wall_clock: Option<u64>,
+}
+
+/// Most seed bytes kept from the VMM.
+pub const MAX_SEED: usize = 64;
+
+/// Entropy handed over at boot.
+#[derive(Clone, Copy)]
+pub struct Seed {
+    bytes: [u8; MAX_SEED],
+    len: usize,
+}
+
+impl Seed {
+    /// No seed.
+    pub const fn empty() -> Self {
+        Self { bytes: [0; MAX_SEED], len: 0 }
+    }
+
+    /// The first `MAX_SEED` bytes of `data`.
+    pub(crate) fn from_bytes(data: &[u8]) -> Self {
+        let mut seed = Self::empty();
+        seed.len = data.len().min(MAX_SEED);
+        seed.bytes[..seed.len].copy_from_slice(&data[..seed.len]);
+        seed
+    }
+
+    /// The bytes.
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
 }
 
 /// A payload named on the command line as `payload=ADDRESS,LENGTH` (both

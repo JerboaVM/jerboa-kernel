@@ -135,6 +135,13 @@ pub fn request_resched(cpu: usize) {
     }
 }
 
+/// A random number from the processor's own generator (RDSEED or RDRAND
+/// on x86_64, RNDR on ARM64), or `None` when it has none or it gave
+/// nothing this time.
+pub fn hardware_random() -> Option<u64> {
+    arch::hardware_random()
+}
+
 /// Reads and clears this CPU's reschedule request.
 pub fn take_resched() -> bool {
     this().need_resched.swap(false, Ordering::AcqRel)
