@@ -123,6 +123,19 @@ pub struct BootInfo {
     /// The wall-clock time read from the machine's clock at boot, in
     /// seconds since the Unix epoch, where the machine has one.
     pub wall_clock: Option<u64>,
+    /// The PCI bus, where the devices are.
+    pub pci: Option<PciHost>,
+}
+
+/// The PCI host bridge as the machine describes it.
+#[derive(Debug, Clone, Copy)]
+pub struct PciHost {
+    /// The configuration space of bus 0 (ECAM): 4 KiB per function.
+    pub ecam: PhysAddr,
+    /// Buses the configuration space covers.
+    pub buses: u32,
+    /// The window device registers are placed in: start and length.
+    pub mmio: (u64, u64),
 }
 
 /// Most seed bytes kept from the VMM.

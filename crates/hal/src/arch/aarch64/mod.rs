@@ -383,6 +383,7 @@ pub(crate) fn send_resched_ipi(cpu: usize) {
     );
 }
 
+pub(crate) use gic::msi_alloc;
 pub(crate) use start::start_secondaries;
 
 // ------------------------------------------------------ threads and users

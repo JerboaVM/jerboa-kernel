@@ -246,6 +246,50 @@ fn scan_for_rsdp() -> u64 {
         .map_or(0, |i| 0xe_0000 + i as u64 * 16)
 }
 
+/// Finds the ACPI table with a signature.
+fn find_table(rsdp: u64, signature: &[u8; 4]) -> Option<&'static [u8]> {
+    // SAFETY: firmware data, not modified while the kernel boots.
+    let r = unsafe { phys_bytes(rsdp, 36)? };
+    if &r[..8] != b"RSD PTR " {
+        return None;
+    }
+    let (root, wide) = if r[15] >= 2 && le64(r, 24) != 0 {
+        (le64(r, 24), true)
+    } else {
+        (u64::from(le32(r, 16)), false)
+    };
+    let root = acpi_table(root)?;
+    let width = if wide { 8 } else { 4 };
+    root[36..].chunks_exact(width).find_map(|c| {
+        let table = acpi_table(if wide {
+            le64(c, 0)
+        } else {
+            u64::from(le32(c, 0))
+        })?;
+        (&table[..4] == signature).then_some(table)
+    })
+}
+
+/// The window device registers are placed in. ACPI describes it in the
+/// DSDT, in a language this kernel does not interpret; the machine contract
+/// fixes it, and it is free on the QEMU machine the tests use as well.
+const PCI_MMIO: (u64, u64) = (0xc000_0000, 0x2000_0000);
+
+/// Reads where the PCI configuration space is from the MCFG table.
+fn find_pci(rsdp: u64) -> Option<boot::PciHost> {
+    let mcfg = find_table(rsdp, b"MCFG")?;
+    // After the header and eight reserved bytes: base, segment, first and
+    // last bus. Only segment 0 from bus 0 is used.
+    mcfg.get(44..)?.chunks_exact(16).find_map(|e| {
+        let (base, segment, first, last) = (le64(e, 0), le32(e, 8) & 0xffff, e[10], e[11]);
+        (segment == 0 && first == 0 && base != 0).then(|| boot::PciHost {
+            ecam: PhysAddr(base),
+            buses: u32::from(last) + 1,
+            mmio: PCI_MMIO,
+        })
+    })
+}
+
 /// Reads the APIC ids of the enabled CPUs from the MADT into the per-CPU
 /// slots, the boot CPU first. Returns how many CPUs there are.
 fn find_cpus(rsdp: u64, boot_apic_id: u32) -> usize {
@@ -257,29 +301,9 @@ fn find_cpus(rsdp: u64, boot_apic_id: u32) -> usize {
             cpus += 1;
         }
     };
-    let madt = (|| {
-        // SAFETY: firmware data, not modified while the kernel boots.
-        let r = unsafe { phys_bytes(rsdp, 36)? };
-        if &r[..8] != b"RSD PTR " {
-            return None;
-        }
-        let (root, wide) = if r[15] >= 2 && le64(r, 24) != 0 {
-            (le64(r, 24), true)
-        } else {
-            (u64::from(le32(r, 16)), false)
-        };
-        let root = acpi_table(root)?;
-        let width = if wide { 8 } else { 4 };
-        root[36..].chunks_exact(width).find_map(|c| {
-            let table = acpi_table(if wide {
-                le64(c, 0)
-            } else {
-                u64::from(le32(c, 0))
-            })?;
-            (&table[..4] == b"APIC").then_some(table)
-        })
-    })();
-    let Some(madt) = madt else { return 1 };
+    let Some(madt) = find_table(rsdp, b"APIC") else {
+        return 1;
+    };
     let mut at = 44;
     while at + 2 <= madt.len() {
         let (kind, len) = (madt[at], madt[at + 1] as usize);
@@ -350,7 +374,9 @@ extern "C" fn jk_hal_start(start_info: u64) -> ! {
         .or_else(|| boot::payload_from_cmdline(cmdline, &ram));
 
     let boot_apic_id = apic::init_cpu();
-    let cpus = find_cpus(if rsdp != 0 { rsdp } else { scan_for_rsdp() }, boot_apic_id);
+    let rsdp = if rsdp != 0 { rsdp } else { scan_for_rsdp() };
+    let cpus = find_cpus(rsdp, boot_apic_id);
+    let pci = find_pci(rsdp);
 
     // Free memory: RAM without the first megabyte (firmware tables, the
     // start-up code of the other CPUs), the kernel image and the payload.
@@ -380,6 +406,7 @@ extern "C" fn jk_hal_start(start_info: u64) -> ! {
         cpus,
         seed: boot::Seed::from_bytes(&[]),
         wall_clock: None,
+        pci,
     }))
 }
 

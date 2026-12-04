@@ -19,6 +19,7 @@ use jk_hal::{TrapFrame, cpu, power, println};
 
 pub mod arch;
 pub mod debug;
+pub mod dev;
 pub mod fs;
 pub mod futex;
 pub mod loader;
@@ -44,6 +45,9 @@ struct Options {
     dump: bool,
     /// `selftest=panic`: panic instead of starting the program.
     selftest_panic: bool,
+    /// `selftest=disk`: exercise the last disk, destroying what it holds,
+    /// instead of starting the program.
+    selftest_disk: bool,
     /// `time=SECONDS`: the wall-clock time at boot, in seconds since the
     /// Unix epoch, for a machine without a clock.
     time: Option<u64>,
@@ -60,6 +64,7 @@ fn parse_cmdline(cmdline: &str) -> Options {
         env: Vec::new(),
         dump: false,
         selftest_panic: false,
+        selftest_disk: false,
         time: None,
         aslr: true,
     };
@@ -76,6 +81,8 @@ fn parse_cmdline(cmdline: &str) -> Options {
             options.dump = true;
         } else if word == "selftest=panic" {
             options.selftest_panic = true;
+        } else if word == "selftest=disk" {
+            options.selftest_disk = true;
         } else if word == "aslr=off" {
             options.aslr = false;
         } else if let Some(seconds) = word.strip_prefix("time=") {
@@ -108,6 +115,22 @@ pub fn main(boot: &'static BootInfo) -> ! {
     );
     let cpus = cpu::start_secondaries();
     klog!("{cpus} of {} CPUs online", boot.cpus);
+    dev::init(boot);
+
+    if options.selftest_disk {
+        let started = sched::spawn(
+            sched::Spawn {
+                name: "selftest",
+                process: None,
+                tls: None,
+                inherit: false,
+            },
+            || shutdown(dev::selftest::disk()),
+        );
+        assert!(started.is_some(), "no memory to start the self-test");
+        cpu::irq_enable();
+        sched::idle_loop()
+    }
 
     let Some((addr, len)) = boot.payload else {
         klog!("no program to run: boot with a payload (-initrd on QEMU)");

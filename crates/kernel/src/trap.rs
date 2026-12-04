@@ -99,5 +99,5 @@ pub fn timer() {
 
 /// A device interrupt.
 pub fn irq(irq: u32) {
-    klog!("unexpected interrupt {irq}");
+    crate::dev::interrupt(irq);
 }

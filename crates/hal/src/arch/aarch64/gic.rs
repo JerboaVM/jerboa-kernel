@@ -2,6 +2,7 @@
 //! interface.
 
 use core::arch::asm;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::addr::PhysAddr;
 use crate::paging::Mmio;
@@ -112,7 +113,6 @@ pub(crate) fn init_cpu() {
 }
 
 /// Enables shared interrupt `intid`, edge or level triggered, on the boot CPU.
-#[allow(dead_code)] // Used by device drivers from the storage phase on.
 pub(crate) fn enable_spi(intid: u32, edge: bool) {
     let d = GICD.get().expect("GIC not mapped");
     let intid = intid as usize;
@@ -128,6 +128,48 @@ pub(crate) fn enable_spi(intid: u32, edge: bool) {
         },
     );
     d.write::<u32>(GICD_ISENABLER + (intid / 32) * 4, 1 << (intid % 32));
+}
+
+/// The GICv2m frame: its doorbell and the interrupts it can raise.
+struct V2m {
+    doorbell: u64,
+    next: AtomicU32,
+    end: u32,
+}
+
+static V2M: Once<V2m> = Once::new();
+
+/// Finds out which shared interrupts the GICv2m frame at `base` raises.
+pub(crate) fn init_v2m(base: u64) {
+    let frame = Mmio::map(PhysAddr(base), 0x1000);
+    // MSI_TYPER: the first interrupt and how many.
+    let typer = frame.read::<u32>(0x008);
+    let (first, count) = (typer >> 16 & 0x3ff, typer & 0x3ff);
+    if first < 32 || count == 0 || first + count > 1020 {
+        return;
+    }
+    V2M.call_once(|| V2m {
+        doorbell: base + 0x040,
+        next: AtomicU32::new(first),
+        end: first + count,
+    });
+}
+
+/// Allocates a message-signalled interrupt.
+pub(crate) fn msi_alloc() -> Option<crate::irq::Msi> {
+    let v2m = V2M.get()?;
+    let intid = v2m
+        .next
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |next| {
+            (next < v2m.end).then_some(next + 1)
+        })
+        .ok()?;
+    enable_spi(intid, true);
+    Some(crate::irq::Msi {
+        irq: intid,
+        address: v2m.doorbell,
+        data: intid,
+    })
 }
 
 /// Takes the highest priority pending interrupt, or `None`.

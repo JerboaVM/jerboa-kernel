@@ -565,7 +565,7 @@ pub(crate) fn tsc_at(ns: u64) -> u64 {
     TSC_BASE.load(Ordering::Relaxed).wrapping_add(ticks)
 }
 
-pub(crate) use apic::set_timer;
+pub(crate) use apic::{msi_alloc, set_timer};
 
 // ----------------------------------------------------------------- power
 

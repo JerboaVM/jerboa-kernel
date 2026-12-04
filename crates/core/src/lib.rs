@@ -19,4 +19,6 @@ pub mod chacha;
 pub mod elf;
 pub mod fdt;
 pub mod layout;
+pub mod pci;
 pub mod vdso;
+pub mod virtq;

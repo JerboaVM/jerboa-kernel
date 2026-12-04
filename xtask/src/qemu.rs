@@ -1,4 +1,5 @@
-//! Starting a VM under QEMU and reading its console.
+//! Starting a VM, under QEMU or under Spark (the Jerboa VMM), and reading
+//! its console.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -7,17 +8,105 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::symbols::Symbols;
-use crate::{Arch, Options, PROGRAMS, build_kernel, build_program};
+use crate::{Arch, Options, PROGRAMS, build_kernel, build_program, root};
 
 /// Where the test payload is placed in guest memory on ARM64. QEMU loads no
 /// initial RAM disk for an ELF kernel there, so the generic loader device
 /// puts the file at this address and the kernel is told on its command line.
 const ARM_PAYLOAD_ADDR: u64 = 0x4800_0000;
 
+/// A VMM the suite knows how to start.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VmmKind {
+    Qemu,
+    Spark,
+}
+
+/// The VMM a VM runs on.
+pub enum Vmm {
+    Qemu,
+    /// The path of a Spark binary that can start VMs.
+    Spark(PathBuf),
+}
+
+impl Vmm {
+    /// The VMM for a VM of `arch`, with disks or without: the one asked
+    /// for, or QEMU wherever QEMU can do it. `Err` says why there is none.
+    pub fn choose(asked: Option<VmmKind>, arch: Arch, disks: bool) -> Result<Vmm, String> {
+        // QEMU's ARM64 machine offers message-signalled interrupts only
+        // through an interrupt translation service that Hypervisor.framework
+        // does not provide; the contract's GICv2m frame is Spark's.
+        let needs_spark = arch == Arch::Aarch64 && disks;
+        match asked {
+            Some(VmmKind::Qemu) if needs_spark => Err(
+                "QEMU's ARM64 machine has no message-signalled interrupts: devices need Spark"
+                    .into(),
+            ),
+            Some(VmmKind::Qemu) => Ok(Vmm::Qemu),
+            None if !needs_spark => Ok(Vmm::Qemu),
+            _ if arch != Arch::host() => Err(format!(
+                "Spark only runs {} guests here",
+                Arch::host().name()
+            )),
+            _ => spark().map(Vmm::Spark),
+        }
+    }
+}
+
+/// Finds a Spark binary and makes it able to start VMs.
+fn spark() -> Result<PathBuf, String> {
+    let sibling = root().parent().map(|p| p.join("spark")).unwrap_or_default();
+    let source = match std::env::var_os("JK_SPARK") {
+        Some(path) => PathBuf::from(path),
+        None => ["release", "debug"]
+            .iter()
+            .map(|profile| sibling.join("target").join(profile).join("spark"))
+            .filter(|p| p.is_file())
+            .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+            .ok_or_else(|| format!("no Spark binary under {} (set JK_SPARK)", sibling.display()))?,
+    };
+    if !cfg!(target_os = "macos") {
+        return Ok(source);
+    }
+    // macOS lets only binaries signed with the hypervisor entitlement
+    // create VMs, and a build does not sign. Sign a copy of our own rather
+    // than touch another project's build output.
+    let copy = root().join("target").join("xtask").join("spark");
+    let newer = |a: &Path, b: &Path| {
+        let time = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        time(a) > time(b)
+    };
+    if !copy.is_file() || newer(&source, &copy) {
+        let dir = copy.parent().expect("the copy has a directory");
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        std::fs::copy(&source, &copy).map_err(|e| format!("{}: {e}", source.display()))?;
+        let entitlements = sibling.join("entitlements.plist");
+        let signed = Command::new("codesign")
+            .args(["--sign", "-", "--force", "--entitlements"])
+            .arg(&entitlements)
+            .arg(&copy)
+            .output()
+            .map_err(|e| format!("codesign: {e}"))?;
+        if !signed.status.success() {
+            let _ = std::fs::remove_file(&copy);
+            return Err(format!(
+                "codesign: {}",
+                String::from_utf8_lossy(&signed.stderr).trim()
+            ));
+        }
+    }
+    Ok(copy)
+}
+
 pub struct Vm<'a> {
     pub arch: Arch,
+    pub vmm: &'a Vmm,
     pub kernel: &'a Path,
-    pub payload: &'a Path,
+    /// The program, loaded into memory by the VMM. A VM without one only
+    /// runs what the kernel's own options ask for.
+    pub payload: Option<&'a Path>,
+    /// Disk images, the root disk first.
+    pub disks: &'a [PathBuf],
     pub smp: u32,
     pub mem_mib: u32,
     /// Kernel options, before the program's arguments.
@@ -44,10 +133,62 @@ fn accelerated(arch: Arch) -> bool {
 }
 
 impl Vm<'_> {
+    /// The kernel command line: `first`, the options, and the program's
+    /// arguments after `--`.
+    fn cmdline(&self, first: &str) -> Result<String, String> {
+        let mut cmdline = String::from(first);
+        cmdline.push_str(self.append);
+        if !self.args.is_empty() {
+            cmdline.push_str(" --");
+            for a in self.args {
+                if a.contains(char::is_whitespace) {
+                    return Err(format!(
+                        "argument {a:?} has white space, which the kernel command line cannot carry"
+                    ));
+                }
+                cmdline.push(' ');
+                cmdline.push_str(a);
+            }
+        }
+        Ok(cmdline.trim().to_string())
+    }
+
     pub fn command(&self) -> Result<Command, String> {
-        let size = std::fs::metadata(self.payload)
-            .map_err(|e| format!("{}: {e}", self.payload.display()))?
-            .len();
+        match self.vmm {
+            Vmm::Qemu => self.qemu(),
+            Vmm::Spark(spark) => self.spark(spark),
+        }
+    }
+
+    fn spark(&self, spark: &Path) -> Result<Command, String> {
+        let mut c = Command::new(spark);
+        c.arg("run").arg("--kernel").arg(self.kernel);
+        c.args([
+            "--cpus",
+            &self.smp.to_string(),
+            "--memory",
+            &self.mem_mib.to_string(),
+        ]);
+        if let Some(payload) = self.payload {
+            c.arg("--initrd").arg(payload);
+        }
+        for disk in self.disks {
+            c.arg("--disk").arg(disk);
+        }
+        c.arg("--bootargs").arg(self.cmdline("")?);
+        if self.gdb {
+            c.args(["--gdb", "1234", "--gdb-wait"]);
+        }
+        Ok(c)
+    }
+
+    fn qemu(&self) -> Result<Command, String> {
+        let size = match self.payload {
+            Some(payload) => std::fs::metadata(payload)
+                .map_err(|e| format!("{}: {e}", payload.display()))?
+                .len(),
+            None => 0,
+        };
         let accel = if !accelerated(self.arch) {
             "tcg"
         } else if cfg!(target_os = "macos") {
@@ -60,20 +201,24 @@ impl Vm<'_> {
         match self.arch {
             Arch::Aarch64 => {
                 c.args(["-machine", "virt,gic-version=3"]);
-                c.args([
-                    "-device",
-                    &format!(
-                        "loader,file={},addr={ARM_PAYLOAD_ADDR:#x},force-raw=on",
-                        self.payload.display()
-                    ),
-                ]);
-                cmdline.push_str(&format!("payload={ARM_PAYLOAD_ADDR:#x},{size} "));
+                if let Some(payload) = self.payload {
+                    c.args([
+                        "-device",
+                        &format!(
+                            "loader,file={},addr={ARM_PAYLOAD_ADDR:#x},force-raw=on",
+                            payload.display()
+                        ),
+                    ]);
+                    cmdline.push_str(&format!("payload={ARM_PAYLOAD_ADDR:#x},{size} "));
+                }
             }
             Arch::X86_64 => {
                 c.args(["-machine", "q35"]);
                 // The program's exit status reaches QEMU's through this port.
                 c.args(["-device", "isa-debug-exit,iobase=0x501,iosize=1"]);
-                c.arg("-initrd").arg(self.payload);
+                if let Some(payload) = self.payload {
+                    c.arg("-initrd").arg(payload);
+                }
                 // The contract's x86_64 machine has no clock chip: the time
                 // comes over the control channel, and until the kernel
                 // drives it, from here.
@@ -105,20 +250,22 @@ impl Vm<'_> {
             "-no-reboot",
         ]);
         c.arg("-kernel").arg(self.kernel);
-        cmdline.push_str(self.append);
-        if !self.args.is_empty() {
-            cmdline.push_str(" --");
-            for a in self.args {
-                if a.contains(char::is_whitespace) {
-                    return Err(format!(
-                        "argument {a:?} has white space, which the kernel command line cannot carry"
-                    ));
-                }
-                cmdline.push(' ');
-                cmdline.push_str(a);
-            }
+        // The contract's slots: the root disk in 8, volumes from 9.
+        for (i, disk) in self.disks.iter().enumerate() {
+            c.args([
+                "-drive",
+                &format!(
+                    "file={},format=raw,if=none,id=disk{i},cache=writeback,discard=unmap",
+                    disk.display()
+                ),
+                "-device",
+                &format!(
+                    "virtio-blk-pci,drive=disk{i},disable-legacy=on,addr={}",
+                    8 + i
+                ),
+            ]);
         }
-        c.arg("-append").arg(cmdline.trim());
+        c.arg("-append").arg(self.cmdline(&cmdline)?);
         if self.gdb {
             c.args(["-gdb", "tcp:127.0.0.1:1234", "-S"]);
         }
@@ -146,7 +293,7 @@ impl Vm<'_> {
         let err = child.stderr.take().expect("stderr is piped");
         for (prefix, stream) in [
             ("", Box::new(out) as Box<dyn std::io::Read + Send>),
-            ("qemu: ", Box::new(err)),
+            ("vmm: ", Box::new(err)),
         ] {
             let tx = tx.clone();
             readers.push(std::thread::spawn(move || {
@@ -186,10 +333,12 @@ impl Vm<'_> {
             console.push(line);
         }
         if timed_out {
-            // Killing QEMU closes its pipes, which ends the readers.
+            // Killing the VMM closes its pipes, which ends the readers.
             let _ = child.kill();
         }
-        let status = child.wait().map_err(|e| format!("waiting for QEMU: {e}"))?;
+        let status = child
+            .wait()
+            .map_err(|e| format!("waiting for the VMM: {e}"))?;
         for r in readers {
             let _ = r.join();
         }
@@ -232,6 +381,7 @@ pub fn run_command(o: &Options) -> Result<u8, String> {
     };
     let kernel = build_kernel(arch, o.release)?;
     let payload = resolve_program(arch, program)?;
+    let vmm = Vmm::choose(o.vmm, arch, !o.disks.is_empty())?;
     let name = Path::new(program)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -240,8 +390,10 @@ pub fn run_command(o: &Options) -> Result<u8, String> {
     argv.extend(args.iter().cloned());
     let vm = Vm {
         arch,
+        vmm: &vmm,
         kernel: &kernel,
-        payload: &payload,
+        payload: Some(&payload),
+        disks: &o.disks,
         smp: o.smp,
         mem_mib: o.mem_mib,
         append: &o.append,

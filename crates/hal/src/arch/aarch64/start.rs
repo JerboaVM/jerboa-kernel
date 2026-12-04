@@ -204,6 +204,37 @@ extern "C" fn jk_hal_start(x0: u64) -> ! {
             u64::from(rtc.read::<u32>(0))
         });
 
+    // Message-signalled interrupts: a GICv2m frame turns a write by a
+    // device into one of a range of shared interrupts.
+    if let Some((addr, _)) = fdt
+        .find_compatible("arm,gic-v2m-frame")
+        .and_then(|(frame, cells)| frame.reg(cells).next())
+    {
+        gic::init_v2m(addr);
+    }
+
+    let pci = fdt
+        .find_compatible("pci-host-ecam-generic")
+        .and_then(|(host, cells)| {
+            let (ecam, ecam_len) = host.reg(cells).next()?;
+            // Each range is the address on the bus (three cells, the first
+            // says what kind), the address the CPU sees and the size.
+            let parent = cells.address as usize;
+            let width = 12 + parent * 4 + 8;
+            let mmio = host.prop("ranges")?.chunks_exact(width).find_map(|range| {
+                let kind = fdt::read_cells(range, 0, 1)? >> 24 & 3;
+                let start = fdt::read_cells(range, 12, parent)?;
+                let len = fdt::read_cells(range, 12 + parent * 4, 2)?;
+                // 32-bit memory space: every register block fits there.
+                (kind == 2 && start.checked_add(len)? <= 1 << 32).then_some((start, len))
+            })?;
+            Some(boot::PciHost {
+                ecam: PhysAddr(ecam),
+                buses: (ecam_len >> 20).clamp(1, 256) as u32,
+                mmio,
+            })
+        });
+
     upcall::jk_main(BOOT_INFO.call_once(|| BootInfo {
         ram,
         cmdline,
@@ -211,6 +242,7 @@ extern "C" fn jk_hal_start(x0: u64) -> ! {
         cpus,
         seed,
         wall_clock,
+        pci,
     }))
 }
 

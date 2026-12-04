@@ -8,6 +8,29 @@ use crate::addr::PhysAddr;
 use crate::paging::Mmio;
 use crate::sync::Once;
 
+/// Vectors handed to devices: above the exceptions and the legacy range,
+/// below the kernel's own.
+const VECTOR_DEVICES: core::ops::Range<u32> = 0x40..0xf0;
+static NEXT_DEVICE_VECTOR: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(VECTOR_DEVICES.start);
+
+/// Allocates a message-signalled interrupt: a vector of the boot CPU.
+pub(crate) fn msi_alloc() -> Option<crate::irq::Msi> {
+    let vector = NEXT_DEVICE_VECTOR
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |next| {
+            (next < VECTOR_DEVICES.end).then_some(next + 1)
+        })
+        .ok()?;
+    // The message is the destination CPU in the address and the vector,
+    // fixed delivery and edge triggered, in the data.
+    let apic_id = crate::cpu::slot_peek(0).arch.apic_id.get();
+    (apic_id < 256).then_some(crate::irq::Msi {
+        irq: vector,
+        address: 0xfee0_0000 | u64::from(apic_id) << 12,
+        data: vector,
+    })
+}
+
 pub(crate) const VECTOR_TIMER: u64 = 0xf0;
 pub(crate) const VECTOR_RESCHED: u64 = 0xf1;
 pub(crate) const VECTOR_TLB: u64 = 0xf2;

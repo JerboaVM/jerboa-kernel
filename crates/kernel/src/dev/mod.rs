@@ -1,0 +1,88 @@
+//! Devices: the PCI bus, the virtio transport and the drivers above it.
+//!
+//! Everything a device says is input. The parsing of what it says lives in
+//! `jk-core`, where it is tested on the host; this module maps registers,
+//! shares memory and waits for interrupts.
+
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use jk_hal::boot::BootInfo;
+use jk_hal::sync::{Once, SpinLock};
+
+use crate::klog;
+
+pub mod blk;
+pub mod pci;
+pub mod selftest;
+pub mod virtio;
+
+type Handler = Arc<dyn Fn() + Send + Sync>;
+
+/// Who handles each device interrupt. A few entries, searched in order.
+static HANDLERS: SpinLock<Vec<(u32, Handler)>> = SpinLock::new(Vec::new());
+
+/// Calls `handler` each time interrupt `irq` arrives. It runs with
+/// interrupts off and must not sleep.
+pub fn on_interrupt(irq: u32, handler: Handler) {
+    HANDLERS.lock().push((irq, handler));
+}
+
+/// A device interrupt arrived.
+pub fn interrupt(irq: u32) {
+    let handler = HANDLERS
+        .lock()
+        .iter()
+        .find(|(n, _)| *n == irq)
+        .map(|(_, h)| h.clone());
+    match handler {
+        // Called without the table locked: a handler may wake threads.
+        Some(handler) => handler(),
+        None => klog!("unexpected interrupt {irq}"),
+    }
+}
+
+/// The disks, in slot order: the first is the root disk.
+static DISKS: Once<Vec<Arc<blk::Disk>>> = Once::new();
+
+pub fn disks() -> &'static [Arc<blk::Disk>] {
+    DISKS.get().map_or(&[], |d| d.as_slice())
+}
+
+/// Finds the devices of the machine and starts a driver for each one this
+/// kernel knows. Called once by the boot CPU; a device that cannot be
+/// driven is reported and left alone.
+pub fn init(boot: &BootInfo) {
+    let mut disks = Vec::new();
+    if let Some(host) = boot.pci {
+        let bus: &'static pci::Bus =
+            alloc::boxed::Box::leak(alloc::boxed::Box::new(pci::Bus::new(host)));
+        for function in bus.scan() {
+            let Some(kind) = function.config.virtio_type() else {
+                continue;
+            };
+            let slot = function.slot;
+            match kind {
+                virtio::TYPE_BLOCK => match blk::Disk::start(bus, function) {
+                    Ok(disk) => {
+                        klog!(
+                            "disk {}: slot {slot}, {} MiB{}",
+                            disks.len(),
+                            disk.sectors() >> 11,
+                            if disk.is_read_only() {
+                                ", read-only"
+                            } else {
+                                ""
+                            }
+                        );
+                        disks.push(disk);
+                    }
+                    Err(e) => klog!("virtio-blk in slot {slot}: {e:?}"),
+                },
+                // Drivers of later phases.
+                _ => {}
+            }
+        }
+    }
+    DISKS.call_once(|| disks);
+}

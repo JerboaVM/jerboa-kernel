@@ -101,12 +101,32 @@ yet: what follows is the part that exists.
   place through extents, metadata through a journal, atomic namespace
   operations, `fsync` that means it, and a full consistency check. It is a
   library without hardware: nothing in the kernel mounts it yet.
+- Devices: the PCI bus (ECAM from the device tree or ACPI MCFG; register
+  ranges kept where the VMM put them or placed by the kernel), the virtio
+  transport (modern, MSI-X, split queues with event index) and the
+  virtio-blk driver with flush and discard. Interrupts are message
+  signalled: GICv2m on ARM64, local APIC vectors on x86_64.
+- What a device says is parsed in `jk-core` and tested on the host: the
+  queue against a device written from the specification, including one
+  that lies; the PCI capabilities against malformed and looping lists.
+- The test driver starts VMs on Spark as well as on QEMU (`--vmm`), and
+  attaches disks (`--disk`).
 
-Verified: `cargo test -p jk-core` (71 passed), and the randomized crash
-tests with 700 seeds (`BURROW_SOAK=700 cargo test -p jk-core burrow`,
-29 passed in 388 s). Soaks of 150 and 400 seeds each found a bug that the
-default run did not; both are fixed and described in `burrow/tests.rs`.
+Verified on an Apple Silicon Mac: `cargo test -p jk-core` (85 passed); the
+randomized crash tests with 700 seeds (`BURROW_SOAK=700 cargo test -p
+jk-core burrow`, 29 passed in 388 s; soaks of 150 and 400 seeds each found
+a bug that the default run did not, both fixed and described in
+`burrow/tests.rs`); `cargo xtask test` (45 passed, 3 skipped: glibc on
+x86_64), where the disk tests run on QEMU for x86_64 (TCG) and on Spark for
+ARM64 (HVF); and the whole ARM64 suite on Spark, `cargo xtask test --arch
+aarch64 --vmm spark` (24 passed), which B2 had left unverified.
 
-Not done: the virtio-blk driver, the kernel's file layer and page cache,
+Not verified: devices on ARM64 under QEMU, which cannot work there (its
+`virt` machine has no message-signalled interrupts under HVF), x86_64 on
+Spark and with hardware virtualization, and a device that returns errors
+or breaks the queue's rules against the real driver (the queue's part is
+tested on the host).
+
+Not done: the kernel's file layer and page cache, the control channel,
 boot from disk, the tool that builds a Burrow image, fuzz targets for the
 format, and every measurement against the C kernel.

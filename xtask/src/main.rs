@@ -98,6 +98,11 @@ pub struct Options {
     pub filter: Option<String>,
     pub check: bool,
     pub timeout_secs: u64,
+    /// The VMM asked for; `None` picks QEMU unless the VM needs what only
+    /// Spark has.
+    pub vmm: Option<qemu::VmmKind>,
+    /// Disk images, the root disk first.
+    pub disks: Vec<PathBuf>,
     pub rest: Vec<String>,
 }
 
@@ -256,6 +261,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
         filter: None,
         check: false,
         timeout_secs: 0,
+        vmm: None,
+        disks: Vec::new(),
         rest: Vec::new(),
     };
     let mut it = args.iter();
@@ -279,6 +286,14 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     .map_err(|e| format!("--timeout: {e}"))?
             }
             "--check" => o.check = true,
+            "--vmm" => {
+                o.vmm = Some(match value("--vmm")?.as_str() {
+                    "qemu" => qemu::VmmKind::Qemu,
+                    "spark" => qemu::VmmKind::Spark,
+                    other => return Err(format!("--vmm: {other:?} is not qemu or spark")),
+                })
+            }
+            "--disk" => o.disks.push(PathBuf::from(value("--disk")?)),
             "--" => {
                 o.rest.extend(it.by_ref().cloned());
             }
@@ -304,6 +319,11 @@ cargo xtask <command> [options]
   --smp N  --mem MiB          virtual CPUs (4) and memory (256)
   --append 'OPTIONS'          kernel options: trace=sched,syscall,mm,irq,proc,all,echo
                               env.KEY=VALUE  dump
+  --vmm qemu|spark            the VMM. Default: QEMU, except for ARM64 VMs with
+                              disks, which need Spark (QEMU's ARM64 machine has
+                              no message-signalled interrupts under HVF). Spark
+                              is ../spark/target/{release,debug}/spark or $JK_SPARK
+  --disk IMAGE                run: attach a disk image (repeatable; first is root)
   --gdb                       run: wait for a debugger on localhost:1234
   --timeout SECONDS           run: stop the VM after this long
   --filter TEXT               test: only the tests whose name contains TEXT";
