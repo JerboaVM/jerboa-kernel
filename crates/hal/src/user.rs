@@ -1,0 +1,37 @@
+//! Access to the application's memory.
+//!
+//! User addresses are data from outside: any of them may be unmapped, read
+//! only, or point into the kernel. The copies here check the range and run in
+//! a routine the trap handler knows, so a fault that cannot be resolved makes
+//! the copy fail instead of crashing the kernel.
+
+use crate::addr::USER_END;
+use crate::arch;
+
+/// The user address range was not accessible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BadAddress;
+
+fn check(addr: usize, len: usize) -> Result<(), BadAddress> {
+    match addr.checked_add(len) {
+        Some(end) if end <= USER_END => Ok(()),
+        _ => Err(BadAddress),
+    }
+}
+
+/// Copies `dst.len()` bytes from user address `src`.
+pub fn copy_in(dst: &mut [u8], src: usize) -> Result<(), BadAddress> {
+    check(src, dst.len())?;
+    // SAFETY: the user range is below `USER_END`, the kernel buffer is valid
+    // for writes, and `copy_user` turns faults into a non-zero result.
+    let failed = unsafe { arch::copy_user(dst.as_mut_ptr(), src as *const u8, dst.len()) };
+    if failed == 0 { Ok(()) } else { Err(BadAddress) }
+}
+
+/// Copies `src` to user address `dst`.
+pub fn copy_out(dst: usize, src: &[u8]) -> Result<(), BadAddress> {
+    check(dst, src.len())?;
+    // SAFETY: as in `copy_in`, in the other direction.
+    let failed = unsafe { arch::copy_user(dst as *mut u8, src.as_ptr(), src.len()) };
+    if failed == 0 { Ok(()) } else { Err(BadAddress) }
+}

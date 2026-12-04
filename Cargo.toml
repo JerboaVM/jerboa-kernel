@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/hal", "crates/kernel", "crates/image", "xtask"]
+default-members = ["crates/core", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+# The kernel is always built optimised: an unoptimised kernel needs several
+# times the stack and hides the timing bugs worth finding. Debug info and
+# frame pointers stay on so gdb and the panic backtrace work on what ships.
+[profile.dev]
+opt-level = 2
+debug = "full"
+overflow-checks = true
+debug-assertions = true
+panic = "abort"
+
+[profile.release]
+opt-level = 3
+debug = "full"
+overflow-checks = true
+debug-assertions = false
+panic = "abort"
+lto = "fat"
+codegen-units = 1

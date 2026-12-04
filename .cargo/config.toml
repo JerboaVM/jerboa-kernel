@@ -1,0 +1,10 @@
+[alias]
+xtask = "run --quiet --package xtask --"
+
+# Frame pointers keep the panic backtrace and gdb's unwinding honest. On
+# x86_64 the kernel is linked at a fixed address in the last 2 GiB.
+[target.aarch64-unknown-none-softfloat]
+rustflags = ["-Cforce-frame-pointers=yes"]
+
+[target.x86_64-unknown-none]
+rustflags = ["-Cforce-frame-pointers=yes", "-Crelocation-model=static", "-Ccode-model=kernel"]

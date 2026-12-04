@@ -1,0 +1,194 @@
+//! Exception handling on ARM64.
+
+use core::arch::asm;
+use core::fmt;
+
+use super::gic;
+use crate::addr::USER_END;
+use crate::upcall::{self, Fault};
+use crate::{cpu, thread};
+
+/// The registers of an interrupted context, as the vector code saves them.
+#[repr(C)]
+#[derive(Clone)]
+pub struct TrapFrame {
+    x: [u64; 31],
+    sp: u64,
+    pc: u64,
+    pstate: u64,
+}
+
+impl TrapFrame {
+    /// The registers a thread enters user mode with for the first time.
+    pub fn new_user(entry: usize, sp: usize) -> Self {
+        // PSTATE 0: EL0, interrupts on.
+        Self { x: [0; 31], sp: sp as u64, pc: entry as u64, pstate: 0 }
+    }
+
+    /// The system call number.
+    pub fn syscall_number(&self) -> usize {
+        self.x[8] as usize
+    }
+
+    /// The six system call arguments.
+    pub fn syscall_args(&self) -> [usize; 6] {
+        core::array::from_fn(|i| self.x[i] as usize)
+    }
+
+    /// Sets what the system call returns.
+    pub fn set_return(&mut self, value: usize) {
+        self.x[0] = value as u64;
+    }
+
+    /// The user program counter.
+    pub fn pc(&self) -> usize {
+        self.pc as usize
+    }
+
+    /// Sets the user program counter.
+    pub fn set_pc(&mut self, pc: usize) {
+        self.pc = pc as u64;
+    }
+
+    /// The user stack pointer.
+    pub fn sp(&self) -> usize {
+        self.sp as usize
+    }
+
+    /// Sets the user stack pointer.
+    pub fn set_sp(&mut self, sp: usize) {
+        self.sp = sp as u64;
+    }
+
+    /// Sets function argument `index` (0 to 5), for entering a handler.
+    pub fn set_arg(&mut self, index: usize, value: usize) {
+        self.x[index] = value as u64;
+    }
+}
+
+impl fmt::Display for TrapFrame {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        writeln!(f, "  pc  {:016x}  sp  {:016x}  pstate {:08x}", self.pc, self.sp, self.pstate)?;
+        for (i, pair) in self.x.chunks(4).enumerate() {
+            write!(f, " ")?;
+            for (j, v) in pair.iter().enumerate() {
+                write!(f, " x{:<2} {:016x}", i * 4 + j, v)?;
+            }
+            writeln!(f)?;
+        }
+        Ok(())
+    }
+}
+
+unsafe extern "C" {
+    static jk_copy_user: u8;
+    static jk_copy_user_end: u8;
+    static jk_copy_user_fixup: u8;
+}
+
+fn syndrome() -> (u64, usize) {
+    let (esr, far): (u64, usize);
+    // SAFETY: reading the fault syndrome registers.
+    unsafe {
+        asm!("mrs {}, esr_el1", "mrs {}, far_el1", out(reg) esr, out(reg) far, options(nomem, nostack, preserves_flags));
+    }
+    (esr, far)
+}
+
+/// Decodes a data or instruction abort into a fault.
+fn abort_fault(esr: u64, far: usize, exec: bool) -> Fault {
+    match esr & 0x3f {
+        // Translation, access flag and permission faults, levels 0 to 3.
+        0x04..=0x0f => Fault::Page { addr: far, write: !exec && esr & (1 << 6) != 0, exec },
+        0x21 => Fault::Alignment,
+        _ => Fault::Protection,
+    }
+}
+
+fn handle_interrupts() {
+    while let Some(intid) = gic::acknowledge() {
+        match intid {
+            gic::PPI_TIMER => {
+                // The timer line is level triggered: silence it before the
+                // end of interrupt, or it fires again at once.
+                super::set_timer(None);
+                gic::end(intid);
+                upcall::jk_timer();
+            }
+            gic::SGI_RESCHED => gic::end(intid),
+            gic::SGI_STOP => {
+                gic::end(intid);
+                super::halt();
+            }
+            _ => {
+                upcall::jk_irq(intid);
+                gic::end(intid);
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn jk_hal_el0_sync(frame: &mut TrapFrame) {
+    let (esr, far) = syndrome();
+    cpu::irq_enable();
+    match esr >> 26 {
+        0x15 => upcall::jk_syscall(frame),
+        0x20 => upcall::jk_user_fault(frame, abort_fault(esr, far, true)),
+        0x24 => upcall::jk_user_fault(frame, abort_fault(esr, far, false)),
+        0x22 | 0x26 => upcall::jk_user_fault(frame, Fault::Alignment),
+        0x2c => upcall::jk_user_fault(frame, Fault::FloatingPoint),
+        0x30 | 0x32 | 0x34 | 0x3c => upcall::jk_user_fault(frame, Fault::Breakpoint),
+        _ => upcall::jk_user_fault(frame, Fault::IllegalInstruction),
+    }
+    cpu::irq_disable();
+    thread::before_user_return(frame);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn jk_hal_el0_irq(frame: &mut TrapFrame) {
+    handle_interrupts();
+    thread::before_user_return(frame);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn jk_hal_el1_irq(_frame: &mut TrapFrame) {
+    handle_interrupts();
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn jk_hal_el1_sync(frame: &mut TrapFrame) {
+    let (esr, far) = syndrome();
+    // A data abort in the kernel on a user address is the kernel reading or
+    // writing application memory that is not there yet.
+    if esr >> 26 == 0x25 && far < USER_END {
+        if let Fault::Page { addr, write, .. } = abort_fault(esr, far, false) {
+            let irqs_were_on = frame.pstate & (1 << 7) == 0;
+            if irqs_were_on {
+                cpu::irq_enable();
+            }
+            let resolved = upcall::jk_kernel_page_fault(addr, write);
+            cpu::irq_disable();
+            if resolved {
+                return;
+            }
+        }
+        let pc = frame.pc as usize;
+        if (&raw const jk_copy_user as usize..&raw const jk_copy_user_end as usize).contains(&pc) {
+            frame.pc = &raw const jk_copy_user_fixup as u64;
+            return;
+        }
+    }
+    panic!("kernel fault: esr {esr:#x} far {far:#x}\n{frame}");
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn jk_hal_bad_trap(frame: &mut TrapFrame) -> ! {
+    let (esr, far) = syndrome();
+    panic!("unexpected exception: esr {esr:#x} far {far:#x}\n{frame}");
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn jk_hal_stack_overflow(pc: usize, far: usize) -> ! {
+    panic!("kernel stack overflow at pc {pc:#x} (fault address {far:#x})");
+}

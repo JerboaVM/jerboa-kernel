@@ -1,0 +1,20 @@
+[package]
+name = "jk-image"
+description = "The bootable kernel image: the linker scripts and the glue between the hardware layer and the kernel."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "jkernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+jk-hal = { path = "../hal" }
+jk-kernel = { path = "../kernel" }
+
+[lints]
+workspace = true

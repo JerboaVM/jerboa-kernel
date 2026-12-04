@@ -1,0 +1,133 @@
+//! The physical frame allocator and the per-frame reference counts.
+//!
+//! Every frame of RAM has a reference count from the first day: a frame
+//! mapped by two address spaces, or held by the page cache and a mapping, is
+//! freed when the last holder lets go. This module is safe code, but the
+//! hardware layer trusts it: a frame handed out twice would be a memory
+//! safety bug the compiler cannot see.
+
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+use jk_core::buddy::{Buddy, MAX_ORDER, Meta};
+use jk_hal::addr::{PAGE_SIZE, PhysAddr};
+use jk_hal::boot::{self, BootInfo};
+use jk_hal::sync::{Once, SpinLock};
+
+struct FrameTable {
+    /// Frame number of the first entry of the tables.
+    base: usize,
+    refs: &'static [AtomicU32],
+    buddy: SpinLock<Buddy<&'static mut [Meta]>>,
+    total: usize,
+}
+
+static TABLE: Once<FrameTable> = Once::new();
+static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+
+fn table() -> &'static FrameTable {
+    TABLE.get().expect("frame allocator used before init")
+}
+
+/// Takes over the free RAM. Called once by the boot CPU.
+pub fn init(boot: &BootInfo) {
+    let ram = boot.ram.as_slice();
+    let first = ram.iter().map(|r| r.start).min().expect("no RAM") as usize / PAGE_SIZE;
+    let last = ram.iter().map(|r| r.end).max().expect("no RAM") as usize / PAGE_SIZE;
+    // Buddies are found by index arithmetic, so the table starts on a
+    // boundary of the largest block.
+    let base = first & !((1 << MAX_ORDER) - 1);
+    let frames = last - base;
+    let refs = boot::early_slice(frames, |_| AtomicU32::new(0)).expect("no memory for the frame table");
+    let meta = boot::early_slice(frames, |_| Meta::RESERVED).expect("no memory for the frame table");
+    let free = boot::take_free_memory().expect("free memory already taken");
+    let mut buddy = Buddy::new(meta);
+    for r in free.as_slice() {
+        buddy
+            .add_range(r.start as usize / PAGE_SIZE - base, r.end as usize / PAGE_SIZE - base)
+            .expect("free memory regions overlap");
+    }
+    let total = buddy.free_frames();
+    TABLE.call_once(|| FrameTable { base, refs, buddy: SpinLock::new(buddy), total });
+}
+
+/// Allocates `2^order` contiguous frames, zeroed.
+pub fn alloc(order: usize) -> Option<PhysAddr> {
+    let t = table();
+    let idx = t.buddy.lock().alloc(order)?;
+    ALLOCATED.fetch_add(1 << order, Ordering::Relaxed);
+    let pa = PhysAddr::from_pfn(t.base + idx);
+    for i in 0..1usize << order {
+        jk_hal::frame::zero(PhysAddr(pa.0 + (i * PAGE_SIZE) as u64));
+    }
+    Some(pa)
+}
+
+/// Frees frames from [`alloc`]. Panics on a double free or a wrong order:
+/// continuing would hand the same memory to two owners.
+pub fn free(pa: PhysAddr, order: usize) {
+    let t = table();
+    if let Err(e) = t.buddy.lock().free(pa.pfn() - t.base, order) {
+        panic!("bad frame free of {:#x} order {order}: {e:?}", pa.0);
+    }
+    ALLOCATED.fetch_sub(1 << order, Ordering::Relaxed);
+}
+
+/// `(frames the allocator manages, frames in use)`.
+pub fn usage() -> (usize, usize) {
+    (table().total, ALLOCATED.load(Ordering::Relaxed))
+}
+
+/// One reference to a single frame. The frame is freed when the last
+/// reference is dropped.
+pub struct Frame(PhysAddr);
+
+impl Frame {
+    /// A new zeroed frame with one reference.
+    pub fn alloc() -> Option<Frame> {
+        let pa = alloc(0)?;
+        let t = table();
+        t.refs[pa.pfn() - t.base].store(1, Ordering::Release);
+        Some(Frame(pa))
+    }
+
+    /// The frame's address.
+    pub fn addr(&self) -> PhysAddr {
+        self.0
+    }
+
+    /// References to the frame, this one included.
+    pub fn refs(&self) -> u32 {
+        let t = table();
+        t.refs[self.0.pfn() - t.base].load(Ordering::Acquire)
+    }
+
+    /// Gives up the handle without dropping the reference: the reference now
+    /// belongs to whatever records the address (a page table entry).
+    pub fn into_raw(self) -> PhysAddr {
+        let pa = self.0;
+        core::mem::forget(self);
+        pa
+    }
+
+    /// Takes back a reference given away with [`Frame::into_raw`].
+    pub fn from_raw(pa: PhysAddr) -> Frame {
+        Frame(pa)
+    }
+}
+
+impl Clone for Frame {
+    fn clone(&self) -> Frame {
+        let t = table();
+        t.refs[self.0.pfn() - t.base].fetch_add(1, Ordering::AcqRel);
+        Frame(self.0)
+    }
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        let t = table();
+        if t.refs[self.0.pfn() - t.base].fetch_sub(1, Ordering::AcqRel) == 1 {
+            free(self.0, 0);
+        }
+    }
+}

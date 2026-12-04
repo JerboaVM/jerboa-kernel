@@ -1,0 +1,13 @@
+[package]
+name = "jk-hal"
+description = "The hardware layer of the Jerboa kernel, and the only crate of the kernel allowed to use `unsafe`."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+jk-core = { path = "../core" }
+
+[lints]
+workspace = true

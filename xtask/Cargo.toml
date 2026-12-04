@@ -1,0 +1,10 @@
+[package]
+name = "xtask"
+description = "Build, run and test driver of the Jerboa kernel (`cargo xtask ...`)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
