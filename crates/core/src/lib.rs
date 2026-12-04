@@ -7,6 +7,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
@@ -16,3 +17,4 @@ pub mod chacha;
 pub mod elf;
 pub mod fdt;
 pub mod layout;
+pub mod vdso;

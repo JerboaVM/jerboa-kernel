@@ -62,6 +62,11 @@ pub enum Backing {
     /// The boot payload: the bytes at `addr` for the first `len` bytes of
     /// the mapping (counted from the mapping's first page), zeroes after.
     Payload { addr: PhysAddr, len: usize },
+    /// One frame the kernel owns, mapped as it is instead of copied: every
+    /// address space that maps it sees the same memory. For a mapping of
+    /// one page that the application cannot write (a write gets a private
+    /// copy, like any shared frame).
+    Shared(PhysAddr),
 }
 
 #[derive(Clone, Copy)]
@@ -80,6 +85,9 @@ impl Mapping {
                 addr: PhysAddr(addr.0 + skip as u64),
                 len: len.saturating_sub(skip),
             },
+            // A shared frame is one page: there is nothing after it.
+            Backing::Shared(pa) if skip == 0 => Backing::Shared(pa),
+            Backing::Shared(_) => Backing::Anonymous,
         };
         Mapping {
             end: self.end,
@@ -475,6 +483,7 @@ impl AddressSpace {
                 match m.backing {
                     Backing::Anonymous => "anonymous",
                     Backing::Payload { .. } => "image",
+                    Backing::Shared(_) => "shared with the kernel",
                 }
             );
         }
@@ -519,6 +528,24 @@ impl AddressSpace {
         }
         let frame = match inner.hidden.remove(&page) {
             Some(frame) => frame,
+            None if let Backing::Shared(pa) = mapping.backing
+                && page == start =>
+            {
+                // Read-only in the page table whatever the mapping allows,
+                // so that a write faults and gets its own copy.
+                let frame = Frame::share(pa);
+                return match inner
+                    .table
+                    .map(page, frame.addr(), prot.without(Prot::WRITE))
+                {
+                    Ok(()) => {
+                        let _ = frame.into_raw();
+                        Ok(())
+                    }
+                    Err(MapError::NoMemory) => Err(FaultError::OutOfMemory),
+                    Err(e) => unreachable!("mapping a faulting page failed: {e:?}"),
+                };
+            }
             None => {
                 let frame = Frame::alloc().ok_or(FaultError::OutOfMemory)?;
                 if let Backing::Payload { addr: src, len } = mapping.backing {

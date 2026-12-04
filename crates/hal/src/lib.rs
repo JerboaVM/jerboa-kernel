@@ -29,6 +29,7 @@ pub mod thread;
 pub mod time;
 pub mod upcall;
 pub mod user;
+pub mod vdso;
 
 #[cfg(target_arch = "aarch64")]
 #[path = "arch/aarch64/mod.rs"]

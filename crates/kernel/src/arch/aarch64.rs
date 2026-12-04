@@ -26,9 +26,6 @@ pub mod signal {
     use crate::signal::{AltStack, SA_ONSTACK, SA_RESTORER, SS_DISABLE, SigAction, SigInfo};
     use crate::uaccess::{self, get_u32, get_u64, put_u32, put_u64};
 
-    /// `mov x8, #139 (rt_sigreturn); svc #0`.
-    pub const SIGRETURN_CODE: &[u8] = &[0x68, 0x11, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4];
-
     const FRAME: usize = 4688;
     const UC_STACK: usize = 144;
     const UC_MASK: usize = 168;

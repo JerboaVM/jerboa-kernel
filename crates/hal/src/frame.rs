@@ -48,6 +48,21 @@ pub fn write(pa: PhysAddr, off: usize, buf: &[u8]) {
     unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), pa.as_ptr::<u8>().add(off), buf.len()) };
 }
 
+/// Stores a 64-bit word in a frame in one atomic store: for data that
+/// code on another CPU, or the application, reads while it changes.
+pub fn store_u64(pa: PhysAddr, off: usize, value: u64) {
+    check(pa, off, 8);
+    assert!(off % 8 == 0, "unaligned word in a frame");
+    // SAFETY: the frame is in the direct map, the offset is inside it and
+    // aligned, and an atomic may be shared between any number of readers.
+    let word = unsafe {
+        &*pa.as_ptr::<u8>()
+            .add(off)
+            .cast::<core::sync::atomic::AtomicU64>()
+    };
+    word.store(value, core::sync::atomic::Ordering::Release);
+}
+
 /// Copies `len` bytes of the boot payload at `src` into the frame at `off`.
 /// `src..src + len` must lie inside the payload.
 pub fn write_from_phys(pa: PhysAddr, off: usize, src: PhysAddr, len: usize) {

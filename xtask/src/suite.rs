@@ -16,6 +16,8 @@ struct Test {
     args: &'static [&'static str],
     smp: u32,
     exit: i32,
+    /// Text no line of the console may contain.
+    reject: &'static [&'static str],
     /// Lines the console must contain, in this order.
     expect: &'static [&'static str],
 }
@@ -28,6 +30,7 @@ const TESTS: &[Test] = &[
         args: &["one", "two"],
         smp: 4,
         exit: 14,
+        reject: &[],
         expect: &[
             "Hello from user mode (raw system calls)",
             "arg: hello-raw",
@@ -43,6 +46,7 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 1,
         exit: 0,
+        reject: &[],
         expect: &["1 of 1 CPUs online", "raw: ok"],
     },
     Test {
@@ -52,6 +56,7 @@ const TESTS: &[Test] = &[
         args: &["one"],
         smp: 4,
         exit: 1,
+        reject: &[],
         expect: &[
             "4 of 4 CPUs online",
             "Hello from user mode (Rust std on musl)",
@@ -70,6 +75,7 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 4,
         exit: 0,
+        reject: &[],
         expect: &[
             "ok: a mutex under contention loses no update",
             "ok: floating point state is per thread",
@@ -86,6 +92,7 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 1,
         exit: 0,
+        reject: &[],
         expect: &["threads: ok"],
     },
     Test {
@@ -95,6 +102,7 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 4,
         exit: 0,
+        reject: &[],
         expect: &[
             "ok: floating point survives a handler",
             "ok: the handler ran on the alternate stack",
@@ -111,6 +119,7 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 1,
         exit: 0,
+        reject: &[],
         expect: &["signals: ok"],
     },
     // A signal nobody handles ends the program with 128 + its number.
@@ -121,6 +130,7 @@ const TESTS: &[Test] = &[
         args: &["--die"],
         smp: 2,
         exit: 143,
+        reject: &[],
         expect: &["signals: sending SIGTERM to myself"],
     },
     Test {
@@ -130,6 +140,7 @@ const TESTS: &[Test] = &[
         args: &["--segv"],
         smp: 2,
         exit: 139,
+        reject: &[],
         expect: &["signals: reading a bad address"],
     },
     Test {
@@ -139,6 +150,7 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 4,
         exit: 0,
+        reject: &[],
         expect: &[
             "ok: a megabyte crosses a pipe intact, then end of file",
             "ok: a periodic timer counts the periods missed",
@@ -155,6 +167,7 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 1,
         exit: 0,
+        reject: &[],
         expect: &["events: ok"],
     },
     // Every system call at its edges: wrong arguments, bad addresses,
@@ -166,6 +179,7 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 2,
         exit: 0,
+        reject: &[],
         expect: &[
             "ok: layout: the stack and the mappings move from boot to boot",
             "checks, 0 failed",
@@ -178,10 +192,33 @@ const TESTS: &[Test] = &[
         args: &["--fixed-layout"],
         smp: 2,
         exit: 0,
+        reject: &[],
         expect: &[
             "ok: layout: aslr=off puts the stack and the mappings where they always were",
             "checks, 0 failed",
         ],
+    },
+    // The clock is read through the vDSO: with every system call echoed
+    // on the console, none of them may be a clock call.
+    Test {
+        name: "std-vdso",
+        program: "conform",
+        append: "trace=syscall,echo",
+        args: &["--clock-only"],
+        smp: 2,
+        exit: 0,
+        reject: &["clock_gettime(", "gettimeofday("],
+        expect: &["clock: read 3000 times without going back"],
+    },
+    Test {
+        name: "go-vdso",
+        program: "go-hello",
+        append: "trace=syscall,echo env.GREETING=hola",
+        args: &[],
+        smp: 2,
+        exit: 7,
+        reject: &["clock_gettime(", "gettimeofday("],
+        expect: &["go: ok"],
     },
     Test {
         name: "glibc-hello",
@@ -190,6 +227,7 @@ const TESTS: &[Test] = &[
         args: &["one", "two"],
         smp: 2,
         exit: 2,
+        reject: &[],
         expect: &[
             "Hello from user mode (C on glibc)",
             "arg 1: one",
@@ -205,6 +243,7 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 4,
         exit: 0,
+        reject: &[],
         expect: &[
             "ok: a condition variable delivers every item once",
             "ok: the signal interrupted that thread's sleep",
@@ -220,6 +259,7 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 1,
         exit: 0,
+        reject: &[],
         expect: &["glibc-threads: ok"],
     },
     // The Go runtime is the test: threads, futexes, preemption by signal
@@ -231,6 +271,7 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 4,
         exit: 7,
+        reject: &[],
         expect: &[
             "ok: channels deliver every item once",
             "ok: timers fire while every CPU is busy",
@@ -247,6 +288,7 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 1,
         exit: 7,
+        reject: &[],
         expect: &["go: ok"],
     },
     // A program that faults must end as it would on Linux, 128 + SIGSEGV,
@@ -258,6 +300,7 @@ const TESTS: &[Test] = &[
         args: &["--fault"],
         smp: 2,
         exit: 139,
+        reject: &[],
         expect: &["fatal Page"],
     },
     // A kernel panic must say where it happened, dump the kernel's state
@@ -269,6 +312,7 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 4,
         exit: 255,
+        reject: &[],
         expect: &[
             "KERNEL PANIC on cpu 0",
             "self-test: panic requested",
@@ -334,6 +378,12 @@ pub fn run(o: &Options) -> Result<u8, String> {
                     "QEMU exit status {:?} does not carry the guest's {}",
                     out.qemu_exit, t.exit
                 ))
+            } else if let Some(bad) = t
+                .reject
+                .iter()
+                .find(|bad| out.console.iter().any(|l| l.contains(**bad)))
+            {
+                Some(format!("console has {bad:?}"))
             } else {
                 missing(&out.console, t.expect).map(|want| format!("console lacks {want:?}"))
             };

@@ -72,6 +72,7 @@ const AT_CLKTCK: usize = 17;
 const AT_SECURE: usize = 23;
 const AT_RANDOM: usize = 25;
 const AT_EXECFN: usize = 31;
+const AT_SYSINFO_EHDR: usize = 33;
 
 /// Most bytes arguments and environment may take.
 const MAX_ARG_BYTES: usize = 128 * 1024;
@@ -149,6 +150,9 @@ pub fn load(
             Backing::Anonymous,
         )
         .map_err(LoadError::Map)?;
+    // The clock functions, and the code signal handlers return through
+    // when the program supplies none of its own (ARM64 C libraries never do).
+    let vdso = crate::vdso::map(space).map_err(LoadError::Map)?;
     let entry = bias + elf.entry as usize;
     let aux = [
         (AT_PHDR, phdr_addr),
@@ -163,6 +167,7 @@ pub fn load(
         (AT_HWCAP, crate::arch::HWCAP),
         (AT_CLKTCK, 100),
         (AT_SECURE, 0),
+        (AT_SYSINFO_EHDR, vdso.image),
     ];
     let sp = build_stack(
         space,
@@ -172,22 +177,10 @@ pub fn load(
         &aux,
         random,
     )?;
-
-    // One page of code for signal handlers to return through when the
-    // program supplies none of its own (ARM64 C libraries never do).
-    let sigreturn = space
-        .map(Place::Any, PAGE_SIZE, Perm::RW, Backing::Anonymous)
-        .map_err(LoadError::Map)?;
-    space
-        .write(sigreturn, crate::arch::signal::SIGRETURN_CODE)
-        .map_err(LoadError::Map)?;
-    space
-        .protect(sigreturn, PAGE_SIZE, Perm::RX)
-        .map_err(LoadError::Map)?;
     Ok(Start {
         entry,
         sp,
-        sigreturn,
+        sigreturn: vdso.sigreturn,
     })
 }
 

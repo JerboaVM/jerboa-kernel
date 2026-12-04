@@ -125,6 +125,14 @@ impl Frame {
         pa
     }
 
+    /// A new reference to a frame that somebody else holds a reference to
+    /// and keeps for as long as this call takes.
+    pub fn share(pa: PhysAddr) -> Frame {
+        let t = table();
+        t.refs[pa.pfn() - t.base].fetch_add(1, Ordering::AcqRel);
+        Frame(pa)
+    }
+
     /// Takes back a reference given away with [`Frame::into_raw`].
     pub fn from_raw(pa: PhysAddr) -> Frame {
         Frame(pa)

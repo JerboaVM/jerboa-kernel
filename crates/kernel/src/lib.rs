@@ -32,6 +32,7 @@ pub mod syscall;
 pub mod time;
 pub mod trap;
 pub mod uaccess;
+mod vdso;
 
 /// What the kernel command line asks for.
 struct Options {
@@ -97,6 +98,7 @@ pub fn main(boot: &'static BootInfo) -> ! {
     if let Some(seconds) = boot.wall_clock.or(options.time) {
         time::set_realtime(seconds.saturating_mul(1_000_000_000));
     }
+    vdso::init();
     let ram: u64 = boot.ram.as_slice().iter().map(|r| r.len()).sum();
     klog!(
         "Jerboa kernel {} on {}, {} MiB of RAM",

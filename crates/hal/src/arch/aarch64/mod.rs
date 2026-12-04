@@ -18,6 +18,7 @@ pub use trap::TrapFrame;
 
 global_asm!(include_str!("boot.s"), options(raw));
 global_asm!(include_str!("trap.s"), options(raw));
+global_asm!(include_str!("vdso.s"), options(raw));
 
 /// Physical address the gigabyte at `KERNEL_BASE` maps.
 pub(crate) const KERNEL_PHYS_BASE: u64 = 0x4000_0000;
@@ -274,6 +275,48 @@ pub(crate) fn init_time() {
         Ordering::Relaxed,
     );
     COUNTER_BASE.store(counter(), Ordering::Relaxed);
+}
+
+pub(crate) fn clock_parameters() -> (u64, u64) {
+    (
+        COUNTER_BASE.load(Ordering::Relaxed),
+        NS_PER_TICK.load(Ordering::Relaxed),
+    )
+}
+
+unsafe extern "C" {
+    static jk_vdso_text: u8;
+    static jk_vdso_clock_gettime: u8;
+    static jk_vdso_gettimeofday: u8;
+    static jk_vdso_sigreturn: u8;
+    static jk_vdso_text_end: u8;
+}
+
+pub(crate) fn vdso_code() -> crate::vdso::Code {
+    let at = |label: *const u8| label as usize - &raw const jk_vdso_text as usize;
+    let (gettime, gettimeofday, sigreturn, end) = (
+        at(&raw const jk_vdso_clock_gettime),
+        at(&raw const jk_vdso_gettimeofday),
+        at(&raw const jk_vdso_sigreturn),
+        at(&raw const jk_vdso_text_end),
+    );
+    crate::vdso::Code {
+        machine: 183,
+        version: "LINUX_2.6.39",
+        // SAFETY: the labels delimit the vDSO code in the kernel's
+        // read-only data, which is never unmapped.
+        text: unsafe { core::slice::from_raw_parts(&raw const jk_vdso_text, end) },
+        symbols: [
+            ("__kernel_clock_gettime", gettime, gettimeofday - gettime),
+            (
+                "__kernel_gettimeofday",
+                gettimeofday,
+                sigreturn - gettimeofday,
+            ),
+            ("__kernel_rt_sigreturn", sigreturn, end - sigreturn),
+        ],
+        sigreturn,
+    }
 }
 
 pub(crate) fn now_ns() -> u64 {

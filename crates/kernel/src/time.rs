@@ -45,7 +45,9 @@ pub fn realtime_ns() -> u64 {
 
 /// Sets the wall clock to `ns` since the Unix epoch.
 pub fn set_realtime(ns: u64) {
-    REALTIME_AT_BOOT.store(ns.wrapping_sub(now_ns()), Ordering::Relaxed);
+    let offset = ns.wrapping_sub(now_ns());
+    REALTIME_AT_BOOT.store(offset, Ordering::Relaxed);
+    crate::vdso::set_realtime_offset(offset);
 }
 
 /// What to add to a monotonic time to get wall-clock time.

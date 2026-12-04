@@ -63,6 +63,7 @@ mod nr {
     pub const GETTID: i64 = 186;
     pub const SET_TID_ADDRESS: i64 = 218;
     pub const BRK: i64 = 12;
+    pub const CLOCK_GETTIME: i64 = 228;
     pub const MPROTECT: i64 = 10;
 }
 #[cfg(target_arch = "aarch64")]
@@ -71,6 +72,7 @@ mod nr {
     pub const GETTID: i64 = 178;
     pub const SET_TID_ADDRESS: i64 = 96;
     pub const BRK: i64 = 214;
+    pub const CLOCK_GETTIME: i64 = 113;
     pub const MPROTECT: i64 = 226;
 }
 const NR_CLOSE_RANGE: i64 = 436;
@@ -172,6 +174,7 @@ unsafe extern "C" {
         old: *mut [TimeSpec; 2],
     ) -> i32;
     fn poll(fds: *mut c_void, n: u64, timeout: i32) -> i32;
+    fn getauxval(key: u64) -> u64;
     fn __errno_location() -> *mut i32;
 }
 
@@ -1189,8 +1192,61 @@ fn layout() {
     }
 }
 
+/// The time on `clock` from the kernel itself, not from the vDSO.
+fn now_from_kernel(clock: i32) -> u64 {
+    let mut ts = TimeSpec::default();
+    unsafe { syscall(nr::CLOCK_GETTIME, clock, &mut ts) };
+    ts.sec as u64 * 1_000_000_000 + ts.nsec as u64
+}
+
+/// The C library reads the clock through the vDSO. What it reads there
+/// and what the kernel answers must be one clock.
+fn vdso() {
+    const AT_SYSINFO_EHDR: u64 = 33;
+    let image = unsafe { getauxval(AT_SYSINFO_EHDR) } as *const [u8; 4];
+    check(
+        "vdso: the kernel maps one and says where",
+        !image.is_null() && unsafe { *image } == *b"\x7fELF",
+    );
+    for (name, clock) in [("wall", 0), ("monotonic", 1)] {
+        let mut ordered = true;
+        for _ in 0..1000 {
+            let (before, here, after) = (
+                now_from_kernel(clock),
+                now(clock).unwrap_or(0),
+                now_from_kernel(clock),
+            );
+            ordered &= before <= here && here <= after;
+        }
+        check(
+            &format!("vdso: the {name} clock agrees with the kernel's"),
+            ordered,
+        );
+    }
+}
+
 fn main() {
+    if std::env::args().any(|a| a == "--clock-only") {
+        // For the test that watches the system calls: nothing here may
+        // need one to read the time.
+        let mut last = 0;
+        let mut reads = 0;
+        for _ in 0..1000 {
+            let mut tv = [0i64; 2];
+            unsafe { gettimeofday(&mut tv, std::ptr::null_mut()) };
+            let (wall, mono) = (now(0).unwrap_or(0), now(1).unwrap_or(0));
+            if mono < last || wall / 1_000_000_000 < tv[0] as u64 {
+                println!("FAIL: the clock went back");
+                std::process::exit(1);
+            }
+            last = mono;
+            reads += 3;
+        }
+        println!("clock: read {reads} times without going back");
+        return;
+    }
     let probe = Probe::new();
+    vdso();
     layout();
     memory(&probe);
     descriptors(&probe);

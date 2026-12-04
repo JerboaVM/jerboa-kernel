@@ -19,6 +19,7 @@ pub use trap::TrapFrame;
 
 global_asm!(include_str!("boot.s"), options(att_syntax, raw));
 global_asm!(include_str!("trap.s"), options(att_syntax, raw));
+global_asm!(include_str!("vdso.s"), options(att_syntax, raw));
 
 /// User mappings live in the lower half of the one root table.
 pub(crate) const USER_ROOT_ENTRIES: usize = 256;
@@ -511,6 +512,46 @@ pub(crate) fn init_time() {
         Ordering::Relaxed,
     );
     TSC_BASE.store(rdtsc(), Ordering::Relaxed);
+}
+
+pub(crate) fn clock_parameters() -> (u64, u64) {
+    (
+        TSC_BASE.load(Ordering::Relaxed),
+        NS_PER_TICK.load(Ordering::Relaxed),
+    )
+}
+
+unsafe extern "C" {
+    static jk_vdso_text: u8;
+    static jk_vdso_clock_gettime: u8;
+    static jk_vdso_gettimeofday: u8;
+    static jk_vdso_time: u8;
+    static jk_vdso_sigreturn: u8;
+    static jk_vdso_text_end: u8;
+}
+
+pub(crate) fn vdso_code() -> crate::vdso::Code {
+    let at = |label: *const u8| label as usize - &raw const jk_vdso_text as usize;
+    let (gettime, gettimeofday, time, sigreturn, end) = (
+        at(&raw const jk_vdso_clock_gettime),
+        at(&raw const jk_vdso_gettimeofday),
+        at(&raw const jk_vdso_time),
+        at(&raw const jk_vdso_sigreturn),
+        at(&raw const jk_vdso_text_end),
+    );
+    crate::vdso::Code {
+        machine: 62,
+        version: "LINUX_2.6",
+        // SAFETY: the labels delimit the vDSO code in the kernel's
+        // read-only data, which is never unmapped.
+        text: unsafe { core::slice::from_raw_parts(&raw const jk_vdso_text, end) },
+        symbols: [
+            ("__vdso_clock_gettime", gettime, gettimeofday - gettime),
+            ("__vdso_gettimeofday", gettimeofday, time - gettimeofday),
+            ("__vdso_time", time, sigreturn - time),
+        ],
+        sigreturn,
+    }
 }
 
 pub(crate) fn now_ns() -> u64 {
