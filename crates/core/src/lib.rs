@@ -8,10 +8,11 @@
 #![forbid(unsafe_code)]
 
 extern crate alloc;
-#[cfg(test)]
+#[cfg(any(test, feature = "std"))]
 extern crate std;
 
 pub mod abi;
+pub mod block;
 pub mod buddy;
 pub mod chacha;
 pub mod elf;
