@@ -58,6 +58,84 @@ const TESTS: &[Test] = &[
         ],
     },
     Test {
+        name: "std-threads",
+        program: "threads",
+        append: "",
+        args: &[],
+        smp: 4,
+        exit: 0,
+        expect: &[
+            "ok: a mutex under contention loses no update",
+            "ok: floating point state is per thread",
+            "ok: a condition variable delivers every item once",
+            "ok: a timed wait times out",
+            "ok: 400 short-lived threads come and go",
+            "threads: ok",
+        ],
+    },
+    Test {
+        name: "std-threads-one-cpu",
+        program: "threads",
+        append: "",
+        args: &[],
+        smp: 1,
+        exit: 0,
+        expect: &["threads: ok"],
+    },
+    Test {
+        name: "std-signals",
+        program: "signals",
+        append: "",
+        args: &[],
+        smp: 4,
+        exit: 0,
+        expect: &[
+            "ok: floating point survives a handler",
+            "ok: the handler ran on the alternate stack",
+            "ok: the faulting instruction ran again",
+            "ok: a timer signal interrupts nanosleep",
+            "ok: with SA_RESTART the read goes on and gets the byte",
+            "signals: ok",
+        ],
+    },
+    Test { name: "std-signals-one-cpu", program: "signals", append: "", args: &[], smp: 1, exit: 0, expect: &["signals: ok"] },
+    // A signal nobody handles ends the program with 128 + its number.
+    Test {
+        name: "std-signals-fatal",
+        program: "signals",
+        append: "",
+        args: &["--die"],
+        smp: 2,
+        exit: 143,
+        expect: &["signals: sending SIGTERM to myself"],
+    },
+    Test {
+        name: "std-signals-segv",
+        program: "signals",
+        append: "",
+        args: &["--segv"],
+        smp: 2,
+        exit: 139,
+        expect: &["signals: reading a bad address"],
+    },
+    Test {
+        name: "std-events",
+        program: "events",
+        append: "",
+        args: &[],
+        smp: 4,
+        exit: 0,
+        expect: &[
+            "ok: a megabyte crosses a pipe intact, then end of file",
+            "ok: a periodic timer counts the periods missed",
+            "ok: edge-triggered: reported once",
+            "ok: a sleeping epoll_wait is woken by another thread",
+            "ok: select: both ends are ready",
+            "events: ok",
+        ],
+    },
+    Test { name: "std-events-one-cpu", program: "events", append: "", args: &[], smp: 1, exit: 0, expect: &["events: ok"] },
+    Test {
         name: "glibc-hello",
         program: "hello-glibc",
         append: "env.GREETING=hola",
@@ -66,6 +144,41 @@ const TESTS: &[Test] = &[
         exit: 2,
         expect: &["Hello from user mode (C on glibc)", "arg 1: one", "arg 2: two", "GREETING=hola", "glibc: ok"],
     },
+    Test {
+        name: "glibc-threads",
+        program: "threads-glibc",
+        append: "",
+        args: &[],
+        smp: 4,
+        exit: 0,
+        expect: &[
+            "ok: a condition variable delivers every item once",
+            "ok: the signal interrupted that thread's sleep",
+            "ok: a cancelled thread ends as cancelled",
+            "ok: a robust mutex reports that its owner died",
+            "glibc-threads: ok",
+        ],
+    },
+    Test { name: "glibc-threads-one-cpu", program: "threads-glibc", append: "", args: &[], smp: 1, exit: 0, expect: &["glibc-threads: ok"] },
+    // The Go runtime is the test: threads, futexes, preemption by signal
+    // on an alternate stack, epoll and the garbage collector.
+    Test {
+        name: "go-hello",
+        program: "go-hello",
+        append: "env.GREETING=hola",
+        args: &[],
+        smp: 4,
+        exit: 7,
+        expect: &[
+            "ok: channels deliver every item once",
+            "ok: timers fire while every CPU is busy",
+            "ok: the collector ran and gave memory back",
+            "ok: a goroutine blocked on a pipe is woken",
+            "ok: a nil dereference becomes a recoverable panic",
+            "go: ok",
+        ],
+    },
+    Test { name: "go-hello-one-cpu", program: "go-hello", append: "env.GREETING=hola", args: &[], smp: 1, exit: 7, expect: &["go: ok"] },
     // A program that faults must end as it would on Linux, 128 + SIGSEGV,
     // and take the VM down with it instead of hanging.
     Test {
@@ -106,7 +219,7 @@ pub fn run(o: &Options) -> Result<u8, String> {
         for t in TESTS.iter().filter(|t| o.filter.as_ref().is_none_or(|f| t.name.contains(f.as_str()))) {
             let label = format!("{:8} {}", arch.name(), t.name);
             let Some(payload) = build_program(arch, t.program)? else {
-                println!("SKIP  {label}: no {}-linux-gnu-gcc to build it", arch.name());
+                println!("SKIP  {label}: the compiler for {} is not installed", t.program);
                 skipped += 1;
                 continue;
             };

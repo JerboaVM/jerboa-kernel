@@ -12,7 +12,7 @@ use crate::mm::AddressSpace;
 use crate::sched::{self, Thread, Tid};
 use crate::signal::{ProcessSignals, ThreadSignals};
 use crate::time::Periodic;
-use crate::{futex, klog, uaccess};
+use crate::{futex, uaccess};
 
 /// What a thread of a process has besides its registers.
 pub struct UserThread {
@@ -203,6 +203,12 @@ pub fn exit_current_thread() -> ! {
     // What `pthread_join` waits for: the kernel clears the thread's
     // identifier and wakes whoever sleeps on it. Pointless once the whole
     // process is going away.
+    // Locks the thread dies holding go to their next waiter, marked as
+    // left by a dead owner.
+    let robust = me.user.robust_list.swap(0, Ordering::AcqRel);
+    if robust != 0 && !process.exiting() {
+        futex::exit_robust_list(&process.space, robust, me.tid);
+    }
     let clear_tid = me.user.clear_tid.swap(0, Ordering::AcqRel);
     if clear_tid != 0 && !process.exiting() {
         // The thread's stack may already be unmapped; the address of the
@@ -222,9 +228,6 @@ pub fn exit_current_thread() -> ! {
         // or a fatal signal already has.
         process.begin_exit(me.user.exit_code.load(Ordering::Acquire));
         let code = process.exit_code();
-        if code > 128 {
-            klog!("{} (pid {}) ended by signal {}", process.name, process.pid, code - 128);
-        }
         // Stop the timer before the process goes: it holds no reference
         // to it, but there is nobody left to signal.
         process.itimer.lock().take();

@@ -69,6 +69,10 @@ jk_enable_mmu:
     msr     tcr_el1, x2
     mov     x2, #(3 << 20)
     msr     cpacr_el1, x2
+    // EL0 may read the virtual counter and its frequency (CNTKCTL_EL1
+    // EL0VCTEN), as on Linux: user-space clocks and the Go runtime do.
+    mov     x2, #2
+    msr     cntkctl_el1, x2
     isb
     tlbi    vmalle1
     dsb     nsh

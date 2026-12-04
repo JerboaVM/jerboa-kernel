@@ -3,9 +3,21 @@
 version = 4
 
 [[package]]
+name = "events"
+version = "0.1.0"
+
+[[package]]
 name = "hello-raw"
 version = "0.1.0"
 
 [[package]]
 name = "hello-std"
+version = "0.1.0"
+
+[[package]]
+name = "signals"
+version = "0.1.0"
+
+[[package]]
+name = "threads"
 version = "0.1.0"

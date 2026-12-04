@@ -63,10 +63,22 @@ pub enum Kind {
     /// C on glibc, statically linked, from `user/c/NAME.c`. Built only
     /// when the cross compiler is installed.
     Glibc,
+    /// Go, statically linked without cgo, from `user/go/NAME`. Built only
+    /// when the Go toolchain is installed.
+    Go,
 }
 
 /// The test programs of `user/`.
-pub const PROGRAMS: &[(&str, Kind)] = &[("hello-raw", Kind::Raw), ("hello-std", Kind::Musl), ("hello-glibc", Kind::Glibc)];
+pub const PROGRAMS: &[(&str, Kind)] = &[
+    ("hello-raw", Kind::Raw),
+    ("hello-std", Kind::Musl),
+    ("threads", Kind::Musl),
+    ("signals", Kind::Musl),
+    ("events", Kind::Musl),
+    ("hello-glibc", Kind::Glibc),
+    ("threads-glibc", Kind::Glibc),
+    ("go-hello", Kind::Go),
+];
 
 pub struct Options {
     pub archs: Vec<Arch>,
@@ -155,6 +167,22 @@ pub fn build_program(arch: Arch, name: &str) -> Result<Option<PathBuf>, String> 
             run(Command::new(cc).args(["-static", "-O1", "-Wall", "-Werror", "-pthread", "-o"]).arg(&out).arg(user.join("c").join(format!("{name}.c"))))?;
             return Ok(Some(out));
         }
+        Kind::Go => {
+            if !Command::new("go").arg("version").output().is_ok_and(|o| o.status.success()) {
+                return Ok(None);
+            }
+            let goarch = match arch {
+                Arch::Aarch64 => "arm64",
+                Arch::X86_64 => "amd64",
+            };
+            let out = user.join("target").join(format!("go-{goarch}")).join(name);
+            let dir = user.join("go").join(name.trim_start_matches("go-"));
+            let mut go = Command::new("go");
+            go.current_dir(&dir).env("GOOS", "linux").env("GOARCH", goarch).env("CGO_ENABLED", "0");
+            go.args(["build", "-trimpath", "-o"]).arg(&out).arg(".");
+            run(&mut go)?;
+            return Ok(Some(out));
+        }
     };
     run(cargo(&user).args(["build", "-p", name, "--target", &target]))?;
     Ok(Some(user.join("target").join(target).join("debug").join(name)))
@@ -227,7 +255,7 @@ fn main() -> ExitCode {
                 build_kernel(arch, o.release)?;
                 for (name, _) in PROGRAMS {
                     if build_program(arch, name)?.is_none() {
-                        eprintln!("{name} ({}): not built, no cross compiler", arch.name());
+                        eprintln!("{name} ({}): not built, its compiler is not installed", arch.name());
                     }
                 }
             }

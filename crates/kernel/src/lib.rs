@@ -152,9 +152,21 @@ pub fn shutdown(code: i32) -> ! {
 /// the first, nor loop.
 static PANICS: AtomicUsize = AtomicUsize::new(0);
 
+/// The CPU that reports the panic.
+static PANIC_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
+
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     cpu::irq_disable();
+    // Only the first CPU to panic reports: a second CPU that panics at the
+    // same time (usually on the same broken state) would interleave its
+    // report with the first and race it to the power-off.
+    let me = cpu::id();
+    if let Err(owner) = PANIC_CPU.compare_exchange(usize::MAX, me, Ordering::AcqRel, Ordering::Acquire) {
+        if owner != me {
+            power::halt();
+        }
+    }
     let nth = PANICS.fetch_add(1, Ordering::AcqRel);
     let print = jk_hal::console::print_unlocked;
     if nth < 2 {

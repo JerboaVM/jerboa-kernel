@@ -58,7 +58,7 @@ pub fn wait(space: &AddressSpace, addr: usize, expected: u32, deadline: Option<u
         let mut queue = bucket.lock();
         // Read under the lock: a waker that changes the word and then
         // wakes takes this lock after the change.
-        if uaccess::read_u32(addr)? != expected {
+        if uaccess::load_u32(addr)? != expected {
             return Err(Errno::EAGAIN);
         }
         queue.push((key, waiter.clone()));
@@ -157,7 +157,7 @@ pub fn requeue(
             (TABLE[a].lock(), Some(second))
         };
         if let Some(expected) = expected
-            && uaccess::read_u32(addr)? != expected
+            && uaccess::load_u32(addr)? != expected
         {
             return Err(Errno::EAGAIN);
         }
@@ -182,4 +182,71 @@ pub fn requeue(
         }
     }
     Ok((wake_all(woken), moved))
+}
+
+/// Bits of a futex word that a robust or priority-inheriting lock uses.
+const FUTEX_WAITERS: u32 = 0x8000_0000;
+const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
+const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
+/// How many locks of a dying thread the kernel releases: a bound on a list
+/// the application built, which may be circular.
+const ROBUST_LIST_LIMIT: usize = 2048;
+
+/// Marks the lock word at `addr` as left by a dead owner if thread `tid`
+/// holds it, and wakes one thread waiting for it. `pending` is the lock
+/// the thread was taking or releasing when it died.
+fn release_dead_owner(space: &AddressSpace, addr: usize, tid: u32, pending: bool) {
+    let Ok(mut word) = uaccess::load_u32(addr) else { return };
+    loop {
+        if word & FUTEX_TID_MASK != tid {
+            // Released in user space, but perhaps before the wake-up that
+            // goes with it: make sure a waiter gets one.
+            if pending && word & FUTEX_TID_MASK == 0 {
+                wake(space, addr, 1, u32::MAX);
+            }
+            return;
+        }
+        let died = (word & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
+        match uaccess::compare_exchange_u32(addr, word, died) {
+            Ok(seen) if seen == word => break,
+            Ok(seen) => word = seen,
+            Err(_) => return,
+        }
+    }
+    if word & FUTEX_WAITERS != 0 {
+        wake(space, addr, 1, u32::MAX);
+    }
+}
+
+/// Releases the robust locks a dying thread still holds: walks the list
+/// the thread registered with `set_robust_list` at `head` and hands each
+/// lock it owns to the next waiter with `FUTEX_OWNER_DIED` set. The list
+/// lives in the application's memory and is trusted for nothing: every
+/// read may fail and the walk is bounded.
+pub fn exit_robust_list(space: &AddressSpace, head: usize, tid: u32) {
+    // struct robust_list_head { next, futex_offset, list_op_pending }.
+    // The low bit of an entry marks a priority-inheriting lock.
+    let (Ok(first), Ok(offset), Ok(pending)) = (uaccess::read_usize(head), uaccess::read_usize(head + 8), uaccess::read_usize(head + 16)) else {
+        return;
+    };
+    let pending = pending & !1;
+    let mut entry = first & !1;
+    for _ in 0..ROBUST_LIST_LIMIT {
+        if entry == head {
+            break;
+        }
+        // Read the link before the lock is released: its new owner may
+        // unlink the entry at once.
+        let next = uaccess::read_usize(entry);
+        if entry != pending {
+            release_dead_owner(space, entry.wrapping_add(offset), tid, false);
+        }
+        match next {
+            Ok(next) => entry = next & !1,
+            Err(_) => break,
+        }
+    }
+    if pending != 0 {
+        release_dead_owner(space, pending.wrapping_add(offset), tid, true);
+    }
 }

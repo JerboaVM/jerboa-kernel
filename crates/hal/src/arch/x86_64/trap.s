@@ -180,6 +180,27 @@ jk_copy_user:
     rep movsb
     xorl    %eax, %eax
     ret
+
+# fn jk_user_load32(addr: *const u32, out: *mut u32) -> usize
+# One atomic load of a user word. Inside the copy routine's range, so a
+# fault ends it the same way.
+.global jk_user_load32
+jk_user_load32:
+    movl    (%rdi), %eax
+    movl    %eax, (%rsi)
+    xorl    %eax, %eax
+    ret
+
+# fn jk_user_cas32(addr: *mut u32, expected: *mut u32, new: u32) -> usize
+# Stores `new` in the user word if it holds `*expected`; `*expected`
+# receives what the word held.
+.global jk_user_cas32
+jk_user_cas32:
+    movl    (%rsi), %eax
+    lock cmpxchgl %edx, (%rdi)
+    movl    %eax, (%rsi)
+    xorl    %eax, %eax
+    ret
 jk_copy_user_end:
 jk_copy_user_fixup:
     movl    $1, %eax

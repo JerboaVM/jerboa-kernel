@@ -209,6 +209,33 @@ jk_copy_user:
     b.ne    3b
 4:  mov     x0, #0
     ret
+
+// fn jk_user_load32(addr: *const u32, out: *mut u32) -> usize
+// One atomic load of a user word. Inside the copy routine's range, so a
+// fault ends it the same way.
+.global jk_user_load32
+jk_user_load32:
+    ldr     w2, [x0]
+    str     w2, [x1]
+    mov     x0, #0
+    ret
+
+// fn jk_user_cas32(addr: *mut u32, expected: *mut u32, new: u32) -> usize
+// Stores `new` in the user word if it holds `*expected`; `*expected`
+// receives what the word held. Exclusive load and store, which every
+// ARMv8 CPU has.
+.global jk_user_cas32
+jk_user_cas32:
+    ldr     w3, [x1]
+1:  ldxr    w4, [x0]
+    cmp     w4, w3
+    b.ne    2f
+    stxr    w5, w2, [x0]
+    cbnz    w5, 1b
+2:  clrex
+    str     w4, [x1]
+    mov     x0, #0
+    ret
 jk_copy_user_end:
 jk_copy_user_fixup:
     mov     x0, #1

@@ -24,6 +24,17 @@ pub fn read_u32(addr: usize) -> Result<u32, Errno> {
     read::<4>(addr).map(u32::from_le_bytes)
 }
 
+/// Reads an aligned word in one atomic load.
+pub fn load_u32(addr: usize) -> Result<u32, Errno> {
+    user::load_u32(addr).map_err(|_| Errno::EFAULT)
+}
+
+/// Stores `new` in the aligned word at `addr` if it holds `expected`,
+/// atomically. Returns what the word held.
+pub fn compare_exchange_u32(addr: usize, expected: u32, new: u32) -> Result<u32, Errno> {
+    user::compare_exchange_u32(addr, expected, new).map_err(|_| Errno::EFAULT)
+}
+
 pub fn read_u64(addr: usize) -> Result<u64, Errno> {
     read::<8>(addr).map(u64::from_le_bytes)
 }

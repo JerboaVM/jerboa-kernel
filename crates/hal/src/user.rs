@@ -28,6 +28,35 @@ pub fn copy_in(dst: &mut [u8], src: usize) -> Result<(), BadAddress> {
     if failed == 0 { Ok(()) } else { Err(BadAddress) }
 }
 
+fn check_word(addr: usize) -> Result<(), BadAddress> {
+    // An unaligned word could straddle two pages and would not be atomic.
+    if addr % 4 != 0 {
+        return Err(BadAddress);
+    }
+    check(addr, 4)
+}
+
+/// Reads the 32-bit word at user address `addr` in one atomic load: what a
+/// futex compares, where a byte-by-byte copy could see half of an update.
+pub fn load_u32(addr: usize) -> Result<u32, BadAddress> {
+    check_word(addr)?;
+    let mut value = 0;
+    // SAFETY: an aligned user word below `USER_END`; faults are fixed up.
+    let failed = unsafe { arch::user_load32(addr as *const u32, &mut value) };
+    if failed == 0 { Ok(value) } else { Err(BadAddress) }
+}
+
+/// Stores `new` in the word at user address `addr` if it holds `expected`,
+/// atomically with respect to the application's own atomic operations.
+/// Returns what the word held: `expected` when the store happened.
+pub fn compare_exchange_u32(addr: usize, expected: u32, new: u32) -> Result<u32, BadAddress> {
+    check_word(addr)?;
+    let mut seen = expected;
+    // SAFETY: as in `load_u32`.
+    let failed = unsafe { arch::user_cas32(addr as *mut u32, &mut seen, new) };
+    if failed == 0 { Ok(seen) } else { Err(BadAddress) }
+}
+
 /// Copies `src` to user address `dst`.
 pub fn copy_out(dst: usize, src: &[u8]) -> Result<(), BadAddress> {
     check(dst, src.len())?;

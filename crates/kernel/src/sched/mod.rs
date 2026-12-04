@@ -253,9 +253,20 @@ fn enqueue(thread: Arc<Thread>) {
     let load = |c: usize| CPUS[c].queued.load(Ordering::Relaxed) + usize::from(!is_idle(c));
     let target = if last < online && load(last) == 0 { last } else { (0..online).min_by_key(|&c| load(c)).unwrap_or(0) };
     let cpu = &CPUS[target];
-    cpu.queue.lock().push_back(thread);
-    cpu.queued.fetch_add(1, Ordering::Release);
-    if is_idle(target) {
+    {
+        // The count changes with the queue locked, so that it never
+        // disagrees with the queue for a CPU that takes the lock: counted
+        // after the push, a thread could be popped before it was counted
+        // and the count would pass below zero.
+        let mut queue = cpu.queue.lock();
+        queue.push_back(thread);
+        cpu.queued.store(queue.len(), Ordering::Release);
+    }
+    // An idle CPU must wake up for it. So must one whose thread runs
+    // without a time slice because nothing else was runnable when it got
+    // the CPU: no timer would ever take the CPU from it, and with every
+    // CPU in that state the new thread would wait for ever.
+    if is_idle(target) || cpu.slice_end.load(Ordering::Relaxed) == u64::MAX {
         cpu::request_resched(target);
     }
 }
@@ -272,8 +283,9 @@ fn pick_next(this: usize) -> Option<Arc<Thread>> {
         if CPUS[c].queued.load(Ordering::Acquire) == 0 {
             return None;
         }
-        let t = CPUS[c].queue.lock().pop_front()?;
-        CPUS[c].queued.fetch_sub(1, Ordering::Release);
+        let mut queue = CPUS[c].queue.lock();
+        let t = queue.pop_front()?;
+        CPUS[c].queued.store(queue.len(), Ordering::Release);
         Some(t)
     };
     take(this).or_else(|| (1..cpu::online()).find_map(|i| take((this + i) % cpu::online())))

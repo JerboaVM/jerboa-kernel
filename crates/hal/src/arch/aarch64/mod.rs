@@ -346,6 +346,8 @@ unsafe extern "C" {
     fn jk_thread_start();
     fn jk_enter_user(frame: *const TrapFrame, stack_top: usize) -> !;
     fn jk_copy_user(dst: *mut u8, src: *const u8, len: usize) -> usize;
+    fn jk_user_load32(addr: *const u32, out: *mut u32) -> usize;
+    fn jk_user_cas32(addr: *mut u32, expected: *mut u32, new: u32) -> usize;
     fn jk_fp_save(state: *mut UserState);
     fn jk_fp_restore(state: *const UserState);
 }
@@ -448,6 +450,16 @@ pub(crate) unsafe fn enter_user(frame: *const TrapFrame, stack_top: usize) -> ! 
 pub(crate) unsafe fn copy_user(dst: *mut u8, src: *const u8, len: usize) -> usize {
     // SAFETY: the caller checked the user range; faults are fixed up.
     unsafe { jk_copy_user(dst, src, len) }
+}
+
+pub(crate) unsafe fn user_load32(addr: *const u32, out: &mut u32) -> usize {
+    // SAFETY: the caller checked the user address; faults are fixed up.
+    unsafe { jk_user_load32(addr, out) }
+}
+
+pub(crate) unsafe fn user_cas32(addr: *mut u32, expected: &mut u32, new: u32) -> usize {
+    // SAFETY: the caller checked the user address; faults are fixed up.
+    unsafe { jk_user_cas32(addr, expected, new) }
 }
 
 /// Calls `f` with each return address on the kernel stack, innermost first.
