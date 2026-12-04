@@ -385,8 +385,53 @@ pub(crate) unsafe fn load_user_state(state: &UserState) {
     }
 }
 
+/// Bytes of the floating-point state in the layout of Linux's
+/// `fpsimd_context` after its header: `fpsr`, `fpcr`, `v0`..`v31`.
+pub(crate) const FP_IMAGE: usize = 8 + 32 * 16;
+
+pub(crate) fn fp_image_len() -> usize {
+    FP_IMAGE
+}
+
+pub(crate) fn fp_capture(state: &mut UserState) {
+    // SAFETY: reads this thread's own registers into a state it owns.
+    unsafe { jk_fp_save(state) }
+}
+
+pub(crate) fn fp_install(state: &UserState) {
+    // SAFETY: the kernel has no floating-point code, so the registers only
+    // matter to the running user thread, which this state is for.
+    unsafe { jk_fp_restore(state) }
+}
+
+pub(crate) fn fp_write(state: &UserState, out: &mut [u8]) {
+    out[0..4].copy_from_slice(&state.fpsr.to_le_bytes());
+    out[4..8].copy_from_slice(&state.fpcr.to_le_bytes());
+    for (i, v) in state.v.iter().enumerate() {
+        out[8 + i * 16..24 + i * 16].copy_from_slice(&v.to_le_bytes());
+    }
+}
+
+/// Every bit pattern is a valid state: writes to reserved bits of FPCR and
+/// FPSR are ignored by the processor.
+pub(crate) fn fp_read(state: &mut UserState, bytes: &[u8]) {
+    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"));
+    state.fpsr = word(0);
+    state.fpcr = word(4);
+    for (i, v) in state.v.iter_mut().enumerate() {
+        *v = u128::from_le_bytes(bytes[8 + i * 16..24 + i * 16].try_into().expect("sixteen bytes"));
+    }
+}
+
 pub(crate) fn set_kernel_stack(top: usize) {
     crate::cpu::this().kernel_sp.set(top);
+}
+
+pub(crate) fn user_tls() -> usize {
+    let value: usize;
+    // SAFETY: reads the thread pointer of the running thread.
+    unsafe { asm!("mrs {}, tpidr_el0", out(reg) value, options(nomem, nostack, preserves_flags)) };
+    value
 }
 
 pub(crate) fn set_user_tls(value: usize) {

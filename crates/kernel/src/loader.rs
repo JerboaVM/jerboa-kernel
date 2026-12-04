@@ -9,7 +9,7 @@ use jk_core::elf::{self, Elf, ElfError, Machine, Segment};
 use jk_hal::addr::{PAGE_SIZE, PhysAddr, align_down, align_up};
 
 use crate::mm::space::{STACK_SIZE, STACK_TOP};
-use crate::mm::{AddressSpace, Backing, Perm};
+use crate::mm::{AddressSpace, Backing, Perm, Place};
 
 #[cfg(target_arch = "x86_64")]
 const MACHINE: Machine = Machine::X86_64;
@@ -54,6 +54,8 @@ pub enum LoadError {
 pub struct Start {
     pub entry: usize,
     pub sp: usize,
+    /// Address of the signal-return code.
+    pub sigreturn: usize,
 }
 
 const AT_NULL: usize = 0;
@@ -109,7 +111,7 @@ pub fn load(space: &AddressSpace, image: Image, args: &[String], env: &[String],
             addr: PhysAddr(image.addr.0 + s.offset - lead as u64),
             len: lead + s.file_size as usize,
         };
-        space.map(Some(start), end - start, perm, backing).map_err(LoadError::Map)?;
+        space.map(Place::Fixed(start), end - start, perm, backing).map_err(LoadError::Map)?;
         image_end = image_end.max(end);
         // The program headers are in the segment that holds their file offset.
         if (s.offset..s.offset + s.file_size).contains(&elf.phoff) {
@@ -122,7 +124,7 @@ pub fn load(space: &AddressSpace, image: Image, args: &[String], env: &[String],
     space.set_brk_start(image_end);
 
     space
-        .map(Some(STACK_TOP - STACK_SIZE), STACK_SIZE, Perm::RW, Backing::Anonymous)
+        .map(Place::Fixed(STACK_TOP - STACK_SIZE), STACK_SIZE, Perm::RW, Backing::Anonymous)
         .map_err(LoadError::Map)?;
     let entry = bias + elf.entry as usize;
     let aux = [
@@ -140,7 +142,13 @@ pub fn load(space: &AddressSpace, image: Image, args: &[String], env: &[String],
         (AT_SECURE, 0),
     ];
     let sp = build_stack(space, args, env, &aux, random)?;
-    Ok(Start { entry, sp })
+
+    // One page of code for signal handlers to return through when the
+    // program supplies none of its own (ARM64 C libraries never do).
+    let sigreturn = space.map(Place::Any, PAGE_SIZE, Perm::RW, Backing::Anonymous).map_err(LoadError::Map)?;
+    space.write(sigreturn, crate::arch::signal::SIGRETURN_CODE).map_err(LoadError::Map)?;
+    space.protect(sigreturn, PAGE_SIZE, Perm::RX).map_err(LoadError::Map)?;
+    Ok(Start { entry, sp, sigreturn })
 }
 
 /// Lays out the stack a program finds at its entry point, from the top

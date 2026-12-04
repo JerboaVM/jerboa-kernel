@@ -3,6 +3,8 @@
 use jk_hal::upcall::Fault;
 use jk_hal::{TrapFrame, cpu};
 
+use crate::mm::space::FaultError;
+use crate::signal::{self, SigInfo};
 use crate::{klog, sched, syscall};
 
 /// A system call from the application.
@@ -10,29 +12,35 @@ pub fn syscall(frame: &mut TrapFrame) {
     syscall::dispatch(frame);
 }
 
-/// A fault in the application: a page to map, or the end of the program.
+/// A fault in the application: a page to map, or a signal for the program.
 pub fn user_fault(frame: &mut TrapFrame, fault: Fault) {
     let Some(process) = sched::current_process() else {
         panic!("user fault {fault:?} without a process");
     };
-    // Signal numbers, for the exit status a shell would show (128 + signal).
-    let signal = match fault {
+    let info = match fault {
         Fault::Page { addr, write, exec } => match process.space.handle_fault(addr, write, exec) {
             Ok(()) => return,
-            Err(e) => {
-                klog!("{} (pid {}): page fault not resolved: {e:?}", process.name, process.pid);
-                if e == crate::mm::space::FaultError::OutOfMemory { 9 } else { 11 }
+            Err(FaultError::OutOfMemory) => {
+                // No handler can run without memory either.
+                klog!("{} (pid {}): out of memory at {addr:#x}", process.name, process.pid);
+                process.begin_exit(128 + i32::from(signal::SIGKILL));
+                return;
             }
+            Err(FaultError::Unmapped) => SigInfo::fault(signal::SIGSEGV, signal::SEGV_MAPERR, addr),
+            Err(FaultError::Denied) => SigInfo::fault(signal::SIGSEGV, signal::SEGV_ACCERR, addr),
         },
-        Fault::IllegalInstruction => 4,
-        Fault::Breakpoint => 5,
-        Fault::Alignment => 7,
-        Fault::Arithmetic | Fault::FloatingPoint => 8,
-        Fault::Protection => 11,
+        Fault::IllegalInstruction => SigInfo::fault(signal::SIGILL, 1, frame.pc()),
+        Fault::Breakpoint => SigInfo::fault(signal::SIGTRAP, 1, frame.pc()),
+        Fault::Alignment => SigInfo::fault(signal::SIGBUS, 1, frame.pc()),
+        Fault::Arithmetic | Fault::FloatingPoint => SigInfo::fault(signal::SIGFPE, 1, frame.pc()),
+        Fault::Protection => SigInfo::fault(signal::SIGSEGV, signal::SI_KERNEL, 0),
     };
-    klog!("{} (pid {}): fatal {fault:x?} at pc {:#x}, sp {:#x}", process.name, process.pid, frame.pc(), frame.sp());
-    process.space.dump();
-    process.begin_exit(128 + signal);
+    if !signal::force(info) {
+        // Nothing in the program handles it: say what happened and where,
+        // as a core dump would.
+        klog!("{} (pid {}): fatal {fault:x?} at pc {:#x}, sp {:#x}", process.name, process.pid, frame.pc(), frame.sp());
+        process.space.dump();
+    }
 }
 
 /// A fault in the kernel on a user address: the kernel touching application
@@ -43,12 +51,28 @@ pub fn kernel_page_fault(addr: usize, write: bool) -> bool {
 
 /// Work to do before returning to the application. Called with interrupts
 /// off; returns with interrupts off.
-pub fn user_return(_frame: &mut TrapFrame) {
+pub fn user_return(frame: &mut TrapFrame) {
     loop {
-        if sched::current_process().is_some_and(|p| p.exiting()) {
-            cpu::irq_enable();
-            crate::exit_thread();
+        let me = sched::current();
+        if let Some(process) = &me.process {
+            if process.exiting() || me.user.exiting() {
+                drop(me);
+                cpu::irq_enable();
+                crate::process::exit_current_thread();
+            }
+            if me.user.signal_pending() {
+                cpu::irq_enable();
+                signal::deliver(frame);
+                cpu::irq_disable();
+                continue;
+            }
+            // Interrupted, but whatever did it needs nothing from this
+            // thread after all: the call runs again.
+            if let Some((nr, arg0, _)) = me.user.take_restart() {
+                frame.restart_syscall(nr, arg0);
+            }
         }
+        drop(me);
         if !cpu::take_resched() {
             return;
         }

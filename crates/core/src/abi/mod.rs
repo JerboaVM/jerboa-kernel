@@ -6,3 +6,4 @@
 
 pub mod errno;
 pub mod syscalls;
+pub mod stat;

@@ -23,7 +23,7 @@ use jk_hal::thread::{self, Context};
 use jk_hal::{println, time};
 
 use crate::mm::AddressSpace;
-use crate::process::Process;
+use crate::process::{Process, UserThread};
 use crate::trace;
 
 pub mod wait;
@@ -48,6 +48,12 @@ pub struct Thread {
     pub name: String,
     /// The process the thread belongs to; `None` for kernel threads.
     pub process: Option<Arc<Process>>,
+    /// What a thread of a process has besides: signals, exit bookkeeping.
+    pub user: UserThread,
+    /// Time the thread has run, in nanoseconds, up to its last switch out.
+    cpu_ns: AtomicU64,
+    /// When the thread last got a CPU.
+    since: AtomicU64,
     ctx: Arc<Context>,
     state: AtomicU8,
     /// CPU the thread last ran on, where it is queued again by preference.
@@ -66,6 +72,23 @@ impl Thread {
             BLOCKING => "blocking",
             BLOCKED => "blocked",
             _ => "dead",
+        }
+    }
+
+    /// Whether the thread has a reason to give up a wait and go back to
+    /// user mode: a signal to handle, or the end of the thread or of its
+    /// process.
+    pub fn interrupted(&self) -> bool {
+        self.user.wants_attention() || self.process.as_ref().is_some_and(|p| p.exiting())
+    }
+
+    /// Time the thread has spent on a CPU, in nanoseconds.
+    pub fn cpu_time(&self) -> u64 {
+        let ran = self.cpu_ns.load(Ordering::Relaxed);
+        if self.state.load(Ordering::Relaxed) == RUNNING {
+            ran + time::now_ns().saturating_sub(self.since.load(Ordering::Relaxed))
+        } else {
+            ran
         }
     }
 }
@@ -115,6 +138,9 @@ pub fn init_cpu() {
         tid: 0,
         name: alloc::format!("idle/{cpu}"),
         process: None,
+        user: UserThread::default(),
+        cpu_ns: AtomicU64::new(0),
+        since: AtomicU64::new(0),
         ctx: Arc::new(Context::current()),
         state: AtomicU8::new(RUNNING),
         last_cpu: AtomicUsize::new(cpu),
@@ -135,35 +161,64 @@ pub fn current_process() -> Option<Arc<Process>> {
     CPUS[cpu::id()].current.lock().as_ref().and_then(|t| t.process.clone())
 }
 
-/// Creates a thread that runs `entry` and makes it runnable. `process` makes
-/// it a user thread of that process, with `tid` as its identifier.
-pub fn spawn(
-    name: &str,
-    process: Option<(Arc<Process>, Tid)>,
-    tls: Option<usize>,
-    entry: impl FnOnce() + Send + 'static,
-) -> Option<Arc<Thread>> {
-    let mut ctx = Context::new(thread_main, 0, process.is_some())?;
-    if let Some(tls) = tls {
+/// What kind of thread to create.
+pub struct Spawn<'a> {
+    pub name: &'a str,
+    /// The process the thread belongs to and its identifier there; `None`
+    /// makes a kernel thread.
+    pub process: Option<(Arc<Process>, Tid)>,
+    /// User thread pointer to start with (`CLONE_SETTLS`).
+    pub tls: Option<usize>,
+    /// Start with the floating-point state and thread pointer of the
+    /// thread that creates this one, as `clone` does.
+    pub inherit: bool,
+}
+
+/// Creates a thread that runs `entry` and makes it runnable. Returns `None`
+/// when there is no memory for it or its process is ending.
+pub fn spawn(opts: Spawn, entry: impl FnOnce() + Send + 'static) -> Option<Arc<Thread>> {
+    let mut ctx = Context::new(thread_main, 0, opts.process.is_some())?;
+    if opts.inherit {
+        ctx.inherit_user_state();
+    }
+    if let Some(tls) = opts.tls {
         ctx.set_tls(tls);
     }
-    let (process, tid) = match process {
+    let (process, tid) = match opts.process {
         Some((p, tid)) => (Some(p), tid),
         None => (None, new_tid()),
     };
     let thread = Arc::new(Thread {
         tid,
-        name: name.into(),
+        name: opts.name.into(),
         process,
+        user: UserThread::default(),
+        cpu_ns: AtomicU64::new(0),
+        since: AtomicU64::new(0),
         ctx: Arc::new(ctx),
         state: AtomicU8::new(RUNNABLE),
         last_cpu: AtomicUsize::new(cpu::id()),
         idle: false,
         entry: SpinLock::new(Some(Box::new(entry))),
     });
+    if let Some(process) = &thread.process
+        && !process.add_thread(&thread)
+    {
+        return None;
+    }
     THREADS.lock().insert(tid, Arc::downgrade(&thread));
     enqueue(thread.clone());
     Some(thread)
+}
+
+/// Number of threads, kernel threads included.
+pub fn thread_count() -> usize {
+    THREADS.lock().len()
+}
+
+/// The thread with identifier `tid`, if it is alive.
+pub fn find(tid: Tid) -> Option<Arc<Thread>> {
+    THREADS.lock().get(&tid).and_then(Weak::upgrade)
 }
 
 /// First code of every spawned thread.
@@ -266,7 +321,9 @@ pub fn schedule() {
         }
     }
     cpu.switches.fetch_add(1, Ordering::Relaxed);
-    arm_timer(this, !next.idle);
+    let now = arm_timer(this, !next.idle);
+    prev.cpu_ns.fetch_add(now.saturating_sub(prev.since.load(Ordering::Relaxed)), Ordering::Relaxed);
+    next.since.store(now, Ordering::Relaxed);
     // Nothing that owns a reference may stay on this stack across the
     // switch: the stack of a dead thread is never unwound. The threads move
     // into the per-CPU slots and the contexts into the hardware layer's.
@@ -332,6 +389,15 @@ pub fn wake(thread: &Arc<Thread>) -> bool {
     }
 }
 
+/// Makes `thread` notice something that concerns it (a signal, the end of
+/// its process): wakes it if it sleeps, and interrupts it if it runs in
+/// user mode on another CPU, so that it passes through the kernel.
+pub fn kick(thread: &Arc<Thread>) {
+    if !wake(thread) && thread.state.load(Ordering::Acquire) == RUNNING {
+        cpu::request_resched(thread.last_cpu.load(Ordering::Relaxed));
+    }
+}
+
 /// Lets other runnable threads use the CPU.
 pub fn yield_now() {
     schedule();
@@ -339,12 +405,13 @@ pub fn yield_now() {
 
 /// Programs this CPU's timer for the nearer of the next kernel timer and,
 /// when `slice` is set, the end of a new time slice.
-fn arm_timer(this: usize, slice: bool) {
+fn arm_timer(this: usize, slice: bool) -> u64 {
     let now = time::now_ns();
     let slice_end = if slice { now + SLICE_NS } else { u64::MAX };
     CPUS[this].slice_end.store(slice_end, Ordering::Relaxed);
     let deadline = slice_end.min(crate::time::next_deadline());
     time::set_timer((deadline != u64::MAX).then_some(deadline));
+    now
 }
 
 /// The timer interrupt: runs expired kernel timers and ends the slice of the

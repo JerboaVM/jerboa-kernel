@@ -17,15 +17,19 @@ use jk_hal::{TrapFrame, cpu, power, println};
 
 pub mod arch;
 pub mod debug;
+pub mod fs;
+pub mod futex;
 pub mod loader;
 pub mod log;
 pub mod mm;
 pub mod process;
 pub mod random;
 pub mod sched;
+pub mod signal;
 pub mod syscall;
 pub mod time;
 pub mod trap;
+pub mod uaccess;
 
 /// What the kernel command line asks for.
 struct Options {
@@ -84,7 +88,7 @@ pub fn main(boot: &'static BootInfo) -> ! {
     }
     let image = loader::Image { addr, len };
     let name = options.args.first().cloned().unwrap_or_else(|| "program".into());
-    let started = sched::spawn("init", None, None, move || start_program(image, name));
+    let started = sched::spawn(sched::Spawn { name: "init", process: None, tls: None, inherit: false }, move || start_program(image, name));
     assert!(started.is_some(), "no memory to start the program");
     cpu::irq_enable();
     sched::idle_loop()
@@ -116,18 +120,12 @@ fn start_program(image: loader::Image, name: String) {
     };
     let pid = sched::new_tid();
     let process = process::Process::new(pid, &name, space);
+    process.sigreturn.store(start.sigreturn, Ordering::Relaxed);
     let frame = TrapFrame::new_user(start.entry, start.sp);
-    let main = sched::spawn(&name, Some((process, pid)), None, move || jk_hal::thread::enter_user(&frame));
+    let main = sched::spawn(sched::Spawn { name: &name, process: Some((process, pid)), tls: None, inherit: false }, move || {
+        jk_hal::thread::enter_user(&frame)
+    });
     assert!(main.is_some(), "no memory for the program's first thread");
-}
-
-/// Ends the running user thread. When it is the last of its process, and the
-/// process is the application, the VM ends with the process's exit code.
-pub fn exit_thread() -> ! {
-    // One application per VM: its end is the VM's end. This grows into
-    // thread groups and child processes with the phases that add them.
-    let code = sched::current_process().map_or(0, |p| p.exit_code());
-    shutdown(code)
 }
 
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);

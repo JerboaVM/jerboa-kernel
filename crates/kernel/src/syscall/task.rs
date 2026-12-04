@@ -1,0 +1,366 @@
+//! Threads, identity, limits and what the system says about itself.
+
+use core::sync::atomic::Ordering;
+
+use jk_core::abi::errno::Errno;
+use jk_hal::TrapFrame;
+use jk_hal::time::now_ns;
+
+use super::{Caller, SysResult};
+use crate::sched::{self, Spawn};
+use crate::uaccess::{self, put_u32, put_u64};
+use crate::{arch, futex, klog, mm, time};
+
+const CLONE_VM: usize = 0x100;
+const CLONE_SIGHAND: usize = 0x800;
+const CLONE_THREAD: usize = 0x1_0000;
+const CLONE_SETTLS: usize = 0x8_0000;
+const CLONE_PARENT_SETTID: usize = 0x10_0000;
+const CLONE_CHILD_CLEARTID: usize = 0x20_0000;
+const CLONE_CHILD_SETTID: usize = 0x100_0000;
+
+/// `clone`: a new thread of the calling process.
+pub fn clone(c: &Caller, frame: &TrapFrame, a: [usize; 6]) -> SysResult {
+    let (flags, stack, parent_tid) = (a[0], a[1], a[2]);
+    // The last two arguments come in a different order on each architecture.
+    #[cfg(target_arch = "x86_64")]
+    let (child_tid, tls) = (a[3], a[4]);
+    #[cfg(target_arch = "aarch64")]
+    let (tls, child_tid) = (a[3], a[4]);
+
+    let thread_flags = CLONE_VM | CLONE_THREAD | CLONE_SIGHAND;
+    if flags & thread_flags != thread_flags {
+        // fork, vfork and anything else that makes a process. One
+        // application per VM: this needs the fork capability, which does
+        // not exist yet.
+        static REPORTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+        if !REPORTED.swap(true, Ordering::Relaxed) {
+            klog!("{} (pid {}): clone({flags:#x}) asks for a new process, which this kernel does not create", c.process.name, c.process.pid);
+        }
+        return Err(Errno::ENOSYS);
+    }
+    if tls >= jk_hal::addr::USER_END {
+        return Err(Errno::EINVAL);
+    }
+
+    let tid = sched::new_tid();
+    let mut child = frame.clone();
+    child.set_return(0);
+    if stack != 0 {
+        child.set_sp(stack);
+    }
+    // The address space is shared, so the parent can store the identifier
+    // for both before the child exists.
+    if flags & CLONE_PARENT_SETTID != 0 {
+        uaccess::write_u32(parent_tid, tid)?;
+    }
+    if flags & CLONE_CHILD_SETTID != 0 {
+        uaccess::write_u32(child_tid, tid)?;
+    }
+    let clear_tid = if flags & CLONE_CHILD_CLEARTID != 0 { child_tid } else { 0 };
+    let mask = c.thread.user.signals.lock().mask;
+    let spawned = sched::spawn(
+        Spawn {
+            name: &c.thread.name,
+            process: Some((c.process.clone(), tid)),
+            tls: (flags & CLONE_SETTLS != 0).then_some(tls),
+            inherit: true,
+        },
+        move || {
+            // Set here, by the thread itself before it can do anything
+            // else: nobody can see the thread without them.
+            let me = sched::current();
+            me.user.clear_tid.store(clear_tid, Ordering::Release);
+            me.user.signals.lock().mask = mask;
+            drop(me);
+            jk_hal::thread::enter_user(&child)
+        },
+    );
+    match spawned {
+        Some(_) => Ok(tid as usize),
+        None => Err(Errno::EAGAIN),
+    }
+}
+
+const FUTEX_WAIT: usize = 0;
+const FUTEX_WAKE: usize = 1;
+const FUTEX_REQUEUE: usize = 3;
+const FUTEX_CMP_REQUEUE: usize = 4;
+const FUTEX_WAIT_BITSET: usize = 9;
+const FUTEX_WAKE_BITSET: usize = 10;
+const FUTEX_PRIVATE: usize = 128;
+const FUTEX_CLOCK_REALTIME: usize = 256;
+
+pub fn futex(c: &Caller, a: [usize; 6]) -> SysResult {
+    let (addr, op, val, timeout, addr2, val3) = (a[0], a[1], a[2] as u32, a[3], a[4], a[5] as u32);
+    let space = &c.process.space;
+    // Counts are C ints; a negative one means "all".
+    let count = |v: usize| if (v as i32) < 0 { usize::MAX } else { v as u32 as usize };
+    match op & !(FUTEX_PRIVATE | FUTEX_CLOCK_REALTIME) {
+        FUTEX_WAIT => {
+            // A relative timeout.
+            let deadline = if timeout == 0 { None } else { Some(now_ns().saturating_add(uaccess::read_timespec(timeout)?)) };
+            futex::wait(space, addr, val, deadline, u32::MAX).map(|()| 0)
+        }
+        FUTEX_WAIT_BITSET => {
+            // An absolute timeout, on the monotonic clock unless the flag
+            // says the wall clock.
+            let deadline = if timeout == 0 {
+                None
+            } else {
+                let at = uaccess::read_timespec(timeout)?;
+                Some(if op & FUTEX_CLOCK_REALTIME != 0 { at.saturating_sub(time::realtime_offset()) } else { at })
+            };
+            futex::wait(space, addr, val, deadline, val3).map(|()| 0)
+        }
+        FUTEX_WAKE => Ok(futex::wake(space, addr, count(a[2]), u32::MAX)),
+        FUTEX_WAKE_BITSET if val3 == 0 => Err(Errno::EINVAL),
+        FUTEX_WAKE_BITSET => Ok(futex::wake(space, addr, count(a[2]), val3)),
+        FUTEX_REQUEUE => futex::requeue(space, addr, count(a[2]), count(timeout), addr2, None).map(|(woken, _)| woken),
+        FUTEX_CMP_REQUEUE => {
+            futex::requeue(space, addr, count(a[2]), count(timeout), addr2, Some(val3)).map(|(woken, moved)| woken + moved)
+        }
+        _ => Err(Errno::ENOSYS),
+    }
+}
+
+pub fn set_robust_list(c: &Caller, head: usize, len: usize) -> SysResult {
+    // The size of `struct robust_list_head`.
+    if len != 24 {
+        return Err(Errno::EINVAL);
+    }
+    c.thread.user.robust_list.store(head, Ordering::Release);
+    Ok(0)
+}
+
+pub fn get_robust_list(c: &Caller, pid: usize, head: usize, len: usize) -> SysResult {
+    if pid != 0 && pid != c.thread.tid as usize {
+        return Err(Errno::ESRCH);
+    }
+    uaccess::write_u64(head, c.thread.user.robust_list.load(Ordering::Acquire) as u64)?;
+    uaccess::write_u64(len, 24)?;
+    Ok(0)
+}
+
+/// `getresuid`, `getresgid`: three zeroes.
+pub fn getres(real: usize, effective: usize, saved: usize) -> SysResult {
+    for addr in [real, effective, saved] {
+        uaccess::write_u32(addr, 0)?;
+    }
+    Ok(0)
+}
+
+/// `getpgid`, `getsid`: the one group and session there is.
+pub fn group_of(c: &Caller, pid: usize) -> SysResult {
+    if pid == 0 || pid == c.process.pid as usize { Ok(c.process.pid as usize) } else { Err(Errno::ESRCH) }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub fn arch_prctl(code: usize, value: usize) -> SysResult {
+    const ARCH_SET_FS: usize = 0x1002;
+    const ARCH_GET_FS: usize = 0x1003;
+    match code {
+        ARCH_SET_FS if value < jk_hal::addr::USER_END => {
+            jk_hal::thread::set_current_tls(value);
+            Ok(0)
+        }
+        ARCH_SET_FS => Err(Errno::EPERM),
+        ARCH_GET_FS => {
+            uaccess::write_u64(value, jk_hal::thread::current_tls() as u64)?;
+            Ok(0)
+        }
+        _ => Err(Errno::EINVAL),
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn arch_prctl(_code: usize, _value: usize) -> SysResult {
+    Err(Errno::ENOSYS)
+}
+
+pub fn prctl(c: &Caller, option: usize, arg: usize) -> SysResult {
+    const PR_SET_PDEATHSIG: usize = 1;
+    const PR_GET_DUMPABLE: usize = 3;
+    const PR_SET_DUMPABLE: usize = 4;
+    const PR_SET_NAME: usize = 15;
+    const PR_GET_NAME: usize = 16;
+    const PR_SET_NO_NEW_PRIVS: usize = 38;
+    const PR_GET_NO_NEW_PRIVS: usize = 39;
+    match option {
+        PR_SET_NAME => {
+            let name = uaccess::read_cstr(arg, 4096)?;
+            let mut comm = [0u8; 16];
+            let n = name.len().min(15);
+            comm[..n].copy_from_slice(&name[..n]);
+            *c.thread.user.comm.lock() = comm;
+            Ok(0)
+        }
+        PR_GET_NAME => {
+            let mut comm = *c.thread.user.comm.lock();
+            if comm[0] == 0 {
+                let name = c.thread.name.as_bytes();
+                let n = name.len().min(15);
+                comm[..n].copy_from_slice(&name[..n]);
+            }
+            uaccess::write(arg, &comm)?;
+            Ok(0)
+        }
+        // There is no parent to die, nothing to dump to and no privilege
+        // to gain: these are true as they stand.
+        PR_SET_PDEATHSIG | PR_SET_DUMPABLE | PR_SET_NO_NEW_PRIVS => Ok(0),
+        PR_GET_DUMPABLE => Ok(0),
+        PR_GET_NO_NEW_PRIVS => Ok(1),
+        _ => Err(Errno::EINVAL),
+    }
+}
+
+/// `prlimit64` and `getrlimit`: reports the limit of `resource` to `old`.
+pub fn prlimit(c: &Caller, pid: usize, resource: usize, old: usize) -> SysResult {
+    const RLIMIT_STACK: usize = 3;
+    const RLIMIT_NOFILE: usize = 7;
+    const RLIM_NLIMITS: usize = 16;
+    const INFINITY: u64 = u64::MAX;
+    if pid != 0 && pid != c.process.pid as usize {
+        return Err(Errno::ESRCH);
+    }
+    if resource >= RLIM_NLIMITS {
+        return Err(Errno::EINVAL);
+    }
+    if old != 0 {
+        let (soft, hard) = match resource {
+            RLIMIT_STACK => (mm::space::STACK_SIZE as u64, INFINITY),
+            RLIMIT_NOFILE => (crate::fs::MAX_FDS as u64, crate::fs::MAX_FDS as u64),
+            _ => (INFINITY, INFINITY),
+        };
+        let mut out = [0u8; 16];
+        put_u64(&mut out, 0, soft);
+        put_u64(&mut out, 8, hard);
+        uaccess::write(old, &out)?;
+    }
+    Ok(0)
+}
+
+fn target_exists(c: &Caller, pid: usize) -> Result<(), Errno> {
+    if pid == 0 || c.process.thread(pid as u32).is_some() { Ok(()) } else { Err(Errno::ESRCH) }
+}
+
+pub fn sched_getaffinity(c: &Caller, pid: usize, len: usize, mask: usize) -> SysResult {
+    target_exists(c, pid)?;
+    // The kernel's mask is one word; the buffer must hold whole words.
+    if len < 8 || len % 8 != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let cpus = jk_hal::cpu::online();
+    let bits: u64 = if cpus >= 64 { u64::MAX } else { (1 << cpus) - 1 };
+    uaccess::write_u64(mask, bits)?;
+    Ok(8)
+}
+
+pub fn sched_setaffinity(c: &Caller, pid: usize) -> SysResult {
+    target_exists(c, pid)?;
+    Ok(0)
+}
+
+pub fn getcpu(cpu: usize, node: usize) -> SysResult {
+    if cpu != 0 {
+        uaccess::write_u32(cpu, jk_hal::cpu::id() as u32)?;
+    }
+    if node != 0 {
+        uaccess::write_u32(node, 0)?;
+    }
+    Ok(0)
+}
+
+pub fn getrusage(c: &Caller, who: i32, usage: usize) -> SysResult {
+    const RUSAGE_SELF: i32 = 0;
+    const RUSAGE_CHILDREN: i32 = -1;
+    const RUSAGE_THREAD: i32 = 1;
+    let ns = match who {
+        RUSAGE_SELF => c.process.cpu_time(),
+        RUSAGE_THREAD => c.thread.cpu_time(),
+        RUSAGE_CHILDREN => 0,
+        _ => return Err(Errno::EINVAL),
+    };
+    // `struct rusage`: user time, system time, then fourteen longs.
+    let mut out = [0u8; 144];
+    put_u64(&mut out, 0, ns / 1_000_000_000);
+    put_u64(&mut out, 8, ns % 1_000_000_000 / 1000);
+    uaccess::write(usage, &out)?;
+    Ok(0)
+}
+
+/// Clock ticks per second, as `AT_CLKTCK` announces.
+const HZ: u64 = 100;
+
+pub fn times(c: &Caller, buf: usize) -> SysResult {
+    if buf != 0 {
+        // user, system, children's user, children's system.
+        let mut out = [0u8; 32];
+        put_u64(&mut out, 0, c.process.cpu_time() * HZ / 1_000_000_000);
+        uaccess::write(buf, &out)?;
+    }
+    Ok((now_ns() * HZ / 1_000_000_000) as usize)
+}
+
+pub fn sysinfo(info: usize) -> SysResult {
+    let (total, used) = mm::frames::usage();
+    let page = jk_hal::addr::PAGE_SIZE as u64;
+    let mut out = [0u8; 112];
+    put_u64(&mut out, 0, now_ns() / 1_000_000_000);
+    put_u64(&mut out, 32, total as u64 * page);
+    put_u64(&mut out, 40, (total - used) as u64 * page);
+    out[80..82].copy_from_slice(&(sched::thread_count().min(u16::MAX as usize) as u16).to_le_bytes());
+    put_u32(&mut out, 104, 1);
+    uaccess::write(info, &out)?;
+    Ok(0)
+}
+
+pub fn capget(header: usize, data: usize) -> SysResult {
+    const VERSION_3: u32 = 0x2008_0522;
+    let version = uaccess::read_u32(header)?;
+    if version != VERSION_3 {
+        // Tell the caller which version to use, as Linux does.
+        uaccess::write_u32(header, VERSION_3)?;
+        return if data == 0 { Ok(0) } else { Err(Errno::EINVAL) };
+    }
+    if data != 0 {
+        // Two sets of {effective, permitted, inheritable}.
+        let mut out = [0u8; 24];
+        for set in 0..2 {
+            put_u32(&mut out, set * 12, u32::MAX);
+            put_u32(&mut out, set * 12 + 4, u32::MAX);
+        }
+        uaccess::write(data, &out)?;
+    }
+    Ok(0)
+}
+
+pub fn uname(buf: usize) -> SysResult {
+    // Six fields of 65 bytes: sysname, nodename, release, version, machine,
+    // domainname. Programs compare `release` with the Linux version they
+    // need, so it names the Linux ABI level this kernel aims at.
+    let mut out = [0u8; 65 * 6];
+    let fields = ["Linux", "jerboa", "6.6.0-jerboa", concat!("Jerboa kernel ", env!("CARGO_PKG_VERSION")), arch::NAME, "(none)"];
+    for (i, field) in fields.iter().enumerate() {
+        out[i * 65..i * 65 + field.len()].copy_from_slice(field.as_bytes());
+    }
+    uaccess::write(buf, &out)?;
+    Ok(0)
+}
+
+pub fn getrandom(buf: usize, len: usize) -> SysResult {
+    // As on Linux, one call returns at most 32 MiB - 1.
+    let len = len.min(0x1ff_ffff);
+    let mut chunk = [0u8; 256];
+    let mut done = 0;
+    while done < len {
+        let n = (len - done).min(chunk.len());
+        crate::random::fill(&mut chunk[..n]);
+        match uaccess::write(buf + done, &chunk[..n]) {
+            Ok(()) => done += n,
+            Err(e) if done == 0 => return Err(e),
+            Err(_) => break,
+        }
+    }
+    Ok(done)
+}

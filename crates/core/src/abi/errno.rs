@@ -68,6 +68,34 @@ errnos! {
     ETIMEDOUT = 110, "Connection timed out";
     ECONNREFUSED = 111, "Connection refused";
     EINPROGRESS = 115, "Operation now in progress";
+    ENOTBLK = 15, "Block device required";
+    ETXTBSY = 26, "Text file busy";
+    EDOM = 33, "Numerical argument out of domain";
+    ENOLCK = 37, "No locks available";
+    ENOMSG = 42, "No message of desired type";
+    EIDRM = 43, "Identifier removed";
+    ENODATA = 61, "No data available";
+    ETIME = 62, "Timer expired";
+    EPROTO = 71, "Protocol error";
+    EBADMSG = 74, "Bad message";
+    EDESTADDRREQ = 89, "Destination address required";
+    EMSGSIZE = 90, "Message too long";
+    EPROTOTYPE = 91, "Protocol wrong type for socket";
+    ENOPROTOOPT = 92, "Protocol not available";
+    EPROTONOSUPPORT = 93, "Protocol not supported";
+    EADDRNOTAVAIL = 99, "Cannot assign requested address";
+    ENETDOWN = 100, "Network is down";
+    ECONNABORTED = 103, "Software caused connection abort";
+    ENOBUFS = 105, "No buffer space available";
+    EISCONN = 106, "Transport endpoint is already connected";
+    ESHUTDOWN = 108, "Cannot send after transport endpoint shutdown";
+    EHOSTUNREACH = 113, "No route to host";
+    EALREADY = 114, "Operation already in progress";
+    ESTALE = 116, "Stale file handle";
+    ECANCELED = 125, "Operation canceled";
+    EOWNERDEAD = 130, "Owner died";
+    ERESTARTNOHAND = 514, "Interrupted system call restarts unless a handler ran (internal)";
+    ERESTARTSYS = 512, "Interrupted system call should be restarted (internal)";
 }
 
 impl Errno {

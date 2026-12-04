@@ -1,30 +1,65 @@
 //! System calls.
+//!
+//! The table in `jk_core::abi::syscalls` says which calls exist and how
+//! completely each is implemented; this module is the code behind it, one
+//! file per area.
 
 use core::sync::atomic::{AtomicU64, Ordering};
-use alloc::vec;
 
+use alloc::sync::Arc;
 use jk_core::abi::errno::Errno;
 use jk_core::abi::syscalls::{self, Sys};
-use jk_hal::addr::PAGE_SIZE;
-use jk_hal::{TrapFrame, user};
+use jk_hal::TrapFrame;
 
-use crate::mm::{Backing, Perm};
 use crate::process::Process;
-use crate::{arch, sched, trace};
+use crate::sched::{self, Thread};
+use crate::signal::{self, SIGSEGV};
+use crate::{arch, klog, trace};
+
+mod file;
+mod mem;
+mod poll;
+mod sig;
+mod task;
+mod time;
 
 type SysResult = Result<usize, Errno>;
+
+/// Who makes the call.
+pub struct Caller<'a> {
+    pub thread: &'a Arc<Thread>,
+    pub process: &'a Arc<Process>,
+    /// The user stack pointer at the call.
+    pub sp: usize,
+}
 
 /// Handles the system call in `frame` and stores its result there.
 pub fn dispatch(frame: &mut TrapFrame) {
     let nr = frame.syscall_number();
     let args = frame.syscall_args();
-    let Some(process) = sched::current_process() else {
+    let thread = sched::current();
+    let Some(process) = thread.process.clone() else {
         frame.set_return(Errno::ENOSYS.to_return());
         return;
     };
+    let caller = Caller { thread: &thread, process: &process, sp: frame.sp() };
     let result = match syscalls::lookup(arch::ARCH, nr) {
+        // These two work on the registers themselves.
+        Some(info) if info.sys == Sys::RtSigreturn => {
+            if signal::sigreturn(frame).is_err() {
+                klog!("{} (pid {}): bad signal frame on return from a handler", process.name, process.pid);
+                process.begin_exit(128 + i32::from(SIGSEGV));
+            }
+            trace!(Syscall, "rt_sigreturn() -> pc {:#x}", frame.pc());
+            return;
+        }
+        Some(info) if info.sys == Sys::Clone => {
+            let result = task::clone(&caller, frame, args);
+            trace!(Syscall, "clone({:#x}, {:#x}) = {:x?}", args[0], args[1], result);
+            result
+        }
         Some(info) => {
-            let result = call(info.sys, args, &process);
+            let result = call(info.sys, args, &caller);
             trace!(Syscall, "{}({:#x}, {:#x}, {:#x}) = {:x?}", info.name, args[0], args[1], args[2], result);
             result
         }
@@ -35,187 +70,157 @@ pub fn dispatch(frame: &mut TrapFrame) {
             static REPORTED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
             let bit = 1u64 << (nr % 64);
             let seen = REPORTED.get(nr / 64).is_none_or(|word| word.fetch_or(bit, Ordering::Relaxed) & bit != 0);
-            if !seen || nr >= 512 {
-                crate::klog!("unimplemented system call {nr} (args {:#x} {:#x} {:#x})", args[0], args[1], args[2]);
+            if !seen {
+                klog!("unimplemented system call {nr} (args {:#x} {:#x} {:#x})", args[0], args[1], args[2]);
             }
             Err(Errno::ENOSYS)
         }
     };
     frame.set_return(match result {
         Ok(value) => value,
+        // Interrupted before it did anything: whether it runs again or
+        // fails with EINTR is decided when the signal is acted on.
+        Err(e) if e == Errno::ERESTARTSYS || e == Errno::ERESTARTNOHAND => {
+            thread.user.set_restart(nr, args[0], e == Errno::ERESTARTNOHAND);
+            Errno::EINTR.to_return()
+        }
         Err(errno) => errno.to_return(),
     });
 }
 
-fn call(sys: Sys, a: [usize; 6], process: &Process) -> SysResult {
+fn call(sys: Sys, a: [usize; 6], c: &Caller) -> SysResult {
     match sys {
-        Sys::Read => match a[0] {
-            0 => Ok(0),
-            _ => Err(Errno::EBADF),
-        },
-        Sys::Write => write(a[0], a[1], a[2]),
-        Sys::Writev => writev(a[0], a[1], a[2]),
-        Sys::Close => match a[0] {
-            0..=2 => Ok(0),
-            _ => Err(Errno::EBADF),
-        },
-        Sys::Ioctl => Err(Errno::ENOTTY),
-        Sys::Poll | Sys::Ppoll => poll(a[0], a[1]),
-        Sys::Readlinkat | Sys::Readlink => Err(Errno::ENOENT),
-        Sys::Brk => Ok(process.space.brk(a[0])),
-        Sys::Mmap => mmap(process, a),
-        Sys::Munmap => process.space.unmap(a[0], a[1]).map(|()| 0),
-        Sys::Mprotect => process.space.protect(a[0], a[1], Perm(a[2] as u8 & 7)).map(|()| 0),
-        Sys::Madvise => Ok(0),
-        Sys::Exit | Sys::ExitGroup => {
-            process.begin_exit(a[0] as i32 & 0xff);
+        // Files and descriptors.
+        Sys::Read => file::read(c, a[0], a[1], a[2]),
+        Sys::Write => file::write(c, a[0], a[1], a[2]),
+        Sys::Readv => file::readv(c, a[0], a[1], a[2]),
+        Sys::Writev => file::writev(c, a[0], a[1], a[2]),
+        Sys::Pread64 | Sys::Pwrite64 | Sys::Lseek => file::no_position(c, a[0]),
+        Sys::Close => c.process.files.close(a[0]).map(|()| 0),
+        Sys::CloseRange => file::close_range(c, a[0], a[1], a[2]),
+        Sys::Dup => file::dup(c, a[0], 0, false),
+        Sys::Dup2 => file::dup2(c, a[0], a[1]),
+        Sys::Dup3 => file::dup3(c, a[0], a[1], a[2]),
+        Sys::Fcntl => file::fcntl(c, a[0], a[1], a[2]),
+        Sys::Ioctl => file::ioctl(c, a[0], a[1], a[2]),
+        Sys::Pipe => file::pipe(c, a[0], 0),
+        Sys::Pipe2 => file::pipe(c, a[0], a[1]),
+        Sys::Eventfd => file::eventfd(c, a[0], 0),
+        Sys::Eventfd2 => file::eventfd(c, a[0], a[1]),
+        Sys::Open => file::open(c, a[0], a[1]),
+        Sys::Openat => file::open(c, a[1], a[2]),
+        Sys::Stat | Sys::Lstat => file::stat_path(a[0], a[1]),
+        Sys::Fstat => file::fstat(c, a[0], a[1]),
+        Sys::Newfstatat => file::fstatat(c, a[0], a[1], a[2], a[3]),
+        Sys::Statx => file::statx(c, a[0], a[1], a[2], a[4]),
+        Sys::Access => file::access(a[0]),
+        Sys::Faccessat | Sys::Faccessat2 => file::access(a[1]),
+        Sys::Readlink => file::readlink(c, a[0], a[1], a[2]),
+        Sys::Readlinkat => file::readlink(c, a[1], a[2], a[3]),
+        Sys::Getcwd => file::getcwd(a[0], a[1]),
+        Sys::Umask => Ok(c.process.umask.swap(a[0] as u32 & 0o777, Ordering::Relaxed) as usize),
+        // Waiting for events.
+        Sys::Poll => poll::poll(a[0], a[1], a[2] as i32),
+        Sys::Ppoll => poll::ppoll(a[0], a[1], a[2], a[3], a[4]),
+        Sys::Select => poll::select(a[0], a[1], a[2], a[3], a[4]),
+        Sys::Pselect6 => poll::pselect(a[0], a[1], a[2], a[3], a[4], a[5]),
+        Sys::EpollCreate => poll::epoll_create(c, if a[0] as i32 > 0 { Ok(0) } else { Err(Errno::EINVAL) }),
+        Sys::EpollCreate1 => poll::epoll_create(c, Ok(a[0])),
+        Sys::EpollCtl => poll::epoll_ctl(c, a[0], a[1], a[2], a[3]),
+        Sys::EpollWait => poll::epoll_wait(c, a[0], a[1], a[2], poll::Timeout::Millis(a[3] as i32), 0, 0),
+        Sys::EpollPwait => poll::epoll_wait(c, a[0], a[1], a[2], poll::Timeout::Millis(a[3] as i32), a[4], a[5]),
+        Sys::EpollPwait2 => poll::epoll_wait(c, a[0], a[1], a[2], poll::Timeout::Timespec(a[3]), a[4], a[5]),
+        Sys::TimerfdCreate => poll::timerfd_create(c, a[0], a[1]),
+        Sys::TimerfdSettime => poll::timerfd_settime(c, a[0], a[1], a[2], a[3]),
+        Sys::TimerfdGettime => poll::timerfd_gettime(c, a[0], a[1]),
+        // Memory.
+        Sys::Brk => Ok(c.process.space.brk(a[0])),
+        Sys::Mmap => mem::mmap(c, a),
+        Sys::Munmap => c.process.space.unmap(a[0], a[1]).map(|()| 0),
+        Sys::Mprotect => mem::mprotect(c, a[0], a[1], a[2]),
+        Sys::Mremap => mem::mremap(c, a),
+        Sys::Madvise => mem::madvise(c, a[0], a[1], a[2]),
+        Sys::Mincore => mem::mincore(c, a[0], a[1], a[2]),
+        Sys::Mlock | Sys::Munlock | Sys::Mlockall | Sys::Munlockall | Sys::Msync => Ok(0),
+        Sys::Membarrier => mem::membarrier(a[0]),
+        // Process and threads.
+        Sys::Exit => {
+            c.thread.user.begin_exit(a[0] as i32 & 0xff);
             Ok(0)
         }
-        Sys::Getpid => Ok(process.pid as usize),
-        Sys::Gettid | Sys::SetTidAddress => Ok(sched::current().tid as usize),
-        Sys::Getuid | Sys::Geteuid | Sys::Getgid | Sys::Getegid => Ok(0),
-        Sys::SetRobustList => Ok(0),
-        Sys::ArchPrctl => arch_prctl(a[0], a[1]),
-        Sys::Prlimit64 => prlimit(a[2], a[3]),
-        Sys::RtSigaction | Sys::RtSigprocmask | Sys::Sigaltstack => Ok(0),
-        Sys::ClockGettime => clock_gettime(a[1]),
-        Sys::Uname => uname(a[0]),
-        Sys::Getrandom => getrandom(a[0], a[1]),
-    }
-}
-
-/// Most bytes one `write` moves through the kernel at a time.
-const IO_CHUNK: usize = 4096;
-
-fn write(fd: usize, buf: usize, len: usize) -> SysResult {
-    if !(1..=2).contains(&fd) {
-        return Err(Errno::EBADF);
-    }
-    let mut chunk = vec![0u8; IO_CHUNK.min(len)];
-    let mut done = 0;
-    while done < len {
-        let n = (len - done).min(IO_CHUNK);
-        if user::copy_in(&mut chunk[..n], buf + done).is_err() {
-            // What was written before the bad address counts, as on Linux.
-            return if done > 0 { Ok(done) } else { Err(Errno::EFAULT) };
-        }
-        jk_hal::console::write(&chunk[..n]);
-        done += n;
-    }
-    Ok(done)
-}
-
-fn writev(fd: usize, iov: usize, count: usize) -> SysResult {
-    if count > 1024 {
-        return Err(Errno::EINVAL);
-    }
-    let mut total = 0;
-    for i in 0..count {
-        let mut entry = [0u8; 16];
-        user::copy_in(&mut entry, iov + i * 16).map_err(|_| Errno::EFAULT)?;
-        let (base, len) = (read_usize(&entry, 0), read_usize(&entry, 8));
-        let n = write(fd, base, len)?;
-        total += n;
-        if n < len {
-            break;
-        }
-    }
-    Ok(total)
-}
-
-fn read_usize(bytes: &[u8], off: usize) -> usize {
-    let mut v = [0u8; 8];
-    v.copy_from_slice(&bytes[off..off + 8]);
-    usize::from_le_bytes(v)
-}
-
-/// Clears `revents` of every entry: nothing is ready and nothing is invalid.
-fn poll(fds: usize, count: usize) -> SysResult {
-    if count > 1024 {
-        return Err(Errno::EINVAL);
-    }
-    for i in 0..count {
-        user::copy_out(fds + i * 8 + 6, &[0, 0]).map_err(|_| Errno::EFAULT)?;
-    }
-    Ok(0)
-}
-
-const MAP_PRIVATE: usize = 0x02;
-const MAP_FIXED: usize = 0x10;
-const MAP_ANONYMOUS: usize = 0x20;
-const MAP_FIXED_NOREPLACE: usize = 0x10_0000;
-
-fn mmap(process: &Process, a: [usize; 6]) -> SysResult {
-    let (addr, len, prot, flags) = (a[0], a[1], a[2], a[3]);
-    if flags & MAP_ANONYMOUS == 0 {
-        return Err(Errno::ENODEV);
-    }
-    if flags & MAP_PRIVATE == 0 {
-        return Err(Errno::EINVAL);
-    }
-    if len == 0 || len > jk_hal::addr::USER_END {
-        return Err(Errno::EINVAL);
-    }
-    let fixed = (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0).then_some(addr);
-    if fixed.is_some_and(|a| a % PAGE_SIZE != 0) {
-        return Err(Errno::EINVAL);
-    }
-    process.space.map(fixed, len, Perm(prot as u8 & 7), Backing::Anonymous)
-}
-
-#[cfg(target_arch = "x86_64")]
-fn arch_prctl(code: usize, value: usize) -> SysResult {
-    const ARCH_SET_FS: usize = 0x1002;
-    match code {
-        ARCH_SET_FS if value < jk_hal::addr::USER_END => {
-            jk_hal::thread::set_current_tls(value);
+        Sys::ExitGroup => {
+            c.process.begin_exit(a[0] as i32 & 0xff);
             Ok(0)
         }
-        ARCH_SET_FS => Err(Errno::EPERM),
-        _ => Err(Errno::EINVAL),
+        Sys::Clone => unreachable!("handled by dispatch"),
+        Sys::Clone3 | Sys::Rseq => Err(Errno::ENOSYS),
+        Sys::Futex => task::futex(c, a),
+        Sys::SetTidAddress => {
+            c.thread.user.clear_tid.store(a[0], Ordering::Release);
+            Ok(c.thread.tid as usize)
+        }
+        Sys::SetRobustList => task::set_robust_list(c, a[0], a[1]),
+        Sys::GetRobustList => task::get_robust_list(c, a[0], a[1], a[2]),
+        Sys::Getpid => Ok(c.process.pid as usize),
+        Sys::Getppid => Ok(0),
+        Sys::Gettid => Ok(c.thread.tid as usize),
+        Sys::Getuid | Sys::Geteuid | Sys::Getgid | Sys::Getegid | Sys::Getgroups => Ok(0),
+        Sys::Getresuid | Sys::Getresgid => task::getres(a[0], a[1], a[2]),
+        Sys::Getpgid | Sys::Getsid => task::group_of(c, a[0]),
+        Sys::Getpgrp => Ok(c.process.pid as usize),
+        Sys::Setsid => Err(Errno::EPERM),
+        Sys::ArchPrctl => task::arch_prctl(a[0], a[1]),
+        Sys::Prctl => task::prctl(c, a[0], a[1]),
+        Sys::Prlimit64 => task::prlimit(c, a[0], a[1], a[3]),
+        Sys::Getrlimit => task::prlimit(c, 0, a[0], a[1]),
+        Sys::Setrlimit => Ok(0),
+        Sys::SchedYield => {
+            sched::yield_now();
+            Ok(0)
+        }
+        Sys::SchedGetaffinity => task::sched_getaffinity(c, a[0], a[1], a[2]),
+        Sys::SchedSetaffinity => task::sched_setaffinity(c, a[0]),
+        Sys::Getcpu => task::getcpu(a[0], a[1]),
+        Sys::Getrusage => task::getrusage(c, a[0] as i32, a[1]),
+        Sys::Times => task::times(c, a[0]),
+        Sys::Sysinfo => task::sysinfo(a[0]),
+        Sys::Capget => task::capget(a[0], a[1]),
+        Sys::Uname => task::uname(a[0]),
+        // Signals.
+        Sys::RtSigaction => sig::sigaction(c, a[0], a[1], a[2], a[3]),
+        Sys::RtSigprocmask => sig::sigprocmask(a[0], a[1], a[2], a[3]),
+        Sys::RtSigreturn => unreachable!("handled by dispatch"),
+        Sys::RtSigpending => sig::sigpending(a[0], a[1]),
+        Sys::RtSigsuspend => sig::sigsuspend(a[0], a[1]),
+        Sys::RtSigtimedwait => sig::sigtimedwait(a[0], a[1], a[2], a[3]),
+        Sys::Sigaltstack => sig::sigaltstack(c, a[0], a[1]),
+        Sys::Kill => sig::kill(c, a[0] as i32, a[1]),
+        Sys::Tkill => sig::tgkill(c, None, a[0], a[1]),
+        Sys::Tgkill => sig::tgkill(c, Some(a[0]), a[1], a[2]),
+        Sys::Pause => sig::sigsuspend(0, 0),
+        // Time.
+        Sys::ClockGettime => time::clock_gettime(c, a[0], a[1]),
+        Sys::ClockGetres => time::clock_getres(c, a[0], a[1]),
+        Sys::ClockNanosleep => time::clock_nanosleep(a[0], a[1], a[2], a[3]),
+        Sys::Nanosleep => time::clock_nanosleep(time::CLOCK_MONOTONIC, 0, a[0], a[1]),
+        Sys::Gettimeofday => time::gettimeofday(a[0]),
+        Sys::Time => time::time(a[0]),
+        Sys::Setitimer => time::setitimer(c, a[0], a[1], a[2]),
+        Sys::Getitimer => time::getitimer(c, a[0], a[1]),
+        Sys::Alarm => time::alarm(c, a[0]),
+        // System.
+        Sys::Getrandom => task::getrandom(a[0], a[1]),
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-fn arch_prctl(_code: usize, _value: usize) -> SysResult {
-    Err(Errno::ENOSYS)
-}
-
-fn prlimit(new: usize, old: usize) -> SysResult {
-    let _ = new;
-    if old != 0 {
-        // RLIM_INFINITY for both the soft and the hard limit.
-        user::copy_out(old, &[0xff; 16]).map_err(|_| Errno::EFAULT)?;
+/// The signal mask a call takes with its size, as `ppoll`, `epoll_pwait`
+/// and `rt_sigsuspend` pass it. `None` for a null pointer.
+fn read_sigset(addr: usize, size: usize) -> Result<Option<u64>, Errno> {
+    if addr == 0 {
+        return Ok(None);
     }
-    Ok(0)
-}
-
-fn clock_gettime(ts: usize) -> SysResult {
-    let ns = jk_hal::time::now_ns();
-    let mut out = [0u8; 16];
-    out[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
-    out[8..].copy_from_slice(&(ns % 1_000_000_000).to_le_bytes());
-    user::copy_out(ts, &out).map_err(|_| Errno::EFAULT)?;
-    Ok(0)
-}
-
-fn uname(buf: usize) -> SysResult {
-    // Six fields of 65 bytes: sysname, nodename, release, version, machine,
-    // domainname. Programs compare `release` with the Linux version they
-    // need, so it names the Linux ABI level this kernel aims at.
-    let mut out = [0u8; 65 * 6];
-    let fields = ["Linux", "jerboa", "6.6.0-jerboa", concat!("Jerboa kernel ", env!("CARGO_PKG_VERSION")), arch::NAME, "(none)"];
-    for (i, field) in fields.iter().enumerate() {
-        out[i * 65..i * 65 + field.len()].copy_from_slice(field.as_bytes());
+    if size != 8 {
+        return Err(Errno::EINVAL);
     }
-    user::copy_out(buf, &out).map_err(|_| Errno::EFAULT)?;
-    Ok(0)
-}
-
-fn getrandom(buf: usize, len: usize) -> SysResult {
-    let len = len.min(256);
-    let mut bytes = [0u8; 256];
-    crate::random::fill(&mut bytes[..len]);
-    user::copy_out(buf, &bytes[..len]).map_err(|_| Errno::EFAULT)?;
-    Ok(len)
+    crate::uaccess::read_u64(addr).map(Some)
 }

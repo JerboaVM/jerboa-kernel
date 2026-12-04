@@ -554,11 +554,79 @@ pub(crate) unsafe fn save_user_state(state: &mut UserState) {
         } else {
             state.tls = rdmsr(MSR_FS_BASE) as usize;
         }
-        if f.xsave {
+        fp_save_raw(state);
+    }
+}
+
+/// Saves the extended registers into `state`.
+unsafe fn fp_save_raw(state: &mut UserState) {
+    // SAFETY: the area is 64-byte aligned and larger than any state the
+    // enabled XCR0 bits produce (checked at CPU bring-up).
+    unsafe {
+        if features().xsave {
             asm!("xsave64 [{}]", in(reg) state.fp.as_mut_ptr(), in("eax") u32::MAX, in("edx") u32::MAX, options(nostack, preserves_flags));
         } else {
             asm!("fxsave64 [{}]", in(reg) state.fp.as_mut_ptr(), options(nostack, preserves_flags));
         }
+    }
+}
+
+/// Loads the extended registers from `state`, which must hold a state
+/// written by `fp_save_raw`, `UserState::new` or `fp_read`.
+unsafe fn fp_load_raw(state: &UserState) {
+    // SAFETY: the caller's contract makes the area one the processor accepts.
+    unsafe {
+        if features().xsave {
+            asm!("xrstor64 [{}]", in(reg) state.fp.as_ptr(), in("eax") u32::MAX, in("edx") u32::MAX, options(nostack, preserves_flags, readonly));
+        } else {
+            asm!("fxrstor64 [{}]", in(reg) state.fp.as_ptr(), options(nostack, preserves_flags, readonly));
+        }
+    }
+}
+
+/// Bytes of the extended state: the XSAVE area for the enabled features,
+/// or the 512 bytes of FXSAVE.
+pub(crate) fn fp_image_len() -> usize {
+    static LEN: Once<usize> = Once::new();
+    *LEN.call_once(|| if features().xsave { (cpuid(0xd, 0)[1] as usize).clamp(576, FP_AREA) } else { 512 })
+}
+
+pub(crate) fn fp_capture(state: &mut UserState) {
+    // SAFETY: saves this thread's own registers into a state it owns.
+    unsafe { fp_save_raw(state) }
+}
+
+pub(crate) fn fp_install(state: &UserState) {
+    // SAFETY: the kernel has no SSE or x87 code, so the registers only
+    // matter to the running user thread; `state` is valid by construction.
+    unsafe { fp_load_raw(state) }
+}
+
+pub(crate) fn fp_write(state: &UserState, out: &mut [u8]) {
+    let n = fp_image_len();
+    out[..n].copy_from_slice(&state.fp[..n]);
+}
+
+/// Takes a state from bytes the application controls and makes it one
+/// XRSTOR accepts: no reserved MXCSR bits, no features that are not
+/// enabled, the standard (not compacted) format.
+pub(crate) fn fp_read(state: &mut UserState, bytes: &[u8]) {
+    let n = fp_image_len();
+    state.fp[..n].copy_from_slice(&bytes[..n]);
+    // MXCSR_MASK as the processor reports it in a saved area; 0 means the
+    // default mask.
+    let mut probe = UserState::new();
+    fp_capture(&mut probe);
+    let mut mask = u32::from_le_bytes(probe.fp[28..32].try_into().expect("four bytes"));
+    if mask == 0 {
+        mask = 0xffbf;
+    }
+    let mxcsr = u32::from_le_bytes(state.fp[24..28].try_into().expect("four bytes")) & mask;
+    state.fp[24..28].copy_from_slice(&mxcsr.to_le_bytes());
+    if features().xsave {
+        let bv = u64::from_le_bytes(state.fp[512..520].try_into().expect("eight bytes")) & features().xcr0;
+        state.fp[512..520].copy_from_slice(&bv.to_le_bytes());
+        state.fp[520..576].fill(0);
     }
 }
 
@@ -573,11 +641,7 @@ pub(crate) unsafe fn load_user_state(state: &UserState) {
         } else {
             wrmsr(MSR_FS_BASE, state.tls as u64);
         }
-        if f.xsave {
-            asm!("xrstor64 [{}]", in(reg) state.fp.as_ptr(), in("eax") u32::MAX, in("edx") u32::MAX, options(nostack, preserves_flags, readonly));
-        } else {
-            asm!("fxrstor64 [{}]", in(reg) state.fp.as_ptr(), options(nostack, preserves_flags, readonly));
-        }
+        fp_load_raw(state);
     }
 }
 
@@ -586,6 +650,19 @@ pub(crate) fn set_kernel_stack(top: usize) {
     this.kernel_sp.set(top);
     // SAFETY: the TSS belongs to this CPU, which is the only one to write it.
     unsafe { (*this.arch.tss.get()).rsp0 = top as u64 };
+}
+
+pub(crate) fn user_tls() -> usize {
+    // SAFETY: reads the FS base of the running thread.
+    unsafe {
+        if features().fsgsbase {
+            let value: usize;
+            asm!("rdfsbase {}", out(reg) value, options(nomem, nostack, preserves_flags));
+            value
+        } else {
+            rdmsr(MSR_FS_BASE) as usize
+        }
+    }
 }
 
 pub(crate) fn set_user_tls(value: usize) {

@@ -40,7 +40,7 @@ macro_rules! syscalls {
         }
 
         /// Every implemented call, in the order of the Linux man pages' sections.
-        pub static TABLE: &[Info] = &[
+        pub const TABLE: &[Info] = &[
             $(Info { sys: Sys::$variant, name: $name, x86_64: $x86, aarch64: $arm, level: Level::$level, note: $note },)*
         ];
     };
@@ -48,41 +48,127 @@ macro_rules! syscalls {
 
 syscalls! {
     // Files and descriptors.
-    Read, "read", Some(0), Some(63), Partial, "standard input only: always end of file";
-    Write, "write", Some(1), Some(64), Partial, "standard output and error only, to the console";
-    Writev, "writev", Some(20), Some(66), Partial, "standard output and error only, to the console";
-    Close, "close", Some(3), Some(57), Partial, "the three standard descriptors only";
-    Ioctl, "ioctl", Some(16), Some(29), Stub, "ENOTTY: no descriptor is a terminal";
-    Poll, "poll", Some(7), None, Stub, "reports no events and no invalid descriptors";
-    Ppoll, "ppoll", Some(271), Some(73), Stub, "reports no events and no invalid descriptors";
-    Readlinkat, "readlinkat", Some(267), Some(78), Stub, "ENOENT: no file system yet";
-    Readlink, "readlink", Some(89), None, Stub, "ENOENT: no file system yet";
+    Read, "read", Some(0), Some(63), Full, "";
+    Write, "write", Some(1), Some(64), Full, "";
+    Readv, "readv", Some(19), Some(65), Full, "";
+    Writev, "writev", Some(20), Some(66), Full, "";
+    Pread64, "pread64", Some(17), Some(67), Partial, "ESPIPE: no file with a position exists until the file system does";
+    Pwrite64, "pwrite64", Some(18), Some(68), Partial, "ESPIPE: no file with a position exists until the file system does";
+    Lseek, "lseek", Some(8), Some(62), Partial, "ESPIPE: no file with a position exists until the file system does";
+    Close, "close", Some(3), Some(57), Full, "";
+    CloseRange, "close_range", Some(436), Some(436), Partial, "CLOSE_RANGE_UNSHARE is refused";
+    Dup, "dup", Some(32), Some(23), Full, "";
+    Dup2, "dup2", Some(33), None, Full, "";
+    Dup3, "dup3", Some(292), Some(24), Full, "";
+    Fcntl, "fcntl", Some(72), Some(25), Partial, "descriptor and status flags and duplication; no locks, no signals on readiness";
+    Ioctl, "ioctl", Some(16), Some(29), Partial, "FIONBIO, FIOCLEX and FIONCLEX; ENOTTY otherwise: no descriptor is a terminal";
+    Pipe, "pipe", Some(22), None, Full, "";
+    Pipe2, "pipe2", Some(293), Some(59), Partial, "O_DIRECT (packet mode) is refused";
+    Eventfd, "eventfd", Some(284), None, Full, "";
+    Eventfd2, "eventfd2", Some(290), Some(19), Full, "";
+    Open, "open", Some(2), None, Partial, "/dev/null, /dev/zero, /dev/urandom and /dev/random only: no file system yet";
+    Openat, "openat", Some(257), Some(56), Partial, "/dev/null, /dev/zero, /dev/urandom and /dev/random only: no file system yet";
+    Stat, "stat", Some(4), None, Partial, "the device files only: no file system yet";
+    Lstat, "lstat", Some(6), None, Partial, "the device files only: no file system yet";
+    Fstat, "fstat", Some(5), Some(80), Full, "";
+    Newfstatat, "newfstatat", Some(262), Some(79), Partial, "the device files and open descriptors only: no file system yet";
+    Statx, "statx", Some(332), Some(291), Partial, "the device files and open descriptors only: no file system yet";
+    Access, "access", Some(21), None, Partial, "the device files only: no file system yet";
+    Faccessat, "faccessat", Some(269), Some(48), Partial, "the device files only: no file system yet";
+    Faccessat2, "faccessat2", Some(439), Some(439), Partial, "the device files only: no file system yet";
+    Readlinkat, "readlinkat", Some(267), Some(78), Partial, "/proc/self/exe only";
+    Readlink, "readlink", Some(89), None, Partial, "/proc/self/exe only";
+    Getcwd, "getcwd", Some(79), Some(17), Partial, "always the root directory";
+    Umask, "umask", Some(95), Some(166), Full, "";
+    // Waiting for events.
+    Poll, "poll", Some(7), None, Full, "";
+    Ppoll, "ppoll", Some(271), Some(73), Full, "";
+    Select, "select", Some(23), None, Full, "";
+    Pselect6, "pselect6", Some(270), Some(72), Full, "";
+    EpollCreate, "epoll_create", Some(213), None, Full, "";
+    EpollCreate1, "epoll_create1", Some(291), Some(20), Full, "";
+    EpollCtl, "epoll_ctl", Some(233), Some(21), Partial, "EPOLLEXCLUSIVE is accepted and wakes every waiter";
+    EpollWait, "epoll_wait", Some(232), None, Full, "";
+    EpollPwait, "epoll_pwait", Some(281), Some(22), Full, "";
+    EpollPwait2, "epoll_pwait2", Some(441), Some(441), Full, "";
+    TimerfdCreate, "timerfd_create", Some(283), Some(85), Partial, "CLOCK_REALTIME and CLOCK_MONOTONIC (and their aliases)";
+    TimerfdSettime, "timerfd_settime", Some(286), Some(86), Partial, "TFD_TIMER_CANCEL_ON_SET has no effect: the wall clock is never stepped";
+    TimerfdGettime, "timerfd_gettime", Some(287), Some(87), Full, "";
     // Memory.
     Brk, "brk", Some(12), Some(214), Full, "";
     Mmap, "mmap", Some(9), Some(222), Partial, "anonymous private mappings only";
     Munmap, "munmap", Some(11), Some(215), Full, "";
     Mprotect, "mprotect", Some(10), Some(226), Full, "";
-    Madvise, "madvise", Some(28), Some(233), Stub, "accepted, no effect";
+    Mremap, "mremap", Some(25), Some(216), Partial, "anonymous mappings; MREMAP_DONTUNMAP is refused";
+    Madvise, "madvise", Some(28), Some(233), Partial, "MADV_DONTNEED and MADV_FREE release the pages; other advice is accepted without effect";
+    Mincore, "mincore", Some(27), Some(232), Partial, "reports every mapped page as resident";
+    Mlock, "mlock", Some(149), Some(228), Stub, "accepted: memory is never swapped";
+    Munlock, "munlock", Some(150), Some(229), Stub, "accepted: memory is never swapped";
+    Mlockall, "mlockall", Some(151), Some(230), Stub, "accepted: memory is never swapped";
+    Munlockall, "munlockall", Some(152), Some(231), Stub, "accepted: memory is never swapped";
+    Msync, "msync", Some(26), Some(227), Stub, "accepted: no mapping has a file behind it yet";
+    Membarrier, "membarrier", Some(324), Some(283), Partial, "MEMBARRIER_CMD_QUERY reports no commands";
     // Process and threads.
     Exit, "exit", Some(60), Some(93), Full, "";
     ExitGroup, "exit_group", Some(231), Some(94), Full, "";
+    Clone, "clone", Some(56), Some(220), Partial, "threads only (CLONE_VM with CLONE_THREAD); new processes need the fork capability";
+    Clone3, "clone3", Some(435), Some(435), Stub, "ENOSYS: C libraries fall back to clone";
+    Futex, "futex", Some(202), Some(98), Partial, "WAIT, WAKE, REQUEUE, CMP_REQUEUE, WAIT_BITSET and WAKE_BITSET; no priority inheritance, no WAKE_OP";
+    SetTidAddress, "set_tid_address", Some(218), Some(96), Full, "";
+    SetRobustList, "set_robust_list", Some(273), Some(99), Partial, "the list is recorded but not walked when a thread dies";
+    GetRobustList, "get_robust_list", Some(274), Some(100), Partial, "the calling thread only";
+    Rseq, "rseq", Some(334), Some(293), Stub, "ENOSYS: restartable sequences are optional";
     Getpid, "getpid", Some(39), Some(172), Full, "";
+    Getppid, "getppid", Some(110), Some(173), Full, "always 0: the application has no parent";
     Gettid, "gettid", Some(186), Some(178), Full, "";
     Getuid, "getuid", Some(102), Some(174), Full, "always 0";
     Geteuid, "geteuid", Some(107), Some(175), Full, "always 0";
     Getgid, "getgid", Some(104), Some(176), Full, "always 0";
     Getegid, "getegid", Some(108), Some(177), Full, "always 0";
-    SetTidAddress, "set_tid_address", Some(218), Some(96), Partial, "the address is not cleared at thread exit yet";
-    SetRobustList, "set_robust_list", Some(273), Some(99), Stub, "accepted, the list is not walked at exit";
+    Getresuid, "getresuid", Some(118), Some(148), Full, "always 0";
+    Getresgid, "getresgid", Some(120), Some(150), Full, "always 0";
+    Getpgid, "getpgid", Some(121), Some(155), Partial, "one process group: the application's";
+    Getpgrp, "getpgrp", Some(111), None, Partial, "one process group: the application's";
+    Getsid, "getsid", Some(124), Some(156), Partial, "one session: the application's";
+    Setsid, "setsid", Some(112), Some(157), Stub, "EPERM: the application already leads its session";
+    Getgroups, "getgroups", Some(115), Some(158), Full, "no supplementary groups";
     ArchPrctl, "arch_prctl", Some(158), None, Partial, "ARCH_SET_FS and ARCH_GET_FS";
-    Prlimit64, "prlimit64", Some(302), Some(261), Partial, "reports limits; setting them has no effect";
-    // Signals.
-    RtSigaction, "rt_sigaction", Some(13), Some(134), Stub, "accepted, handlers are never called";
-    RtSigprocmask, "rt_sigprocmask", Some(14), Some(135), Stub, "accepted, the mask is not kept";
-    Sigaltstack, "sigaltstack", Some(131), Some(132), Stub, "accepted, the stack is not used";
-    // Time and system.
-    ClockGettime, "clock_gettime", Some(228), Some(113), Partial, "every clock counts from boot";
+    Prctl, "prctl", Some(157), Some(167), Partial, "PR_SET_NAME, PR_GET_NAME, PR_SET_PDEATHSIG, PR_GET_DUMPABLE, PR_SET_DUMPABLE, PR_SET_NO_NEW_PRIVS, PR_GET_NO_NEW_PRIVS";
+    Prlimit64, "prlimit64", Some(302), Some(261), Partial, "reports limits; setting one is accepted without effect";
+    Getrlimit, "getrlimit", Some(97), Some(163), Partial, "reports limits";
+    Setrlimit, "setrlimit", Some(160), Some(164), Stub, "accepted without effect";
+    SchedYield, "sched_yield", Some(24), Some(124), Full, "";
+    SchedGetaffinity, "sched_getaffinity", Some(204), Some(123), Partial, "every thread may run on every CPU";
+    SchedSetaffinity, "sched_setaffinity", Some(203), Some(122), Stub, "accepted without effect: threads are not pinned";
+    Getcpu, "getcpu", Some(309), Some(168), Full, "";
+    Getrusage, "getrusage", Some(98), Some(165), Partial, "CPU time only";
+    Times, "times", Some(100), Some(153), Partial, "CPU time is reported as user time";
+    Sysinfo, "sysinfo", Some(99), Some(179), Partial, "memory, uptime and the number of threads";
+    Capget, "capget", Some(125), Some(90), Partial, "reports every capability: the application is root in its VM";
     Uname, "uname", Some(63), Some(160), Full, "";
+    // Signals.
+    RtSigaction, "rt_sigaction", Some(13), Some(134), Full, "";
+    RtSigprocmask, "rt_sigprocmask", Some(14), Some(135), Full, "";
+    RtSigreturn, "rt_sigreturn", Some(15), Some(139), Full, "";
+    RtSigpending, "rt_sigpending", Some(127), Some(136), Full, "";
+    RtSigsuspend, "rt_sigsuspend", Some(130), Some(133), Full, "";
+    RtSigtimedwait, "rt_sigtimedwait", Some(128), Some(137), Full, "";
+    Sigaltstack, "sigaltstack", Some(131), Some(132), Full, "";
+    Kill, "kill", Some(62), Some(129), Partial, "the application itself only (its pid, 0 or -1)";
+    Tkill, "tkill", Some(200), Some(130), Full, "";
+    Tgkill, "tgkill", Some(234), Some(131), Full, "";
+    Pause, "pause", Some(34), None, Full, "";
+    // Time.
+    ClockGettime, "clock_gettime", Some(228), Some(113), Full, "";
+    ClockGetres, "clock_getres", Some(229), Some(114), Full, "";
+    ClockNanosleep, "clock_nanosleep", Some(230), Some(115), Partial, "CLOCK_REALTIME, CLOCK_MONOTONIC and CLOCK_BOOTTIME";
+    Nanosleep, "nanosleep", Some(35), Some(101), Full, "";
+    Gettimeofday, "gettimeofday", Some(96), Some(169), Full, "";
+    Time, "time", Some(201), None, Full, "";
+    Setitimer, "setitimer", Some(38), Some(103), Partial, "ITIMER_REAL only";
+    Getitimer, "getitimer", Some(36), Some(102), Partial, "ITIMER_REAL only";
+    Alarm, "alarm", Some(37), None, Full, "";
+    // System.
     Getrandom, "getrandom", Some(318), Some(278), Partial, "not yet seeded from the host's entropy device";
 }
 
@@ -103,9 +189,37 @@ impl Info {
     }
 }
 
-/// The call with number `nr` on `arch`, if the kernel implements it.
+/// One past the highest call number the table can hold.
+const NUMBERS: usize = 512;
+
+/// For each call number of `arch`, the index of its row in `TABLE`.
+const fn index(arch: Arch) -> [u16; NUMBERS] {
+    let mut out = [u16::MAX; NUMBERS];
+    let mut i = 0;
+    while i < TABLE.len() {
+        let number = match arch {
+            Arch::X86_64 => TABLE[i].x86_64,
+            Arch::Aarch64 => TABLE[i].aarch64,
+        };
+        if let Some(n) = number {
+            out[n as usize] = i as u16;
+        }
+        i += 1;
+    }
+    out
+}
+
+static BY_NUMBER_X86_64: [u16; NUMBERS] = index(Arch::X86_64);
+static BY_NUMBER_AARCH64: [u16; NUMBERS] = index(Arch::Aarch64);
+
+/// The call with number `nr` on `arch`, if the kernel implements it. One
+/// array read: this is on the path of every system call.
 pub fn lookup(arch: Arch, nr: usize) -> Option<&'static Info> {
-    TABLE.iter().find(|i| i.number(arch).is_some_and(|n| n as usize == nr))
+    let by_number = match arch {
+        Arch::X86_64 => &BY_NUMBER_X86_64,
+        Arch::Aarch64 => &BY_NUMBER_AARCH64,
+    };
+    TABLE.get(*by_number.get(nr)? as usize)
 }
 
 #[cfg(test)]

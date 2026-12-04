@@ -99,6 +99,44 @@ impl TrapFrame {
         }
     }
 
+    /// The general registers in the order of Linux's `sigcontext`: `r8`
+    /// to `r15`, `rdi`, `rsi`, `rbp`, `rbx`, `rdx`, `rax`, `rcx`, `rsp`,
+    /// `rip`, `eflags`.
+    pub fn export(&self) -> [u64; Self::REGS] {
+        [
+            self.r8, self.r9, self.r10, self.r11, self.r12, self.r13, self.r14, self.r15, self.rdi, self.rsi, self.rbp,
+            self.rbx, self.rdx, self.rax, self.rcx, self.rsp, self.rip, self.rflags,
+        ]
+    }
+
+    /// Loads registers given by the application (`rt_sigreturn`). The
+    /// return path keeps the frame in user mode whatever the flags say.
+    pub fn import(&mut self, regs: &[u64; Self::REGS]) {
+        [
+            self.r8, self.r9, self.r10, self.r11, self.r12, self.r13, self.r14, self.r15, self.rdi, self.rsi, self.rbp,
+            self.rbx, self.rdx, self.rax, self.rcx, self.rsp, self.rip, self.rflags,
+        ] = *regs;
+        sanitize(self);
+    }
+
+    /// Number of values in [`TrapFrame::export`].
+    pub const REGS: usize = 18;
+
+    /// The error code and vector of the fault that produced this frame,
+    /// for the `err` and `trapno` fields of a signal frame.
+    pub fn fault_info(&self) -> (u64, u64) {
+        (self.error, self.vector)
+    }
+
+    /// Makes the interrupted system call run again when the frame returns:
+    /// `nr` is its number, which the result has replaced in `rax`. The
+    /// first argument is still in `rdi`.
+    pub fn restart_syscall(&mut self, nr: usize, _arg0: usize) {
+        self.rax = nr as u64;
+        // Both `syscall` and `int 0x80` are two bytes long.
+        self.rip -= 2;
+    }
+
     fn from_user(&self) -> bool {
         self.cs & 3 != 0
     }
@@ -209,6 +247,12 @@ fn sanitize(frame: &mut TrapFrame) {
     frame.cs = USER_CS;
     frame.ss = USER_SS;
     frame.rflags = (frame.rflags & USER_FLAGS) | 0x202;
+    // IRET to a non-canonical address faults in kernel mode. Send such a
+    // frame to an address that is canonical and never mapped instead: the
+    // application then takes the fault itself.
+    if frame.rip >= USER_END as u64 {
+        frame.rip = USER_END as u64;
+    }
 }
 
 /// A system call. Returns whether the fast return (SYSRET) may be used.

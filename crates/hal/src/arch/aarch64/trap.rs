@@ -64,7 +64,52 @@ impl TrapFrame {
     pub fn set_arg(&mut self, index: usize, value: usize) {
         self.x[index] = value as u64;
     }
+
+    /// Sets the register a function returns to (`x30`).
+    pub fn set_link(&mut self, value: usize) {
+        self.x[30] = value as u64;
+    }
+
+    /// Sets the frame pointer (`x29`).
+    pub fn set_frame_pointer(&mut self, value: usize) {
+        self.x[29] = value as u64;
+    }
+
+    /// The general registers in the order of Linux's `sigcontext`:
+    /// `x0`..`x30`, `sp`, `pc`, `pstate`.
+    pub fn export(&self) -> [u64; Self::REGS] {
+        let mut out = [0; Self::REGS];
+        out[..31].copy_from_slice(&self.x);
+        out[31] = self.sp;
+        out[32] = self.pc;
+        out[33] = self.pstate;
+        out
+    }
+
+    /// Loads registers given by the application (`rt_sigreturn`). Only the
+    /// condition flags of `pstate` are taken: the frame still returns to
+    /// user mode with interrupts on.
+    pub fn import(&mut self, regs: &[u64; Self::REGS]) {
+        self.x.copy_from_slice(&regs[..31]);
+        self.sp = regs[31];
+        self.pc = regs[32];
+        self.pstate = regs[33] & PSTATE_USER;
+    }
+
+    /// Number of values in [`TrapFrame::export`].
+    pub const REGS: usize = 34;
+
+    /// Makes the interrupted system call run again when the frame returns:
+    /// `arg0` is the first argument it was made with. (`_nr` is still in
+    /// `x8`.)
+    pub fn restart_syscall(&mut self, _nr: usize, arg0: usize) {
+        self.x[0] = arg0 as u64;
+        self.pc -= 4;
+    }
 }
+
+/// The bits of PSTATE user mode owns: the condition flags N, Z, C and V.
+const PSTATE_USER: u64 = 0xf000_0000;
 
 impl fmt::Display for TrapFrame {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -143,12 +188,15 @@ extern "C" fn jk_hal_el0_sync(frame: &mut TrapFrame) {
     }
     cpu::irq_disable();
     thread::before_user_return(frame);
+    // Whatever the kernel wrote into the frame, it returns to EL0.
+    frame.pstate &= PSTATE_USER;
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn jk_hal_el0_irq(frame: &mut TrapFrame) {
     handle_interrupts();
     thread::before_user_return(frame);
+    frame.pstate &= PSTATE_USER;
 }
 
 #[unsafe(no_mangle)]

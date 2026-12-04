@@ -1,0 +1,182 @@
+//! Reading and writing the application's memory from system calls.
+//!
+//! Everything here goes through the hardware layer's checked copies: a bad
+//! address is an error (`EFAULT`), never a kernel fault.
+
+use alloc::vec::Vec;
+
+use jk_core::abi::errno::Errno;
+use jk_hal::user;
+
+/// Reads `N` bytes at `addr`.
+pub fn read<const N: usize>(addr: usize) -> Result<[u8; N], Errno> {
+    let mut out = [0u8; N];
+    user::copy_in(&mut out, addr).map_err(|_| Errno::EFAULT)?;
+    Ok(out)
+}
+
+/// Writes `bytes` at `addr`.
+pub fn write(addr: usize, bytes: &[u8]) -> Result<(), Errno> {
+    user::copy_out(addr, bytes).map_err(|_| Errno::EFAULT)
+}
+
+pub fn read_u32(addr: usize) -> Result<u32, Errno> {
+    read::<4>(addr).map(u32::from_le_bytes)
+}
+
+pub fn read_u64(addr: usize) -> Result<u64, Errno> {
+    read::<8>(addr).map(u64::from_le_bytes)
+}
+
+pub fn read_usize(addr: usize) -> Result<usize, Errno> {
+    read_u64(addr).map(|v| v as usize)
+}
+
+pub fn write_u32(addr: usize, value: u32) -> Result<(), Errno> {
+    write(addr, &value.to_le_bytes())
+}
+
+pub fn write_u64(addr: usize, value: u64) -> Result<(), Errno> {
+    write(addr, &value.to_le_bytes())
+}
+
+/// The `u64` at byte offset `at` of `bytes`.
+pub fn get_u64(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().expect("eight bytes"))
+}
+
+/// The `u32` at byte offset `at` of `bytes`.
+pub fn get_u32(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"))
+}
+
+/// Stores `value` at byte offset `at` of `bytes`.
+pub fn put_u64(bytes: &mut [u8], at: usize, value: u64) {
+    bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Stores `value` at byte offset `at` of `bytes`.
+pub fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
+    bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Reads a `struct timespec` and returns it in nanoseconds. A negative
+/// time or a nanosecond field out of range is `EINVAL`.
+pub fn read_timespec(addr: usize) -> Result<u64, Errno> {
+    let raw = read::<16>(addr)?;
+    let (sec, nsec) = (get_u64(&raw, 0) as i64, get_u64(&raw, 8) as i64);
+    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+        return Err(Errno::EINVAL);
+    }
+    Ok((sec as u64).saturating_mul(1_000_000_000).saturating_add(nsec as u64))
+}
+
+/// Writes `ns` nanoseconds as a `struct timespec`.
+pub fn write_timespec(addr: usize, ns: u64) -> Result<(), Errno> {
+    let mut out = [0u8; 16];
+    put_u64(&mut out, 0, ns / 1_000_000_000);
+    put_u64(&mut out, 8, ns % 1_000_000_000);
+    write(addr, &out)
+}
+
+/// Reads a NUL-terminated string of at most `max` bytes (without the NUL).
+/// A longer one is `ENAMETOOLONG`.
+pub fn read_cstr(addr: usize, max: usize) -> Result<Vec<u8>, Errno> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 64];
+    loop {
+        // Read up to the end of the page: the string may end right before
+        // an unmapped one.
+        let at = addr + out.len();
+        let n = chunk.len().min(4096 - at % 4096);
+        user::copy_in(&mut chunk[..n], at).map_err(|_| Errno::EFAULT)?;
+        match chunk[..n].iter().position(|&b| b == 0) {
+            Some(end) => {
+                out.extend_from_slice(&chunk[..end]);
+                return if out.len() > max { Err(Errno::ENAMETOOLONG) } else { Ok(out) };
+            }
+            None => out.extend_from_slice(&chunk[..n]),
+        }
+        if out.len() > max {
+            return Err(Errno::ENAMETOOLONG);
+        }
+    }
+}
+
+/// The memory a read or write system call transfers to or from: one buffer
+/// or the pieces of an `iovec` array, consumed front to back.
+pub struct UserIo {
+    pieces: Vec<(usize, usize)>,
+    index: usize,
+    offset: usize,
+    remaining: usize,
+    done: usize,
+}
+
+/// Most pieces an `iovec` array may have (`IOV_MAX`).
+pub const IOV_MAX: usize = 1024;
+
+impl UserIo {
+    /// A single buffer.
+    pub fn buffer(addr: usize, len: usize) -> Self {
+        // One call moves less than 2 GiB, as on Linux.
+        let len = len.min(0x7fff_f000);
+        Self { pieces: alloc::vec![(addr, len)], index: 0, offset: 0, remaining: len, done: 0 }
+    }
+
+    /// The `count` pieces of the `iovec` array at `iov`.
+    pub fn iovec(iov: usize, count: usize) -> Result<Self, Errno> {
+        if count > IOV_MAX {
+            return Err(Errno::EINVAL);
+        }
+        let mut pieces = Vec::with_capacity(count);
+        let mut total = 0usize;
+        for i in 0..count {
+            let raw = read::<16>(iov + i * 16)?;
+            let (base, len) = (get_u64(&raw, 0) as usize, get_u64(&raw, 8) as usize);
+            total = total.checked_add(len).filter(|t| *t <= isize::MAX as usize).ok_or(Errno::EINVAL)?;
+            pieces.push((base, len));
+        }
+        Ok(Self { pieces, index: 0, offset: 0, remaining: total.min(0x7fff_f000), done: 0 })
+    }
+
+    /// Bytes not yet transferred.
+    pub fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    /// Bytes transferred so far.
+    pub fn done(&self) -> usize {
+        self.done
+    }
+
+    fn step(&mut self, mut len: usize, mut copy: impl FnMut(usize, usize, usize) -> Result<(), Errno>) -> Result<usize, Errno> {
+        len = len.min(self.remaining);
+        let mut moved = 0;
+        while moved < len {
+            let (base, size) = self.pieces[self.index];
+            if self.offset == size {
+                self.index += 1;
+                self.offset = 0;
+                continue;
+            }
+            let n = (size - self.offset).min(len - moved);
+            copy(base + self.offset, moved, n)?;
+            self.offset += n;
+            moved += n;
+            self.remaining -= n;
+            self.done += n;
+        }
+        Ok(moved)
+    }
+
+    /// Copies `data` to the application. Returns how much fit.
+    pub fn put(&mut self, data: &[u8]) -> Result<usize, Errno> {
+        self.step(data.len(), |addr, at, n| write(addr, &data[at..at + n]))
+    }
+
+    /// Fills `buf` from the application. Returns how much there was.
+    pub fn take(&mut self, buf: &mut [u8]) -> Result<usize, Errno> {
+        self.step(buf.len(), |addr, at, n| user::copy_in(&mut buf[at..at + n], addr).map_err(|_| Errno::EFAULT))
+    }
+}

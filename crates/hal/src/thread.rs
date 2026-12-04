@@ -115,6 +115,17 @@ impl Context {
         }
     }
 
+    /// Gives the context the floating-point registers and thread pointer
+    /// the running thread has now: what a thread created by `clone`
+    /// starts with. Only before the context first runs.
+    pub fn inherit_user_state(&mut self) {
+        if let Some(user) = &mut self.user {
+            // SAFETY: reads the running thread's registers into a state
+            // that no CPU uses yet.
+            unsafe { arch::save_user_state(user) };
+        }
+    }
+
     fn stack_top(&self) -> usize {
         self.stack.as_ref().map_or(0, KernelStack::top)
     }
@@ -203,9 +214,54 @@ pub fn enter_user(frame: &TrapFrame) -> ! {
     unsafe { arch::enter_user(frame, top) }
 }
 
+/// The floating-point and vector registers of a user thread, taken out of
+/// the processor: what a signal frame carries.
+pub struct FpState(Box<arch::UserState>);
+
+impl FpState {
+    /// The registers of the running thread as they are now.
+    pub fn capture() -> Self {
+        let mut state = Box::new(arch::UserState::new());
+        arch::fp_capture(&mut state);
+        Self(state)
+    }
+
+    /// Loads the state into the processor, for the running thread.
+    pub fn install(&self) {
+        arch::fp_install(&self.0);
+    }
+
+    /// Size of the state as bytes. Fixed for the life of the VM.
+    pub fn image_len() -> usize {
+        arch::fp_image_len()
+    }
+
+    /// Writes the state to `out`, [`FpState::image_len`] bytes: the
+    /// XSAVE area on x86_64; `fpsr`, `fpcr` and `v0`..`v31` on ARM64.
+    pub fn write_to(&self, out: &mut [u8]) {
+        arch::fp_write(&self.0, out);
+    }
+
+    /// The state in `bytes`, which may come from the application: anything
+    /// the processor would refuse is cleared.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < Self::image_len() {
+            return None;
+        }
+        let mut state = Box::new(arch::UserState::new());
+        arch::fp_read(&mut state, bytes);
+        Some(Self(state))
+    }
+}
+
 /// Sets the user thread pointer of the running thread (`arch_prctl`, `clone`).
 pub fn set_current_tls(value: usize) {
     arch::set_user_tls(value);
+}
+
+/// The user thread pointer of the running thread.
+pub fn current_tls() -> usize {
+    arch::user_tls()
 }
 
 /// What runs before every return to user mode. Called by the trap paths
