@@ -109,6 +109,19 @@ yet: what follows is the part that exists.
 - What a device says is parsed in `jk-core` and tested on the host: the
   queue against a device written from the specification, including one
   that lies; the PCI capabilities against malformed and looping lists.
+- Files: the first disk, if it holds a Burrow file system, is `/`. The
+  kernel resolves paths (symbolic links, `..`, working directory,
+  directory descriptors) and implements the calls programs use on files:
+  `openat` with creation and truncation, `read`/`write` with positions,
+  `pread`/`pwrite`, `lseek`, `getdents64`, `mkdirat`, `unlinkat`,
+  `renameat2`, `linkat`, `symlinkat`, `readlinkat`, `fchmodat`, `fchownat`,
+  `utimensat`, `truncate`, `fallocate`, `fsync`, `statfs`, `chdir`,
+  `getcwd`, and `mmap` of a file as a private copy. A file removed while
+  open lives until it is closed. 154 system calls: 94 full, 47 partial, 13
+  stubs (`docs/SYSCALLS.md`).
+- Boot from disk: without a program in memory, the kernel runs the file
+  named by the first argument. Changes are committed every five seconds
+  and when the VM stops in an orderly way.
 - `burrow`, a host tool (`tools/burrow`) that makes an image from a
   directory, checks one and reads one, with the kernel's own file system
   code. With a fixed UUID and time the image is a function of its inputs.
@@ -116,14 +129,16 @@ yet: what follows is the part that exists.
   attaches disks (`--disk`).
 
 Verified on an Apple Silicon Mac: `cargo test -p jk-core` (85 passed) and
-`cargo test -p burrow` (5 passed); the
-randomized crash tests with 700 seeds (`BURROW_SOAK=700 cargo test -p
-jk-core burrow`, 29 passed in 388 s; soaks of 150 and 400 seeds each found
-a bug that the default run did not, both fixed and described in
-`burrow/tests.rs`); `cargo xtask test` (45 passed, 3 skipped: glibc on
-x86_64), where the disk tests run on QEMU for x86_64 (TCG) and on Spark for
-ARM64 (HVF); and the whole ARM64 suite on Spark, `cargo xtask test --arch
-aarch64 --vmm spark` (24 passed), which B2 had left unverified.
+`cargo test -p burrow` (5 passed); the randomized crash tests with 700 seeds
+(`BURROW_SOAK=700 cargo test -p jk-core burrow`, 29 passed in 388 s; soaks
+of 150 and 400 seeds each found a bug that the default run did not, both
+fixed and described in `burrow/tests.rs`); `cargo xtask test` and `cargo
+xtask test --release` (53 passed, 3 skipped: glibc on x86_64), where the
+tests with a disk run on QEMU for x86_64 (TCG) and on Spark for ARM64
+(HVF); and the whole ARM64 suite on Spark, `cargo xtask test --arch aarch64
+--vmm spark` (28 passed), which B2 had left unverified. The tests that boot
+from a disk end with the host checking the image: every structure
+consistent, an empty journal, and the file the guest left intact.
 
 Not verified: devices on ARM64 under QEMU, which cannot work there (its
 `virt` machine has no message-signalled interrupts under HVF), x86_64 on
@@ -131,5 +146,9 @@ Spark and with hardware virtualization, and a device that returns errors
 or breaks the queue's rules against the real driver (the queue's part is
 tested on the host).
 
-Not done: the kernel's file layer and page cache, the control channel,
-boot from disk, fuzz targets for the format, and every measurement against the C kernel.
+Not done: the page cache (every read and write goes to the disk, and a
+shared mapping of a file that can be written is refused), demand paging of
+a program from disk, the control channel, fuzz targets for the formats, a
+test that cuts the power under the real kernel, and every measurement
+against the C kernel. Until the page cache exists the write benchmarks of
+the exit criterion are not worth running.

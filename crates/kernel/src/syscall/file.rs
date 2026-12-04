@@ -1,20 +1,13 @@
-//! Descriptors and the few names that exist before there is a file system.
+//! Descriptors: reading, writing, duplicating and the calls that make
+//! them out of nothing.
 
 use alloc::sync::Arc;
 
 use jk_core::abi::errno::Errno;
-use jk_core::abi::stat::{S_IFDIR, STAT_MAX, STATX_SIZE, Stat};
 
 use super::{Caller, SysResult};
-use crate::arch;
-use crate::fs::{
-    self, File, O_ACCMODE, O_CLOEXEC, O_NONBLOCK, O_RDWR, O_WRONLY, OpenFile, devices, eventfd,
-    pipe,
-};
+use crate::fs::{self, O_CLOEXEC, O_NONBLOCK, O_RDWR, O_WRONLY, OpenFile, eventfd, pipe};
 use crate::uaccess::{self, UserIo};
-
-/// Longest path a call accepts (`PATH_MAX`, including the terminator).
-const PATH_MAX: usize = 4096;
 
 pub fn read(c: &Caller, fd: usize, buf: usize, len: usize) -> SysResult {
     c.process.files.get(fd)?.read(&mut UserIo::buffer(buf, len))
@@ -35,13 +28,6 @@ pub fn readv(c: &Caller, fd: usize, iov: usize, count: usize) -> SysResult {
 pub fn writev(c: &Caller, fd: usize, iov: usize, count: usize) -> SysResult {
     let file = c.process.files.get(fd)?;
     file.write(&mut UserIo::iovec(iov, count)?)
-}
-
-/// `lseek`, `pread64`, `pwrite64`: nothing a descriptor can refer to has a
-/// position yet.
-pub fn no_position(c: &Caller, fd: usize) -> SysResult {
-    c.process.files.get(fd)?;
-    Err(Errno::ESPIPE)
 }
 
 pub fn close_range(c: &Caller, first: usize, last: usize, flags: usize) -> SysResult {
@@ -189,130 +175,4 @@ pub fn eventfd(c: &Caller, initial: usize, flags: usize) -> SysResult {
         flags & O_CLOEXEC != 0,
         0,
     )
-}
-
-/// What a path names, before there is a file system.
-enum Node {
-    Device(Arc<dyn File>),
-    Directory,
-}
-
-fn lookup(path: &[u8]) -> Result<Node, Errno> {
-    match path {
-        b"" => Err(Errno::ENOENT),
-        b"/dev/null" => Ok(Node::Device(Arc::new(devices::Null))),
-        b"/dev/zero" => Ok(Node::Device(Arc::new(devices::Zero))),
-        b"/dev/urandom" | b"/dev/random" => Ok(Node::Device(Arc::new(devices::Random))),
-        b"/" | b"/dev" | b"/dev/" | b"." | b"/." => Ok(Node::Directory),
-        _ => Err(Errno::ENOENT),
-    }
-}
-
-fn directory_stat() -> Stat {
-    Stat {
-        ino: 1,
-        mode: S_IFDIR | 0o755,
-        nlink: 2,
-        blksize: 4096,
-        ..Stat::default()
-    }
-}
-
-fn stat_of(node: &Node) -> Stat {
-    match node {
-        Node::Device(file) => file.stat(),
-        Node::Directory => directory_stat(),
-    }
-}
-
-/// `open` and `openat`: the directory descriptor does not matter while
-/// every name that exists is absolute.
-pub fn open(c: &Caller, path: usize, flags: usize) -> SysResult {
-    let path = uaccess::read_cstr(path, PATH_MAX - 1)?;
-    let flags = flags as u32;
-    match lookup(&path)? {
-        Node::Device(file) => {
-            if flags & fs::O_DIRECTORY != 0 {
-                return Err(Errno::ENOTDIR);
-            }
-            c.process.files.install(
-                OpenFile::new(file, flags & (O_ACCMODE | O_NONBLOCK | fs::O_APPEND)),
-                flags & O_CLOEXEC != 0,
-                0,
-            )
-        }
-        // Directories cannot be listed yet.
-        Node::Directory if flags & O_ACCMODE != 0 => Err(Errno::EISDIR),
-        Node::Directory => Err(Errno::EACCES),
-    }
-}
-
-fn write_stat(addr: usize, stat: &Stat) -> SysResult {
-    let mut out = [0u8; STAT_MAX];
-    let n = stat.encode(arch::ARCH, &mut out);
-    uaccess::write(addr, &out[..n])?;
-    Ok(0)
-}
-
-pub fn stat_path(path: usize, buf: usize) -> SysResult {
-    let path = uaccess::read_cstr(path, PATH_MAX - 1)?;
-    write_stat(buf, &stat_of(&lookup(&path)?))
-}
-
-pub fn fstat(c: &Caller, fd: usize, buf: usize) -> SysResult {
-    write_stat(buf, &c.process.files.get(fd)?.file.stat())
-}
-
-const AT_EMPTY_PATH: usize = 0x1000;
-
-/// The metadata `(dirfd, path, flags)` names.
-fn stat_at(c: &Caller, dirfd: usize, path: usize, flags: usize) -> Result<Stat, Errno> {
-    let path = uaccess::read_cstr(path, PATH_MAX - 1)?;
-    if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
-        return Ok(c.process.files.get(dirfd)?.file.stat());
-    }
-    Ok(stat_of(&lookup(&path)?))
-}
-
-pub fn fstatat(c: &Caller, dirfd: usize, path: usize, buf: usize, flags: usize) -> SysResult {
-    write_stat(buf, &stat_at(c, dirfd, path, flags)?)
-}
-
-pub fn statx(c: &Caller, dirfd: usize, path: usize, flags: usize, buf: usize) -> SysResult {
-    let stat = stat_at(c, dirfd, path, flags)?;
-    let mut out = [0u8; STATX_SIZE];
-    stat.encode_statx(&mut out);
-    uaccess::write(buf, &out)?;
-    Ok(0)
-}
-
-pub fn access(path: usize) -> SysResult {
-    let path = uaccess::read_cstr(path, PATH_MAX - 1)?;
-    lookup(&path).map(|_| 0)
-}
-
-pub fn readlink(c: &Caller, path: usize, buf: usize, len: usize) -> SysResult {
-    let path = uaccess::read_cstr(path, PATH_MAX - 1)?;
-    if len == 0 {
-        return Err(Errno::EINVAL);
-    }
-    match path.as_slice() {
-        // Where a program looks for itself.
-        b"/proc/self/exe" => {
-            let mut target = alloc::vec![b'/'];
-            target.extend_from_slice(c.process.name.trim_start_matches('/').as_bytes());
-            let n = target.len().min(len);
-            uaccess::write(buf, &target[..n])?;
-            Ok(n)
-        }
-        other => lookup(other).and(Err(Errno::EINVAL)),
-    }
-}
-
-pub fn getcwd(buf: usize, len: usize) -> SysResult {
-    if len < 2 {
-        return Err(Errno::ERANGE);
-    }
-    uaccess::write(buf, b"/\0")?;
-    Ok(2)
 }

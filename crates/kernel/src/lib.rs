@@ -29,6 +29,7 @@ pub mod process;
 pub mod random;
 pub mod sched;
 pub mod signal;
+pub mod sync;
 pub mod syscall;
 pub mod time;
 pub mod trap;
@@ -132,21 +133,14 @@ pub fn main(boot: &'static BootInfo) -> ! {
         sched::idle_loop()
     }
 
-    let Some((addr, len)) = boot.payload else {
-        klog!("no program to run: boot with a payload (-initrd on QEMU)");
-        shutdown(125);
-    };
     if options.selftest_panic {
         // The test suite checks that a kernel panic prints where it
         // happened and stops the VM with a failure instead of hanging.
         panic!("self-test: panic requested on the command line");
     }
-    let image = loader::Image { addr, len };
-    let name = options
-        .args
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "program".into());
+    let payload = boot
+        .payload
+        .map(|(addr, len)| loader::Image::Memory { addr, len });
     let started = sched::spawn(
         sched::Spawn {
             name: "init",
@@ -154,7 +148,7 @@ pub fn main(boot: &'static BootInfo) -> ! {
             tls: None,
             inherit: false,
         },
-        move || start_program(image, name),
+        move || start_program(payload),
     );
     assert!(started.is_some(), "no memory to start the program");
     cpu::irq_enable();
@@ -168,10 +162,28 @@ pub fn secondary_main() -> ! {
     sched::idle_loop()
 }
 
-/// Loads the program and starts its first thread.
-fn start_program(image: loader::Image, name: String) {
+/// Mounts the root disk, finds the program and starts its first thread.
+fn start_program(payload: Option<loader::Image>) {
     let options = OPTIONS.get().expect("options are parsed at boot");
+    fs::disk::mount_root();
+    // The program is the one the boot loader put in memory, or else the
+    // file the first argument names.
     let mut args = options.args.clone();
+    let image = match (payload, args.first()) {
+        (Some(image), _) => image,
+        (None, Some(path)) => match loader::Image::open(path) {
+            Ok(image) => image,
+            Err(e) => {
+                klog!("cannot run {path}: {}", e.name());
+                shutdown(127);
+            }
+        },
+        (None, None) => {
+            klog!("no program to run: name one after `--`, or boot with one in memory");
+            shutdown(125);
+        }
+    };
+    let name = args.first().cloned().unwrap_or_else(|| "program".into());
     if args.is_empty() {
         args.push(name.clone());
     }
@@ -223,6 +235,9 @@ pub fn shutdown(code: i32) -> ! {
     if OPTIONS.get().is_some_and(|o| o.dump) {
         debug::dump_state();
     }
+    // What the program wrote and never synced is written now: an orderly
+    // end loses nothing.
+    fs::disk::settle();
     // The line the host reads the exit status from where the machine has no
     // way to carry it (ARM64 without the control channel).
     println!("jk: exit {code}");

@@ -16,9 +16,11 @@ use jk_core::abi::stat::Stat;
 use jk_hal::sync::SpinLock;
 
 use crate::sched::wait::{WaitQueue, Wake};
+use crate::sync::Mutex;
 use crate::uaccess::UserIo;
 
 pub mod devices;
+pub mod disk;
 pub mod epoll;
 pub mod eventfd;
 pub mod pipe;
@@ -61,6 +63,38 @@ pub trait File: Send + Sync {
     /// Writes from `io`.
     fn write(&self, _io: &mut UserIo, _nonblock: bool) -> Result<usize, Errno> {
         Err(Errno::EINVAL)
+    }
+
+    /// Whether the file has positions: `lseek`, `pread` and `pwrite` work
+    /// and reads and writes advance the descriptor's offset.
+    fn seekable(&self) -> bool {
+        false
+    }
+
+    /// Reads at `offset`.
+    fn read_at(&self, _io: &mut UserIo, _offset: u64) -> Result<usize, Errno> {
+        Err(Errno::ESPIPE)
+    }
+
+    /// Writes at `offset`, or at the end of the file for `None`. Returns
+    /// the bytes written and where the write ended.
+    fn write_at(&self, _io: &mut UserIo, _offset: Option<u64>) -> Result<(usize, u64), Errno> {
+        Err(Errno::ESPIPE)
+    }
+
+    /// The size, for a file with positions.
+    fn size(&self) -> Result<u64, Errno> {
+        Err(Errno::ESPIPE)
+    }
+
+    /// Makes what was written durable.
+    fn sync(&self) -> Result<(), Errno> {
+        Err(Errno::EINVAL)
+    }
+
+    /// The file on disk behind the descriptor, if it is one.
+    fn node(&self) -> Option<&Arc<disk::Node>> {
+        None
     }
 
     /// What can be done now without waiting.
@@ -164,6 +198,10 @@ pub struct OpenFile {
     pub file: Arc<dyn File>,
     /// Access mode and status flags (`O_NONBLOCK`, `O_APPEND`).
     flags: AtomicU32,
+    /// The offset of the next read or write, for a file with positions.
+    /// Held while the transfer runs: two reads through one description
+    /// never get the same bytes.
+    pub pos: Mutex<u64>,
 }
 
 impl OpenFile {
@@ -171,6 +209,7 @@ impl OpenFile {
         Arc::new(Self {
             file,
             flags: AtomicU32::new(flags & !O_CLOEXEC),
+            pos: Mutex::new(0),
         })
     }
 
@@ -202,12 +241,25 @@ impl OpenFile {
         if !self.readable() {
             return Err(Errno::EBADF);
         }
+        if self.file.seekable() {
+            let mut pos = self.pos.lock();
+            let n = self.file.read_at(io, *pos)?;
+            *pos += n as u64;
+            return Ok(n);
+        }
         self.file.read(io, self.nonblocking())
     }
 
     pub fn write(&self, io: &mut UserIo) -> Result<usize, Errno> {
         if !self.writable() {
             return Err(Errno::EBADF);
+        }
+        if self.file.seekable() {
+            let mut pos = self.pos.lock();
+            let at = (self.flags() & O_APPEND == 0).then_some(*pos);
+            let (n, end) = self.file.write_at(io, at)?;
+            *pos = end;
+            return Ok(n);
         }
         self.file.write(io, self.nonblocking())
     }

@@ -10,7 +10,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 - **partial**: works for the common cases; the note says what is missing.
 - **stub**: accepted and answered with a fixed result; the note says which.
 
-116 calls: 58 full, 48 partial, 10 stubs.
+154 calls: 94 full, 47 partial, 13 stubs.
 
 | Call | x86_64 | ARM64 | Level | Note |
 |---|---|---|---|---|
@@ -18,9 +18,11 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `write` | 1 | 64 | full |  |
 | `readv` | 19 | 65 | full |  |
 | `writev` | 20 | 66 | full |  |
-| `pread64` | 17 | 67 | partial | ESPIPE: no file with a position exists until the file system does |
-| `pwrite64` | 18 | 68 | partial | ESPIPE: no file with a position exists until the file system does |
-| `lseek` | 8 | 62 | partial | ESPIPE: no file with a position exists until the file system does |
+| `pread64` | 17 | 67 | full |  |
+| `preadv` | 295 | 69 | full |  |
+| `pwrite64` | 18 | 68 | partial | with O_APPEND it writes at the offset given, where Linux appends |
+| `pwritev` | 296 | 70 | partial | as pwrite64 |
+| `lseek` | 8 | 62 | partial | SEEK_DATA and SEEK_HOLE report no holes |
 | `close` | 3 | 57 | full |  |
 | `close_range` | 436 | 436 | partial | CLOSE_RANGE_UNSHARE is refused |
 | `dup` | 32 | 23 | full |  |
@@ -32,19 +34,55 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `pipe2` | 293 | 59 | partial | O_DIRECT (packet mode) is refused |
 | `eventfd` | 284 | n/a | full |  |
 | `eventfd2` | 290 | 19 | full |  |
-| `open` | 2 | n/a | partial | /dev/null, /dev/zero, /dev/urandom and /dev/random only: no file system yet |
-| `openat` | 257 | 56 | partial | /dev/null, /dev/zero, /dev/urandom and /dev/random only: no file system yet |
-| `stat` | 4 | n/a | partial | the device files only: no file system yet |
-| `lstat` | 6 | n/a | partial | the device files only: no file system yet |
+| `open` | 2 | n/a | partial | FIFOs, sockets and device nodes on disk cannot be opened; O_TMPFILE, O_PATH and O_DIRECT are not offered |
+| `openat` | 257 | 56 | partial | as open |
+| `creat` | 85 | n/a | full |  |
+| `stat` | 4 | n/a | full |  |
+| `lstat` | 6 | n/a | full |  |
 | `fstat` | 5 | 80 | full |  |
-| `newfstatat` | 262 | 79 | partial | the device files and open descriptors only: no file system yet |
-| `statx` | 332 | 291 | partial | the device files and open descriptors only: no file system yet |
-| `access` | 21 | n/a | partial | the device files only: no file system yet |
-| `faccessat` | 269 | 48 | partial | the device files only: no file system yet |
-| `faccessat2` | 439 | 439 | partial | the device files only: no file system yet |
-| `readlinkat` | 267 | 78 | partial | /proc/self/exe only |
-| `readlink` | 89 | n/a | partial | /proc/self/exe only |
-| `getcwd` | 79 | 17 | partial | always the root directory |
+| `newfstatat` | 262 | 79 | full |  |
+| `statx` | 332 | 291 | partial | the fields of stat; no birth time, attributes or mount id |
+| `access` | 21 | n/a | partial | the program runs as root: only the execute bit and a read-only disk are checked |
+| `faccessat` | 269 | 48 | partial | as access |
+| `faccessat2` | 439 | 439 | partial | as access; the flags are ignored |
+| `readlinkat` | 267 | 78 | full |  |
+| `readlink` | 89 | n/a | full |  |
+| `getcwd` | 79 | 17 | full |  |
+| `chdir` | 80 | 49 | full |  |
+| `fchdir` | 81 | 50 | full |  |
+| `mkdir` | 83 | n/a | full |  |
+| `mkdirat` | 258 | 34 | full |  |
+| `rmdir` | 84 | n/a | full |  |
+| `unlink` | 87 | n/a | full |  |
+| `unlinkat` | 263 | 35 | full |  |
+| `rename` | 82 | n/a | full |  |
+| `renameat` | 264 | 38 | full |  |
+| `renameat2` | 316 | 276 | partial | RENAME_NOREPLACE; RENAME_EXCHANGE and RENAME_WHITEOUT are EINVAL |
+| `link` | 86 | n/a | full |  |
+| `linkat` | 265 | 37 | partial | AT_EMPTY_PATH is refused |
+| `symlink` | 88 | n/a | full |  |
+| `symlinkat` | 266 | 36 | full |  |
+| `chmod` | 90 | n/a | full |  |
+| `fchmod` | 91 | 52 | full |  |
+| `fchmodat` | 268 | 53 | full |  |
+| `chown` | 92 | n/a | full |  |
+| `lchown` | 94 | n/a | full |  |
+| `fchown` | 93 | 55 | full |  |
+| `fchownat` | 260 | 54 | full |  |
+| `utimensat` | 280 | 88 | full |  |
+| `truncate` | 76 | 45 | full |  |
+| `ftruncate` | 77 | 46 | full |  |
+| `fallocate` | 285 | 47 | partial | mode 0 only, and it extends the file without setting space aside |
+| `fsync` | 74 | 82 | full |  |
+| `fdatasync` | 75 | 83 | full |  |
+| `sync` | 162 | 81 | full |  |
+| `syncfs` | 306 | 267 | full |  |
+| `getdents64` | 217 | 61 | full |  |
+| `statfs` | 137 | 43 | partial | describes the root disk whatever the path |
+| `fstatfs` | 138 | 44 | partial | describes the root disk whatever the descriptor |
+| `flock` | 73 | 32 | stub | succeeds: one process has nobody to exclude |
+| `fadvise64` | 221 | 223 | stub | succeeds and changes nothing |
+| `readahead` | 187 | 213 | stub | succeeds and changes nothing |
 | `umask` | 95 | 166 | full |  |
 | `poll` | 7 | n/a | full |  |
 | `ppoll` | 271 | 73 | full |  |

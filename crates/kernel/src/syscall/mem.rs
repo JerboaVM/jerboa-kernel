@@ -4,6 +4,9 @@ use jk_core::abi::errno::Errno;
 use jk_hal::addr::{PAGE_SIZE, USER_END};
 
 use super::{Caller, SysResult};
+use jk_core::abi::stat::S_IFREG;
+
+use crate::fs::disk;
 use crate::mm::{Backing, Perm, Place};
 use crate::uaccess;
 
@@ -18,11 +21,25 @@ pub fn mmap(c: &Caller, a: [usize; 6]) -> SysResult {
     if a[5] % PAGE_SIZE != 0 {
         return Err(Errno::EINVAL);
     }
-    if flags & MAP_ANONYMOUS == 0 {
-        // No kind of file can be mapped until the file system exists.
-        c.process.files.get(a[4])?;
-        return Err(Errno::ENODEV);
-    }
+    let file = if flags & MAP_ANONYMOUS == 0 {
+        let file = c.process.files.get(a[4])?;
+        let node = file.file.node().ok_or(Errno::ENODEV)?.clone();
+        if node.kind != S_IFREG {
+            return Err(Errno::ENODEV);
+        }
+        if !file.readable() {
+            return Err(Errno::EACCES);
+        }
+        // Without a page cache a mapping is a copy made now. That is what
+        // a private mapping is anyway until the file changes; a shared one
+        // that can be written would have to reach the file, and cannot.
+        if flags & MAP_SHARED != 0 && prot & 2 != 0 {
+            return Err(Errno::ENODEV);
+        }
+        Some(node)
+    } else {
+        None
+    };
     // Shared anonymous memory is only different from private once there is
     // a second process to share it with.
     if flags & (MAP_PRIVATE | MAP_SHARED) == 0 {
@@ -43,9 +60,42 @@ pub fn mmap(c: &Caller, a: [usize; 6]) -> SysResult {
     } else {
         Place::Any
     };
-    c.process
-        .space
-        .map(place, len, Perm(prot as u8 & 7), Backing::Anonymous)
+    let perm = Perm(prot as u8 & 7);
+    let Some(node) = file else {
+        return c.process.space.map(place, len, perm, Backing::Anonymous);
+    };
+    let space = &c.process.space;
+    let addr = space.map(place, len, Perm::RW, Backing::Anonymous)?;
+    let filled = (|| {
+        let mut buf = alloc::vec![0u8; len.min(256 * 1024)];
+        let mut done = 0;
+        while done < len {
+            let want = (len - done).min(buf.len());
+            let n = node
+                .vol
+                .lock()
+                .fs
+                .read(node.ino, (a[5] + done) as u64, &mut buf[..want])
+                .map_err(disk::errno)?;
+            if n == 0 {
+                // Past the end of the file the pages stay zero.
+                break;
+            }
+            space.write(addr + done, &buf[..n])?;
+            done += n;
+        }
+        if perm.0 != Perm::RW.0 {
+            space.protect(addr, len.next_multiple_of(PAGE_SIZE), perm)?;
+        }
+        Ok(())
+    })();
+    match filled {
+        Ok(()) => Ok(addr),
+        Err(e) => {
+            let _ = space.unmap(addr, len);
+            Err(e)
+        }
+    }
 }
 
 pub fn mprotect(c: &Caller, addr: usize, len: usize, prot: usize) -> SysResult {

@@ -8,6 +8,10 @@ use jk_core::abi::errno::Errno;
 use jk_core::elf::{self, Elf, ElfError, Machine, Segment};
 use jk_hal::addr::{PAGE_SIZE, PhysAddr, align_down, align_up};
 
+use alloc::sync::Arc;
+use jk_core::abi::stat::S_IFREG;
+
+use crate::fs::disk::{self, Node};
 use crate::mm::space::STACK_SIZE;
 use crate::mm::{AddressSpace, Backing, Perm, Place};
 
@@ -16,22 +20,66 @@ const MACHINE: Machine = Machine::X86_64;
 #[cfg(target_arch = "aarch64")]
 const MACHINE: Machine = Machine::Aarch64;
 
-/// A program image held in memory by the boot loader.
-#[derive(Clone, Copy)]
-pub struct Image {
-    pub addr: PhysAddr,
-    pub len: usize,
+/// Where a program's image is.
+#[derive(Clone)]
+pub enum Image {
+    /// In memory, put there by the boot loader.
+    Memory { addr: PhysAddr, len: usize },
+    /// A file on disk.
+    File { node: Arc<Node>, len: usize },
 }
 
 impl Image {
+    /// The program at `path` of the root volume.
+    pub fn open(path: &str) -> Result<Image, Errno> {
+        let vol = disk::root().ok_or(Errno::ENOENT)?;
+        let mut vol = vol.lock();
+        let (ino, kind) = vol
+            .walk(disk::ROOT, path.as_bytes(), true)?
+            .entry
+            .ok_or(Errno::ENOENT)?;
+        if kind != S_IFREG {
+            return Err(Errno::EACCES);
+        }
+        let inode = vol.fs.getattr(ino).map_err(disk::errno)?;
+        if inode.mode & 0o111 == 0 {
+            return Err(Errno::EACCES);
+        }
+        Ok(Image::File {
+            node: vol.node(ino, kind),
+            len: inode.size as usize,
+        })
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Image::Memory { len, .. } | Image::File { len, .. } => *len,
+        }
+    }
+
     fn read(&self, off: usize, buf: &mut [u8]) -> Result<(), LoadError> {
         let end = off
             .checked_add(buf.len())
             .ok_or(LoadError::Elf(ElfError::Truncated))?;
-        if end > self.len {
+        if end > self.len() {
             return Err(LoadError::Elf(ElfError::Truncated));
         }
-        jk_hal::frame::read_phys(PhysAddr(self.addr.0 + off as u64), buf);
+        match self {
+            Image::Memory { addr, .. } => {
+                jk_hal::frame::read_phys(PhysAddr(addr.0 + off as u64), buf)
+            }
+            Image::File { node, .. } => {
+                let mut vol = node.vol.lock();
+                let mut done = 0;
+                while done < buf.len() {
+                    match vol.fs.read(node.ino, (off + done) as u64, &mut buf[done..]) {
+                        Ok(n) if n > 0 => done += n,
+                        Ok(_) => return Err(LoadError::Elf(ElfError::Truncated)),
+                        Err(e) => return Err(LoadError::Map(disk::errno(e))),
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -74,6 +122,9 @@ const AT_RANDOM: usize = 25;
 const AT_EXECFN: usize = 31;
 const AT_SYSINFO_EHDR: usize = 33;
 
+/// The piece of a program file read at a time.
+const COPY_CHUNK: usize = 256 * 1024;
+
 /// Most bytes arguments and environment may take.
 const MAX_ARG_BYTES: usize = 128 * 1024;
 
@@ -92,7 +143,7 @@ pub fn load(
     let mut table = vec![0u8; elf.phdr_bytes()];
     image.read(elf.phoff as usize, &mut table)?;
     let segments: Vec<Segment> = elf
-        .segments(&table, image.len as u64)
+        .segments(&table, image.len() as u64)
         .map_err(LoadError::Elf)?
         .collect();
     if segments.iter().any(|s| s.kind == elf::PT_INTERP) {
@@ -124,13 +175,44 @@ pub fn load(
         // it starts that many bytes earlier in the file too. Past the
         // segment's file bytes the pages are zero: that is the .bss.
         let lead = vaddr - start;
-        let backing = Backing::Payload {
-            addr: PhysAddr(image.addr.0 + s.offset - lead as u64),
-            len: lead + s.file_size as usize,
-        };
-        space
-            .map(Place::Fixed(start), end - start, perm, backing)
-            .map_err(LoadError::Map)?;
+        match &image {
+            Image::Memory { addr, .. } => {
+                let backing = Backing::Payload {
+                    addr: PhysAddr(addr.0 + s.offset - lead as u64),
+                    len: lead + s.file_size as usize,
+                };
+                space
+                    .map(Place::Fixed(start), end - start, perm, backing)
+                    .map_err(LoadError::Map)?;
+            }
+            // Without a page cache a file cannot back a mapping: the
+            // segment is read whole into memory of its own.
+            Image::File { .. } => {
+                space
+                    .map(
+                        Place::Fixed(start),
+                        end - start,
+                        Perm::RW,
+                        Backing::Anonymous,
+                    )
+                    .map_err(LoadError::Map)?;
+                let mut buf = vec![0u8; (s.file_size as usize).min(COPY_CHUNK)];
+                let mut done = 0;
+                while done < s.file_size as usize {
+                    let n = (s.file_size as usize - done).min(buf.len());
+                    image.read(s.offset as usize + done, &mut buf[..n])?;
+                    space
+                        .write(vaddr + done, &buf[..n])
+                        .map_err(LoadError::Map)?;
+                    done += n;
+                }
+                if perm.0 != Perm::RW.0 {
+                    space
+                        .protect(start, end - start, perm)
+                        .map_err(LoadError::Map)?;
+                }
+            }
+        }
         image_end = image_end.max(end);
         // The program headers are in the segment that holds their file offset.
         if (s.offset..s.offset + s.file_size).contains(&elf.phoff) {

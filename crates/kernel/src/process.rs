@@ -102,6 +102,8 @@ pub struct Process {
     pub sigreturn: AtomicUsize,
     /// File mode creation mask.
     pub umask: AtomicU32,
+    /// The working directory; `None` is the root.
+    pub cwd: SpinLock<Option<Arc<crate::fs::disk::Node>>>,
     /// The `ITIMER_REAL` timer, once the program has used it.
     pub itimer: SpinLock<Option<Arc<Periodic>>>,
     /// CPU time of the threads that have ended.
@@ -124,6 +126,7 @@ impl Process {
             files: FdTable::with_console(),
             sigreturn: AtomicUsize::new(0),
             umask: AtomicU32::new(0o022),
+            cwd: SpinLock::new(None),
             itimer: SpinLock::new(None),
             dead_cpu_ns: AtomicU64::new(0),
             exiting: AtomicBool::new(false),

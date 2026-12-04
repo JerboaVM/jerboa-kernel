@@ -1,6 +1,7 @@
 //! The test suite: VMs booted under QEMU or Spark and judged by what a user
 //! would see, their console output and exit status.
 
+use std::path::Path;
 use std::time::Duration;
 
 use crate::qemu::{Vm, Vmm};
@@ -18,6 +19,10 @@ struct Test {
     smp: u32,
     /// The size of an empty disk to attach; 0 for none.
     disk_mib: u32,
+    /// Boot from a disk instead of from memory: an image with the program
+    /// in `/bin` and a few files to find. Afterwards the image is checked
+    /// from the host.
+    root: bool,
     exit: i32,
     /// Text no line of the console may contain.
     reject: &'static [&'static str],
@@ -33,6 +38,7 @@ const TESTS: &[Test] = &[
         args: &["one", "two"],
         smp: 4,
         disk_mib: 0,
+        root: false,
         exit: 14,
         reject: &[],
         expect: &[
@@ -50,6 +56,7 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 1,
         disk_mib: 0,
+        root: false,
         exit: 0,
         reject: &[],
         expect: &["1 of 1 CPUs online", "raw: ok"],
@@ -61,6 +68,7 @@ const TESTS: &[Test] = &[
         args: &["one"],
         smp: 4,
         disk_mib: 0,
+        root: false,
         exit: 1,
         reject: &[],
         expect: &[
@@ -81,6 +89,7 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 4,
         disk_mib: 0,
+        root: false,
         exit: 0,
         reject: &[],
         expect: &[
@@ -99,6 +108,7 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 1,
         disk_mib: 0,
+        root: false,
         exit: 0,
         reject: &[],
         expect: &["threads: ok"],
@@ -110,6 +120,7 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 4,
         disk_mib: 0,
+        root: false,
         exit: 0,
         reject: &[],
         expect: &[
@@ -128,6 +139,7 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 1,
         disk_mib: 0,
+        root: false,
         exit: 0,
         reject: &[],
         expect: &["signals: ok"],
@@ -140,6 +152,7 @@ const TESTS: &[Test] = &[
         args: &["--die"],
         smp: 2,
         disk_mib: 0,
+        root: false,
         exit: 143,
         reject: &[],
         expect: &["signals: sending SIGTERM to myself"],
@@ -151,6 +164,7 @@ const TESTS: &[Test] = &[
         args: &["--segv"],
         smp: 2,
         disk_mib: 0,
+        root: false,
         exit: 139,
         reject: &[],
         expect: &["signals: reading a bad address"],
@@ -162,6 +176,7 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 4,
         disk_mib: 0,
+        root: false,
         exit: 0,
         reject: &[],
         expect: &[
@@ -180,6 +195,7 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 1,
         disk_mib: 0,
+        root: false,
         exit: 0,
         reject: &[],
         expect: &["events: ok"],
@@ -193,6 +209,7 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 2,
         disk_mib: 0,
+        root: false,
         exit: 0,
         reject: &[],
         expect: &[
@@ -207,6 +224,7 @@ const TESTS: &[Test] = &[
         args: &["--fixed-layout"],
         smp: 2,
         disk_mib: 0,
+        root: false,
         exit: 0,
         reject: &[],
         expect: &[
@@ -223,6 +241,7 @@ const TESTS: &[Test] = &[
         args: &["--clock-only"],
         smp: 2,
         disk_mib: 0,
+        root: false,
         exit: 0,
         reject: &["clock_gettime(", "gettimeofday("],
         expect: &["clock: read 3000 times without going back"],
@@ -234,6 +253,7 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 2,
         disk_mib: 0,
+        root: false,
         exit: 7,
         reject: &["clock_gettime(", "gettimeofday("],
         expect: &["go: ok"],
@@ -245,6 +265,7 @@ const TESTS: &[Test] = &[
         args: &["one", "two"],
         smp: 2,
         disk_mib: 0,
+        root: false,
         exit: 2,
         reject: &[],
         expect: &[
@@ -262,6 +283,7 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 4,
         disk_mib: 0,
+        root: false,
         exit: 0,
         reject: &[],
         expect: &[
@@ -279,6 +301,7 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 1,
         disk_mib: 0,
+        root: false,
         exit: 0,
         reject: &[],
         expect: &["glibc-threads: ok"],
@@ -292,6 +315,7 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 4,
         disk_mib: 0,
+        root: false,
         exit: 7,
         reject: &[],
         expect: &[
@@ -310,6 +334,7 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 1,
         disk_mib: 0,
+        root: false,
         exit: 7,
         reject: &[],
         expect: &["go: ok"],
@@ -323,6 +348,7 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 4,
         disk_mib: 64,
+        root: false,
         exit: 0,
         reject: &["FAIL"],
         expect: &[
@@ -337,9 +363,77 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 1,
         disk_mib: 64,
+        root: false,
         exit: 0,
         reject: &["FAIL"],
         expect: &["selftest disk: ok"],
+    },
+    // Booting from a disk, and everything a program does with files. The
+    // host then checks the image and reads what the guest left in it.
+    Test {
+        name: "disk-hello",
+        program: "hello-std",
+        append: "env.GREETING=hola",
+        args: &["one"],
+        smp: 2,
+        disk_mib: 0,
+        root: true,
+        exit: 1,
+        reject: &[],
+        expect: &[
+            "/ is disk 0",
+            "arg 0: /bin/hello-std",
+            "arg 1: one",
+            "std: ok",
+        ],
+    },
+    Test {
+        name: "disk-files",
+        program: "files",
+        append: "",
+        args: &[],
+        smp: 4,
+        disk_mib: 0,
+        root: true,
+        exit: 0,
+        reject: &["FAIL"],
+        expect: &[
+            "ok: a file put in the image by the host is read",
+            "ok: eight megabytes come back as written",
+            "ok: a mapped file shows the file's bytes",
+            "ok: a rename replaces what had the name",
+            "ok: an open file outlives its name",
+            "ok: the working directory has a path",
+            "ok: appends from four threads never overlap",
+            "files: ok",
+        ],
+    },
+    Test {
+        name: "disk-files-one-cpu",
+        program: "files",
+        append: "",
+        args: &[],
+        smp: 1,
+        disk_mib: 0,
+        root: true,
+        exit: 0,
+        reject: &["FAIL"],
+        expect: &["files: ok"],
+    },
+    Test {
+        name: "disk-no-such-program",
+        program: "",
+        append: "-- /bin/missing",
+        args: &[],
+        smp: 1,
+        disk_mib: 64,
+        root: false,
+        exit: 127,
+        reject: &[],
+        expect: &[
+            "disk 0 holds no file system",
+            "cannot run /bin/missing: ENOENT",
+        ],
     },
     // A program that faults must end as it would on Linux, 128 + SIGSEGV,
     // and take the VM down with it instead of hanging.
@@ -350,6 +444,7 @@ const TESTS: &[Test] = &[
         args: &["--fault"],
         smp: 2,
         disk_mib: 0,
+        root: false,
         exit: 139,
         reject: &[],
         expect: &["fatal Page"],
@@ -363,6 +458,7 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 4,
         disk_mib: 0,
+        root: false,
         exit: 255,
         reject: &[],
         expect: &[
@@ -373,6 +469,75 @@ const TESTS: &[Test] = &[
         ],
     },
 ];
+
+/// The bytes the `files` program expects in `/fixture/pattern.bin`.
+fn pattern(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+/// Builds the image a test boots from: the program in `/bin` and a few
+/// files for it to find.
+fn root_image(image: &Path, name: &str, program: &Path) -> Result<(), String> {
+    let staging = image.with_extension("root");
+    let io = |e: std::io::Error| format!("{}: {e}", staging.display());
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(staging.join("bin")).map_err(io)?;
+    std::fs::create_dir_all(staging.join("fixture")).map_err(io)?;
+    std::fs::copy(program, staging.join("bin").join(name)).map_err(io)?;
+    std::fs::write(staging.join("fixture/hello.txt"), "hello from the host\n").map_err(io)?;
+    std::fs::write(
+        staging.join("fixture/pattern.bin"),
+        pattern(1 << 20 | 5, 99),
+    )
+    .map_err(io)?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("hello.txt", staging.join("fixture/link")).map_err(io)?;
+    let built = burrow::build(
+        image,
+        &burrow::Build {
+            size: Some(256 << 20),
+            from: Some(staging.clone()),
+            label: "test-root".into(),
+            uuid: Some([0x4a; 16]),
+            time: Some(1_750_000_000),
+            ..burrow::Build::default()
+        },
+    );
+    let _ = std::fs::remove_dir_all(&staging);
+    built.map(|_| ())
+}
+
+/// Checks an image a guest has used: every structure consistent, and, for
+/// the `files` program, the file it leaves behind intact.
+fn check_image(image: &Path, files: bool) -> Result<(), String> {
+    let mut fs = burrow::open(image)?;
+    fs.check().map_err(|e| format!("the check fails: {e:?}"))?;
+    let (used, _) = fs.journal_usage();
+    if used != 0 {
+        return Err(format!(
+            "{used} journal blocks were left to replay after an orderly shutdown"
+        ));
+    }
+    if files {
+        let mut left = Vec::new();
+        burrow::cat(&mut fs, "/work/persist.txt", &mut left)?;
+        if left != "written by the guest\n".repeat(1000).as_bytes() {
+            return Err(format!(
+                "/work/persist.txt has {} bytes that are not what the guest wrote",
+                left.len()
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Whether `expect` appears in `console` in order, each on a line of its own
 /// or inside one (kernel lines carry a time stamp).
@@ -396,7 +561,7 @@ pub fn run(o: &Options) -> Result<u8, String> {
                 .is_none_or(|f| t.name.contains(f.as_str()))
         }) {
             let label = format!("{:8} {}", arch.name(), t.name);
-            let vmm = match Vmm::choose(o.vmm, arch, t.disk_mib > 0) {
+            let vmm = match Vmm::choose(o.vmm, arch, t.disk_mib > 0 || t.root) {
                 Ok(vmm) => vmm,
                 Err(why) => {
                     println!("SKIP  {label}: {why}");
@@ -418,9 +583,15 @@ pub fn run(o: &Options) -> Result<u8, String> {
                 Some(payload)
             };
             let mut argv = Vec::new();
-            if payload.is_some() {
-                argv.push(t.program.to_string());
+            if let Some(program) = &payload {
+                // From a disk a program is named by its path there.
+                argv.push(if t.root {
+                    format!("/bin/{}", t.program)
+                } else {
+                    t.program.to_string()
+                });
                 argv.extend(t.args.iter().map(|a| a.to_string()));
+                let _ = program;
             }
             // An empty disk of the test's own, sparse, gone when it ends.
             let mut disks = Vec::new();
@@ -433,12 +604,21 @@ pub fn run(o: &Options) -> Result<u8, String> {
                     .map_err(|e| format!("{}: {e}", path.display()))?;
                 disks.push(path);
             }
+            if let (true, Some(program)) = (t.root, &payload) {
+                let image = root().join("target").join("xtask").join(format!(
+                    "{}-{}.img",
+                    arch.name(),
+                    t.name
+                ));
+                root_image(&image, t.program, program)?;
+                disks.push(image);
+            }
             let on_qemu = matches!(vmm, Vmm::Qemu);
             let vm = Vm {
                 arch,
                 vmm: &vmm,
                 kernel: &kernel,
-                payload: payload.as_deref(),
+                payload: payload.as_deref().filter(|_| !t.root),
                 disks: &disks,
                 smp: t.smp,
                 mem_mib: 256,
@@ -447,6 +627,13 @@ pub fn run(o: &Options) -> Result<u8, String> {
                 gdb: false,
             };
             let out = vm.boot(Some(timeout), |_| {});
+            // What the guest left on its root disk, seen from the host.
+            let left = match (&out, t.root) {
+                (Ok(out), true) if !out.timed_out => {
+                    check_image(&disks[0], t.program == "files").err()
+                }
+                _ => None,
+            };
             for disk in &disks {
                 let _ = std::fs::remove_file(disk);
             }
@@ -474,7 +661,9 @@ pub fn run(o: &Options) -> Result<u8, String> {
             {
                 Some(format!("console has {bad:?}"))
             } else {
-                missing(&out.console, t.expect).map(|want| format!("console lacks {want:?}"))
+                missing(&out.console, t.expect)
+                    .map(|want| format!("console lacks {want:?}"))
+                    .or(left.map(|e| format!("the disk afterwards: {e}")))
             };
             match problem {
                 None => {

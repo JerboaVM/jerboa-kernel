@@ -36,7 +36,7 @@ user/                       test programs (a separate workspace: they build for 
 |---|---|---|---|
 | `jk-core` | forbidden | 10,700 | Parsers of bytes someone else produced (device tree, ELF, later the disk and wire formats), allocators' bookkeeping, the system call table. Everything is tested on the host with `cargo test`, and every parser gets a fuzz target. |
 | `jk-hal` | allowed, each block with a `SAFETY` comment | 6,400 | Boot, page tables, context switch, trap entry, the heap, access to frames and to user memory, MMIO, and later DMA and virtqueue rings. |
-| `jk-kernel` | forbidden | 9,000 | Scheduler, address spaces, processes, system calls, and later file systems, network and drivers above the ring. |
+| `jk-kernel` | forbidden | 10,300 | Scheduler, address spaces, processes, system calls, and later file systems, network and drivers above the ring. |
 | `jk-image` | `no_mangle` exports only | 100 | The functions the HAL calls up into, forwarded to `jk-kernel`. |
 
 `#![forbid(unsafe_code)]` in `jk-core` and `jk-kernel` makes the rule a
@@ -109,6 +109,47 @@ interrupts and is never held across a switch). Thread states change by
 compare-and-swap so that a wake-up racing a block is never lost. Timers are
 one ordered map with cancellation.
 
+## Devices
+
+Every device is virtio over PCI with MSI-X, as the machine contract fixes
+(`../contract/machine.md`). What a device says is input:
+
+- The hardware layer finds the PCI host (device tree, or ACPI MCFG), hands
+  out interrupts a device raises by writing a message (GICv2m on ARM64, a
+  local APIC vector on x86_64), and gives drivers memory shared with a
+  device (`hal::dma`), reached one volatile access at a time and never
+  through a reference.
+- The parsing lives in `jk-core`, where it is tested on the host: a
+  device's configuration space and capability list (`pci`), and the split
+  queue (`virtq`), which keeps its own record of every descriptor so that
+  a device that returns what it was never given breaks the queue and
+  nothing else.
+- Drivers are safe code in `jk-kernel` (`dev/`). A thread hands a request
+  to the queue and sleeps; the interrupt handler collects what finished
+  and wakes it. The device is told about new requests only when it asks
+  to be (event index), because under a hypervisor telling it stops the
+  CPU.
+
+## Files
+
+`/` is the Burrow volume on the first disk (`docs/BURROW.md`). The file
+system code is `jk-core`'s, the same the host tools and the crash bench
+run; the kernel adds a lock a thread can sleep on, paths, open files and
+Linux error numbers (`fs/disk.rs`, `syscall/path.rs`).
+
+- A path is resolved under the volume's lock in one go, symbolic links
+  included (40 at most), by inode number: no object is made for the
+  directories on the way.
+- A file in use (open, or a working directory) has one `Node` however many
+  descriptors refer to it. A file whose last name is removed while it is
+  in use is freed when its node goes; if the machine dies first, the next
+  mount frees it.
+- Changes nobody synced are committed every five seconds, and all of them
+  when the VM stops in an orderly way.
+- Today every read and write goes to the disk under the volume's lock, and
+  a mapped file is a copy made at `mmap`. The page cache replaces this
+  data path; it is the part of B3 that is not written yet.
+
 ## Compatibility with what exists today
 
 The rule from the project brief: stay compatible where it costs no
@@ -179,9 +220,13 @@ off, which is what the test suite reads.
 ## Testing
 
 - `cargo test -p jk-core`: host tests of every format and algorithm.
-- `cargo xtask test`: boots test programs under QEMU on both architectures
-  and judges them by console output and exit status. Failure modes are
-  tests too: a program that faults, a kernel that panics.
+- `cargo xtask test`: boots test programs on both architectures and judges
+  them by console output and exit status. Failure modes are tests too: a
+  program that faults, a kernel that panics. VMs run on QEMU, or on Spark
+  (`--vmm spark`), which the tests with devices need on ARM64. Tests that
+  boot from a disk build its image with `burrow` and afterwards check the
+  image from the host: every structure, and what the guest left in it.
+- `cargo test -p burrow`: the image tool against the file system code.
 - The crash test bench (B3) is built before the file system: a block device
   that records writes and replays every prefix and reordering the device
   could have exposed, run on the host against the file system code in
