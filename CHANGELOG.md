@@ -109,10 +109,14 @@ yet: what follows is the part that exists.
 - What a device says is parsed in `jk-core` and tested on the host: the
   queue against a device written from the specification, including one
   that lies; the PCI capabilities against malformed and looping lists.
+- `burrow`, a host tool (`tools/burrow`) that makes an image from a
+  directory, checks one and reads one, with the kernel's own file system
+  code. With a fixed UUID and time the image is a function of its inputs.
 - The test driver starts VMs on Spark as well as on QEMU (`--vmm`), and
   attaches disks (`--disk`).
 
-Verified on an Apple Silicon Mac: `cargo test -p jk-core` (85 passed); the
+Verified on an Apple Silicon Mac: `cargo test -p jk-core` (85 passed) and
+`cargo test -p burrow` (5 passed); the
 randomized crash tests with 700 seeds (`BURROW_SOAK=700 cargo test -p
 jk-core burrow`, 29 passed in 388 s; soaks of 150 and 400 seeds each found
 a bug that the default run did not, both fixed and described in
@@ -128,5 +132,4 @@ or breaks the queue's rules against the real driver (the queue's part is
 tested on the host).
 
 Not done: the kernel's file layer and page cache, the control channel,
-boot from disk, the tool that builds a Burrow image, fuzz targets for the
-format, and every measurement against the C kernel.
+boot from disk, fuzz targets for the format, and every measurement against the C kernel.

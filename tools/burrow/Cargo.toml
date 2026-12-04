@@ -1,0 +1,13 @@
+[package]
+name = "burrow"
+description = "Builds, checks and reads Burrow file system images on the host."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+jk-core = { path = "../../crates/core", features = ["std"] }
+
+[lints]
+workspace = true

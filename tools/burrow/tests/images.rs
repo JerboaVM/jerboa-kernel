@@ -1,0 +1,263 @@
+//! Images built from a directory, read back through the same code the
+//! kernel mounts them with.
+
+use std::path::{Path, PathBuf};
+
+use burrow::{Build, ROOT, build, cat, list, open, resolve};
+
+/// A directory of the test's own, removed when the test ends.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Scratch {
+        let dir = std::env::temp_dir().join(format!("burrow-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn pattern(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed) ^ (i >> 8) as u8)
+        .collect()
+}
+
+/// A tree with one of everything an image holds.
+fn tree(root: &Path) {
+    std::fs::create_dir_all(root.join("etc/app")).unwrap();
+    std::fs::create_dir_all(root.join("empty")).unwrap();
+    std::fs::write(root.join("hello.txt"), b"hello\n").unwrap();
+    std::fs::write(root.join("etc/app/config"), pattern(5000, 1)).unwrap();
+    std::fs::write(root.join("etc/zero"), b"").unwrap();
+    std::fs::write(root.join("big"), pattern(3 << 20 | 123, 2)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::os::unix::fs::symlink("etc/app/config", root.join("link")).unwrap();
+        std::fs::hard_link(root.join("hello.txt"), root.join("etc/hello-again")).unwrap();
+        std::fs::set_permissions(
+            root.join("hello.txt"),
+            std::fs::Permissions::from_mode(0o640),
+        )
+        .unwrap();
+    }
+}
+
+fn fixed() -> Build {
+    Build {
+        label: "test".into(),
+        uuid: Some([7; 16]),
+        time: Some(1_700_000_000),
+        ..Build::default()
+    }
+}
+
+fn contents(image: &Path, path: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    cat(&mut open(image).unwrap(), path, &mut out).unwrap();
+    out
+}
+
+#[test]
+fn an_image_holds_the_tree_it_was_built_from() {
+    let scratch = Scratch::new("tree");
+    let (root, image) = (scratch.path("root"), scratch.path("image"));
+    tree(&root);
+    let built = build(
+        &image,
+        &Build {
+            from: Some(root.clone()),
+            ..fixed()
+        },
+    )
+    .unwrap();
+    assert_eq!((built.directories, built.skipped), (3, 0));
+    assert_eq!(built.size, std::fs::metadata(&image).unwrap().len());
+
+    let report = open(&image).unwrap().check().unwrap();
+    assert_eq!(report.directories, 4, "three directories and the root");
+    assert_eq!(contents(&image, "/hello.txt"), b"hello\n");
+    assert_eq!(contents(&image, "etc/app/config"), pattern(5000, 1));
+    assert_eq!(contents(&image, "/etc/zero"), b"");
+    assert_eq!(contents(&image, "/big"), pattern(3 << 20 | 123, 2));
+
+    let mut fs = open(&image).unwrap();
+    let big = resolve(&mut fs, "/big").unwrap();
+    assert_eq!(
+        fs.extents(big).unwrap().len(),
+        1,
+        "a file written in order is one extent"
+    );
+    let mut listing = Vec::new();
+    list(&mut fs, "/etc", &mut listing).unwrap();
+    let listing = String::from_utf8(listing).unwrap();
+    assert!(
+        listing
+            .lines()
+            .any(|l| l.starts_with("d0755 ") && l.ends_with(" app")),
+        "{listing}"
+    );
+    assert!(listing.contains(" zero"), "{listing}");
+    assert!(resolve(&mut fs, "/missing").is_err());
+
+    #[cfg(unix)]
+    {
+        let link = resolve(&mut fs, "/link").unwrap();
+        assert_eq!(fs.readlink(link).unwrap(), b"etc/app/config");
+        let hello = resolve(&mut fs, "/hello.txt").unwrap();
+        assert_eq!(
+            resolve(&mut fs, "/etc/hello-again").unwrap(),
+            hello,
+            "a hard link stays one file"
+        );
+        let inode = fs.getattr(hello).unwrap();
+        assert_eq!((inode.nlink, inode.mode & 0o7777, inode.uid), (2, 0o640, 0));
+        assert_eq!(inode.mtime, 1_700_000_000_000_000_000);
+        assert_eq!(report.files, 4);
+    }
+    assert_eq!(
+        fs.getattr(ROOT).unwrap().nlink,
+        4,
+        "its name, its own `.` and two `..`"
+    );
+}
+
+#[test]
+fn the_same_inputs_give_the_same_bytes() {
+    let scratch = Scratch::new("same");
+    let root = scratch.path("root");
+    tree(&root);
+    let build_one = |name: &str| {
+        let image = scratch.path(name);
+        build(
+            &image,
+            &Build {
+                from: Some(root.clone()),
+                ..fixed()
+            },
+        )
+        .unwrap();
+        std::fs::read(image).unwrap()
+    };
+    assert!(
+        build_one("a") == build_one("b"),
+        "two builds of one tree differ"
+    );
+}
+
+#[test]
+fn an_image_that_is_too_small_is_refused_and_removed() {
+    let scratch = Scratch::new("small");
+    let (root, image) = (scratch.path("root"), scratch.path("image"));
+    tree(&root);
+    std::fs::write(root.join("huge"), pattern(6 << 20, 3)).unwrap();
+    let e = build(
+        &image,
+        &Build {
+            from: Some(root.clone()),
+            size: Some(4 << 20),
+            ..fixed()
+        },
+    )
+    .unwrap_err();
+    assert!(e.contains("huge") && e.contains("the image is full"), "{e}");
+    assert!(!image.exists(), "half an image was left behind");
+    for size in [0, 4095, (4 << 20) + 1, 1 << 20] {
+        assert!(
+            build(
+                &image,
+                &Build {
+                    size: Some(size),
+                    ..fixed()
+                }
+            )
+            .is_err(),
+            "size {size}"
+        );
+    }
+    assert!(
+        build(&image, &fixed()).is_err(),
+        "neither a size nor contents"
+    );
+}
+
+#[test]
+fn an_empty_image_of_a_given_size_is_consistent() {
+    let scratch = Scratch::new("empty");
+    let image = scratch.path("image");
+    let built = build(
+        &image,
+        &Build {
+            size: Some(64 << 20),
+            ..fixed()
+        },
+    )
+    .unwrap();
+    assert_eq!((built.size, built.files), (64 << 20, 0));
+    let mut fs = open(&image).unwrap();
+    assert_eq!(fs.superblock().blocks, (64 << 20) / 4096);
+    assert_eq!(&fs.superblock().label[..5], b"test\0");
+    fs.check().unwrap();
+}
+
+#[test]
+fn damage_is_found_and_never_trusted() {
+    let scratch = Scratch::new("damage");
+    let (root, image) = (scratch.path("root"), scratch.path("image"));
+    tree(&root);
+    build(
+        &image,
+        &Build {
+            from: Some(root),
+            ..fixed()
+        },
+    )
+    .unwrap();
+    let good = std::fs::read(&image).unwrap();
+
+    // Not a file system at all.
+    std::fs::write(&image, vec![0u8; 8 << 20]).unwrap();
+    assert!(open(&image).is_err_and(|e| e.contains("not a Burrow file system")));
+
+    // A flipped bit in any metadata block is an error from `open`, from
+    // `check` or from the read that meets it: never a panic, and never
+    // different contents taken for good.
+    let blocks = good.len() / 4096;
+    let mut flips = 0;
+    for block in (0..blocks).step_by(blocks.div_ceil(400).max(1)) {
+        if good[block * 4096..(block + 1) * 4096]
+            .iter()
+            .all(|b| *b == 0)
+        {
+            continue;
+        }
+        let mut bad = good.clone();
+        bad[block * 4096 + 9] ^= 0x40;
+        std::fs::write(&image, &bad).unwrap();
+        flips += 1;
+        let Ok(mut fs) = open(&image) else { continue };
+        if fs.check().is_err() {
+            continue;
+        }
+        // The check passed: the flip was in file data or in space nothing
+        // uses, so every piece of metadata still reads the same.
+        let mut names = Vec::new();
+        list(&mut fs, "/", &mut names).unwrap();
+        let mut expected = Vec::new();
+        std::fs::write(&image, &good).unwrap();
+        list(&mut open(&image).unwrap(), "/", &mut expected).unwrap();
+        assert_eq!(names, expected, "block {block}");
+    }
+    assert!(flips > 20, "the sweep flipped only {flips} blocks");
+}
