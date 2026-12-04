@@ -23,12 +23,19 @@ impl Symbols {
             .output()
             .map_err(|e| format!("llvm-nm: {e}"))?;
         if !out.status.success() {
-            return Err(format!("llvm-nm {}: {}", kernel.display(), String::from_utf8_lossy(&out.stderr).trim()));
+            return Err(format!(
+                "llvm-nm {}: {}",
+                kernel.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
         }
         let mut table = Vec::new();
         for line in String::from_utf8_lossy(&out.stdout).lines() {
             let mut parts = line.splitn(3, ' ');
-            let (Some(addr), Some(kind), Some(name)) = (parts.next(), parts.next(), parts.next()) else { continue };
+            let (Some(addr), Some(kind), Some(name)) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
             // Code only: a data symbol would name an address it does not contain.
             if !matches!(kind, "T" | "t" | "W" | "w") {
                 continue;
@@ -50,11 +57,16 @@ impl Symbols {
 
     /// `line` with a name added if it is a backtrace line.
     pub fn annotate(&self, line: &str) -> String {
-        let Some(hex) = line.trim().strip_prefix("at 0x") else { return line.to_string() };
+        let Some(hex) = line.trim().strip_prefix("at 0x") else {
+            return line.to_string();
+        };
         // A backtrace holds return addresses: the call is the instruction
         // before, and after a call that never returns the address itself
         // belongs to the next function.
-        match u64::from_str_radix(hex.trim(), 16).ok().and_then(|a| self.lookup(a.saturating_sub(1))) {
+        match u64::from_str_radix(hex.trim(), 16)
+            .ok()
+            .and_then(|a| self.lookup(a.saturating_sub(1)))
+        {
             Some((name, off)) => format!("{line}  {name}+{:#x}", off + 1),
             None => line.to_string(),
         }
@@ -68,7 +80,8 @@ pub fn filter_stdin(o: &Options) -> Result<u8, String> {
     let mut out = std::io::stdout().lock();
     for line in std::io::stdin().lock().lines() {
         let line = line.map_err(|e| format!("standard input: {e}"))?;
-        writeln!(out, "{}", symbols.annotate(&line)).map_err(|e| format!("standard output: {e}"))?;
+        writeln!(out, "{}", symbols.annotate(&line))
+            .map_err(|e| format!("standard output: {e}"))?;
     }
     Ok(0)
 }

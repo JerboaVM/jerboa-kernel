@@ -22,13 +22,20 @@ unsafe impl<T: Send> Send for SpinLock<T> {}
 impl<T> SpinLock<T> {
     /// A new unlocked lock.
     pub const fn new(value: T) -> Self {
-        Self { locked: AtomicBool::new(false), value: UnsafeCell::new(value) }
+        Self {
+            locked: AtomicBool::new(false),
+            value: UnsafeCell::new(value),
+        }
     }
 
     /// Takes the lock, spinning until it is free.
     pub fn lock(&self) -> SpinGuard<'_, T> {
         let irq = cpu::irq_save();
-        while self.locked.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             while self.locked.load(Ordering::Relaxed) {
                 // A CPU that spins with interrupts off must still answer the
                 // requests other CPUs wait on, or the holder of this lock
@@ -42,7 +49,11 @@ impl<T> SpinLock<T> {
     /// Takes the lock if it is free.
     pub fn try_lock(&self) -> Option<SpinGuard<'_, T>> {
         let irq = cpu::irq_save();
-        if self.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+        if self
+            .locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
             Some(SpinGuard { lock: self, irq })
         } else {
             cpu::irq_restore(irq);
@@ -103,7 +114,10 @@ unsafe impl<T: Send> Send for Once<T> {}
 impl<T> Once<T> {
     /// A new empty cell.
     pub const fn new() -> Self {
-        Self { state: AtomicU8::new(EMPTY), value: UnsafeCell::new(MaybeUninit::uninit()) }
+        Self {
+            state: AtomicU8::new(EMPTY),
+            value: UnsafeCell::new(MaybeUninit::uninit()),
+        }
     }
 
     /// The value, if it has been set.
@@ -121,7 +135,10 @@ impl<T> Once<T> {
     /// callers wait while `init` runs.
     pub fn call_once(&self, init: impl FnOnce() -> T) -> &T {
         loop {
-            match self.state.compare_exchange(EMPTY, BUSY, Ordering::Acquire, Ordering::Acquire) {
+            match self
+                .state
+                .compare_exchange(EMPTY, BUSY, Ordering::Acquire, Ordering::Acquire)
+            {
                 Ok(_) => {
                     // SAFETY: the BUSY state makes this the only writer.
                     unsafe { (*self.value.get()).write(init()) };

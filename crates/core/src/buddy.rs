@@ -34,7 +34,12 @@ pub struct Meta {
 
 impl Meta {
     /// The state every frame starts in: not managed.
-    pub const RESERVED: Meta = Meta { next: NIL, prev: NIL, order: 0, state: State::Reserved };
+    pub const RESERVED: Meta = Meta {
+        next: NIL,
+        prev: NIL,
+        order: 0,
+        state: State::Reserved,
+    };
 }
 
 /// Misuse of the allocator that it detects instead of corrupting itself.
@@ -61,7 +66,11 @@ impl<S: AsRef<[Meta]> + AsMut<[Meta]>> Buddy<S> {
     pub fn new(meta: S) -> Self {
         debug_assert!(meta.as_ref().iter().all(|m| m.state == State::Reserved));
         assert!(meta.as_ref().len() < NIL as usize);
-        Self { meta, heads: [NIL; ORDERS], free: [0; ORDERS] }
+        Self {
+            meta,
+            heads: [NIL; ORDERS],
+            free: [0; ORDERS],
+        }
     }
 
     /// Frames the table covers.
@@ -76,7 +85,11 @@ impl<S: AsRef<[Meta]> + AsMut<[Meta]>> Buddy<S> {
 
     /// Free frames, in frames.
     pub fn free_frames(&self) -> usize {
-        self.free.iter().enumerate().map(|(order, n)| n << order).sum()
+        self.free
+            .iter()
+            .enumerate()
+            .map(|(order, n)| n << order)
+            .sum()
     }
 
     /// Free blocks of each order, smallest first.
@@ -87,13 +100,20 @@ impl<S: AsRef<[Meta]> + AsMut<[Meta]>> Buddy<S> {
     /// Hands the reserved frames `start..end` to the allocator.
     pub fn add_range(&mut self, start: usize, end: usize) -> Result<(), BuddyError> {
         let meta = self.meta.as_mut();
-        if start > end || end > meta.len() || meta[start..end].iter().any(|m| m.state != State::Reserved) {
+        if start > end
+            || end > meta.len()
+            || meta[start..end].iter().any(|m| m.state != State::Reserved)
+        {
             return Err(BuddyError::BadRange);
         }
         let mut at = start;
         while at < end {
             // The largest block that is aligned at `at` and fits before `end`.
-            let align = if at == 0 { MAX_ORDER } else { (at.trailing_zeros() as usize).min(MAX_ORDER) };
+            let align = if at == 0 {
+                MAX_ORDER
+            } else {
+                (at.trailing_zeros() as usize).min(MAX_ORDER)
+            };
             let fit = (end - at).ilog2() as usize;
             let order = align.min(fit);
             for m in &mut self.meta.as_mut()[at..at + (1 << order)] {
@@ -122,7 +142,11 @@ impl<S: AsRef<[Meta]> + AsMut<[Meta]>> Buddy<S> {
 
     /// Releases a block returned by [`Buddy::alloc`] with the same `order`.
     pub fn free(&mut self, idx: usize, order: usize) -> Result<(), BuddyError> {
-        let m = self.meta.as_ref().get(idx).ok_or(BuddyError::NotAllocated)?;
+        let m = self
+            .meta
+            .as_ref()
+            .get(idx)
+            .ok_or(BuddyError::NotAllocated)?;
         if m.state != State::Allocated {
             return Err(BuddyError::NotAllocated);
         }
@@ -137,7 +161,9 @@ impl<S: AsRef<[Meta]> + AsMut<[Meta]>> Buddy<S> {
     fn insert_merging(&mut self, mut idx: usize, mut order: usize) {
         while order < MAX_ORDER {
             let buddy = idx ^ (1 << order);
-            let Some(b) = self.meta.as_ref().get(buddy) else { break };
+            let Some(b) = self.meta.as_ref().get(buddy) else {
+                break;
+            };
             if b.state != State::Free || b.order as usize != order {
                 break;
             }
@@ -153,7 +179,12 @@ impl<S: AsRef<[Meta]> + AsMut<[Meta]>> Buddy<S> {
     fn link(&mut self, idx: usize, order: usize) {
         let head = self.heads[order];
         let meta = self.meta.as_mut();
-        meta[idx] = Meta { next: head, prev: NIL, order: order as u8, state: State::Free };
+        meta[idx] = Meta {
+            next: head,
+            prev: NIL,
+            order: order as u8,
+            state: State::Free,
+        };
         if head != NIL {
             meta[head as usize].prev = idx as u32;
         }
@@ -209,7 +240,10 @@ mod tests {
         assert_eq!(b.free_frames(), 997 + 3499);
         let mut got = Vec::new();
         while let Some(i) = b.alloc(0) {
-            assert!((3..1000).contains(&i) || (1500..4999).contains(&i), "frame {i} is in a hole");
+            assert!(
+                (3..1000).contains(&i) || (1500..4999).contains(&i),
+                "frame {i} is in a hole"
+            );
             got.push(i);
         }
         assert_eq!(got.len(), 997 + 3499);
@@ -273,6 +307,10 @@ mod tests {
             b.free(idx, order).unwrap();
         }
         assert_eq!(b.free_frames(), total);
-        assert_eq!(b.free_blocks()[MAX_ORDER], 2, "free memory did not merge back");
+        assert_eq!(
+            b.free_blocks()[MAX_ORDER],
+            2,
+            "free memory did not merge back"
+        );
     }
 }

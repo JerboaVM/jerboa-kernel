@@ -45,7 +45,9 @@ fn accelerated(arch: Arch) -> bool {
 
 impl Vm<'_> {
     pub fn command(&self) -> Result<Command, String> {
-        let size = std::fs::metadata(self.payload).map_err(|e| format!("{}: {e}", self.payload.display()))?.len();
+        let size = std::fs::metadata(self.payload)
+            .map_err(|e| format!("{}: {e}", self.payload.display()))?
+            .len();
         let accel = if !accelerated(self.arch) {
             "tcg"
         } else if cfg!(target_os = "macos") {
@@ -58,7 +60,13 @@ impl Vm<'_> {
         match self.arch {
             Arch::Aarch64 => {
                 c.args(["-machine", "virt,gic-version=3"]);
-                c.args(["-device", &format!("loader,file={},addr={ARM_PAYLOAD_ADDR:#x},force-raw=on", self.payload.display())]);
+                c.args([
+                    "-device",
+                    &format!(
+                        "loader,file={},addr={ARM_PAYLOAD_ADDR:#x},force-raw=on",
+                        self.payload.display()
+                    ),
+                ]);
                 cmdline.push_str(&format!("payload={ARM_PAYLOAD_ADDR:#x},{size} "));
             }
             Arch::X86_64 => {
@@ -69,20 +77,42 @@ impl Vm<'_> {
                 // The contract's x86_64 machine has no clock chip: the time
                 // comes over the control channel, and until the kernel
                 // drives it, from here.
-                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
                 cmdline.push_str(&format!("time={now} "));
             }
         }
-        c.args(["-accel", accel, "-cpu", if accel == "tcg" { "max" } else { "host" }]);
-        c.args(["-smp", &self.smp.to_string(), "-m", &self.mem_mib.to_string()]);
-        c.args(["-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot"]);
+        c.args([
+            "-accel",
+            accel,
+            "-cpu",
+            if accel == "tcg" { "max" } else { "host" },
+        ]);
+        c.args([
+            "-smp",
+            &self.smp.to_string(),
+            "-m",
+            &self.mem_mib.to_string(),
+        ]);
+        c.args([
+            "-display",
+            "none",
+            "-serial",
+            "stdio",
+            "-monitor",
+            "none",
+            "-no-reboot",
+        ]);
         c.arg("-kernel").arg(self.kernel);
         cmdline.push_str(self.append);
         if !self.args.is_empty() {
             cmdline.push_str(" --");
             for a in self.args {
                 if a.contains(char::is_whitespace) {
-                    return Err(format!("argument {a:?} has white space, which the kernel command line cannot carry"));
+                    return Err(format!(
+                        "argument {a:?} has white space, which the kernel command line cannot carry"
+                    ));
                 }
                 cmdline.push(' ');
                 cmdline.push_str(a);
@@ -97,7 +127,11 @@ impl Vm<'_> {
 
     /// Boots the VM and returns when it stops or `timeout` passes. `echo`
     /// receives each console line as it arrives.
-    pub fn boot(&self, timeout: Option<Duration>, mut echo: impl FnMut(&str)) -> Result<Outcome, String> {
+    pub fn boot(
+        &self,
+        timeout: Option<Duration>,
+        mut echo: impl FnMut(&str),
+    ) -> Result<Outcome, String> {
         let mut command = self.command()?;
         let mut child = command
             .stdin(Stdio::null())
@@ -110,7 +144,10 @@ impl Vm<'_> {
         let mut readers = Vec::new();
         let out = child.stdout.take().expect("stdout is piped");
         let err = child.stderr.take().expect("stderr is piped");
-        for (prefix, stream) in [("", Box::new(out) as Box<dyn std::io::Read + Send>), ("qemu: ", Box::new(err))] {
+        for (prefix, stream) in [
+            ("", Box::new(out) as Box<dyn std::io::Read + Send>),
+            ("qemu: ", Box::new(err)),
+        ] {
             let tx = tx.clone();
             readers.push(std::thread::spawn(move || {
                 let mut reader = BufReader::new(stream);
@@ -118,7 +155,10 @@ impl Vm<'_> {
                 // The console is bytes, not text: a program may print anything.
                 while reader.read_until(b'\n', &mut raw).is_ok_and(|n| n > 0) {
                     let line = String::from_utf8_lossy(&raw);
-                    if tx.send(format!("{prefix}{}", line.trim_end_matches(['\n', '\r']))).is_err() {
+                    if tx
+                        .send(format!("{prefix}{}", line.trim_end_matches(['\n', '\r'])))
+                        .is_err()
+                    {
                         break;
                     }
                     raw.clear();
@@ -153,8 +193,17 @@ impl Vm<'_> {
         for r in readers {
             let _ = r.join();
         }
-        let guest_exit = console.iter().rev().find_map(|l| l.strip_prefix("jk: exit ")?.trim().parse().ok());
-        Ok(Outcome { console, guest_exit, qemu_exit: if timed_out { None } else { status.code() }, timed_out, elapsed: start.elapsed() })
+        let guest_exit = console
+            .iter()
+            .rev()
+            .find_map(|l| l.strip_prefix("jk: exit ")?.trim().parse().ok());
+        Ok(Outcome {
+            console,
+            guest_exit,
+            qemu_exit: if timed_out { None } else { status.code() },
+            timed_out,
+            elapsed: start.elapsed(),
+        })
     }
 }
 
@@ -162,26 +211,50 @@ impl Vm<'_> {
 /// the test programs.
 fn resolve_program(arch: Arch, name: &str) -> Result<PathBuf, String> {
     if PROGRAMS.iter().any(|(n, _)| *n == name) {
-        return build_program(arch, name)?.ok_or_else(|| format!("{name} needs a cross compiler that is not installed"));
+        return build_program(arch, name)?
+            .ok_or_else(|| format!("{name} needs a cross compiler that is not installed"));
     }
     let path = PathBuf::from(name);
-    if path.is_file() { Ok(path) } else { Err(format!("{name}: not a test program and not a file")) }
+    if path.is_file() {
+        Ok(path)
+    } else {
+        Err(format!("{name}: not a test program and not a file"))
+    }
 }
 
 /// `cargo xtask run`.
 pub fn run_command(o: &Options) -> Result<u8, String> {
-    let [arch] = o.archs[..] else { return Err("run takes one architecture".into()) };
-    let Some((program, args)) = o.rest.split_first() else { return Err("run needs a program".into()) };
+    let [arch] = o.archs[..] else {
+        return Err("run takes one architecture".into());
+    };
+    let Some((program, args)) = o.rest.split_first() else {
+        return Err("run needs a program".into());
+    };
     let kernel = build_kernel(arch, o.release)?;
     let payload = resolve_program(arch, program)?;
-    let name = Path::new(program).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = Path::new(program)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let mut argv = vec![name];
     argv.extend(args.iter().cloned());
-    let vm = Vm { arch, kernel: &kernel, payload: &payload, smp: o.smp, mem_mib: o.mem_mib, append: &o.append, args: &argv, gdb: o.gdb };
+    let vm = Vm {
+        arch,
+        kernel: &kernel,
+        payload: &payload,
+        smp: o.smp,
+        mem_mib: o.mem_mib,
+        append: &o.append,
+        args: &argv,
+        gdb: o.gdb,
+    };
     if o.gdb {
         eprintln!("xtask: the VM waits for a debugger. In another terminal:");
         eprintln!("  lldb {} -o 'gdb-remote 127.0.0.1:1234'", kernel.display());
-        eprintln!("  gdb {} -ex 'target remote 127.0.0.1:1234'", kernel.display());
+        eprintln!(
+            "  gdb {} -ex 'target remote 127.0.0.1:1234'",
+            kernel.display()
+        );
     }
     // The symbol table is read only if a backtrace shows up.
     let mut symbols: Option<Result<Symbols, String>> = None;
@@ -200,6 +273,9 @@ pub fn run_command(o: &Options) -> Result<u8, String> {
     }
     match outcome.guest_exit {
         Some(code) => Ok((code & 0xff) as u8),
-        None => Err(format!("the VM stopped without an exit status (QEMU: {:?})", outcome.qemu_exit)),
+        None => Err(format!(
+            "the VM stopped without an exit status (QEMU: {:?})",
+            outcome.qemu_exit
+        )),
     }
 }

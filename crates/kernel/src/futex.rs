@@ -35,17 +35,28 @@ static TABLE: [Bucket; BUCKETS] = [const { SpinLock::new(Vec::new()) }; BUCKETS]
 
 fn bucket_of(key: Key) -> usize {
     // Futex words are 4-byte aligned; mix in the address space.
-    let h = (key.1 as u64 >> 2).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ key.0.wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+    let h = (key.1 as u64 >> 2).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ key.0.wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
     (h >> 40) as usize % BUCKETS
 }
 
 fn check(addr: usize) -> Result<(), Errno> {
-    if addr % 4 != 0 { Err(Errno::EINVAL) } else { Ok(()) }
+    if addr % 4 != 0 {
+        Err(Errno::EINVAL)
+    } else {
+        Ok(())
+    }
 }
 
 /// Sleeps while the word at `addr` is `expected`, until a wake-up that
 /// matches `bitset`, until `deadline`, or until a signal.
-pub fn wait(space: &AddressSpace, addr: usize, expected: u32, deadline: Option<u64>, bitset: u32) -> Result<(), Errno> {
+pub fn wait(
+    space: &AddressSpace,
+    addr: usize,
+    expected: u32,
+    deadline: Option<u64>,
+    bitset: u32,
+) -> Result<(), Errno> {
     check(addr)?;
     if bitset == 0 {
         return Err(Errno::EINVAL);
@@ -53,7 +64,11 @@ pub fn wait(space: &AddressSpace, addr: usize, expected: u32, deadline: Option<u
     let key = (space.id(), addr);
     let bucket = &TABLE[bucket_of(key)];
     let me = sched::current();
-    let waiter = Arc::new(Waiter { thread: me.clone(), bitset, woken: AtomicBool::new(false) });
+    let waiter = Arc::new(Waiter {
+        thread: me.clone(),
+        bitset,
+        woken: AtomicBool::new(false),
+    });
     {
         let mut queue = bucket.lock();
         // Read under the lock: a waker that changes the word and then
@@ -85,7 +100,11 @@ pub fn wait(space: &AddressSpace, addr: usize, expected: u32, deadline: Option<u
             sched::cancel_block();
             // Without a timeout the call can simply run again after the
             // handler; with one, the caller has to work out what is left.
-            return leave(if deadline.is_some() { Errno::EINTR } else { Errno::ERESTARTSYS });
+            return leave(if deadline.is_some() {
+                Errno::EINTR
+            } else {
+                Errno::ERESTARTSYS
+            });
         }
         if deadline.is_some_and(|d| now_ns() >= d) {
             sched::cancel_block();
@@ -99,7 +118,13 @@ pub fn wait(space: &AddressSpace, addr: usize, expected: u32, deadline: Option<u
     }
 }
 
-fn take_matching(queue: &mut Vec<(Key, Arc<Waiter>)>, key: Key, max: usize, bitset: u32, out: &mut Vec<Arc<Waiter>>) {
+fn take_matching(
+    queue: &mut Vec<(Key, Arc<Waiter>)>,
+    key: Key,
+    max: usize,
+    bitset: u32,
+    out: &mut Vec<Arc<Waiter>>,
+) {
     let mut i = 0;
     while i < queue.len() && out.len() < max {
         if queue[i].0 == key && queue[i].1.bitset & bitset != 0 {
@@ -123,7 +148,13 @@ fn wake_all(woken: Vec<Arc<Waiter>>) -> usize {
 pub fn wake(space: &AddressSpace, addr: usize, max: usize, bitset: u32) -> usize {
     let key = (space.id(), addr);
     let mut woken = Vec::new();
-    take_matching(&mut TABLE[bucket_of(key)].lock(), key, max, bitset, &mut woken);
+    take_matching(
+        &mut TABLE[bucket_of(key)].lock(),
+        key,
+        max,
+        bitset,
+        &mut woken,
+    );
     wake_all(woken)
 }
 
@@ -196,7 +227,9 @@ const ROBUST_LIST_LIMIT: usize = 2048;
 /// holds it, and wakes one thread waiting for it. `pending` is the lock
 /// the thread was taking or releasing when it died.
 fn release_dead_owner(space: &AddressSpace, addr: usize, tid: u32, pending: bool) {
-    let Ok(mut word) = uaccess::load_u32(addr) else { return };
+    let Ok(mut word) = uaccess::load_u32(addr) else {
+        return;
+    };
     loop {
         if word & FUTEX_TID_MASK != tid {
             // Released in user space, but perhaps before the wake-up that
@@ -226,7 +259,11 @@ fn release_dead_owner(space: &AddressSpace, addr: usize, tid: u32, pending: bool
 pub fn exit_robust_list(space: &AddressSpace, head: usize, tid: u32) {
     // struct robust_list_head { next, futex_offset, list_op_pending }.
     // The low bit of an entry marks a priority-inheriting lock.
-    let (Ok(first), Ok(offset), Ok(pending)) = (uaccess::read_usize(head), uaccess::read_usize(head + 8), uaccess::read_usize(head + 16)) else {
+    let (Ok(first), Ok(offset), Ok(pending)) = (
+        uaccess::read_usize(head),
+        uaccess::read_usize(head + 8),
+        uaccess::read_usize(head + 16),
+    ) else {
         return;
     };
     let pending = pending & !1;

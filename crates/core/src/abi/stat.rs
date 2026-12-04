@@ -50,7 +50,10 @@ fn put_time(out: &mut [u8], at: usize, ns: u64) {
 /// Linux's device number encoding.
 pub const fn makedev(major: u32, minor: u32) -> u64 {
     let (major, minor) = (major as u64, minor as u64);
-    ((major & 0xffff_f000) << 32) | ((major & 0xfff) << 8) | ((minor & 0xffff_ff00) << 12) | (minor & 0xff)
+    ((major & 0xffff_f000) << 32)
+        | ((major & 0xfff) << 8)
+        | ((minor & 0xffff_ff00) << 12)
+        | (minor & 0xff)
 }
 
 const fn major(dev: u64) -> u32 {
@@ -158,7 +161,11 @@ mod tests {
         let mut out = [0xffu8; STAT_MAX];
         assert_eq!(sample().encode(Arch::X86_64, &mut out), 144);
         assert_eq!(u64_at(&out, 8), 42);
-        assert_eq!(u64_at(&out, 16), 2, "st_nlink is 64 bits and comes before st_mode");
+        assert_eq!(
+            u64_at(&out, 16),
+            2,
+            "st_nlink is 64 bits and comes before st_mode"
+        );
         assert_eq!(u32_at(&out, 24), S_IFREG | 0o644);
         assert_eq!(u32_at(&out, 28), 1000);
         assert_eq!(u32_at(&out, 32), 100);
@@ -174,7 +181,11 @@ mod tests {
     fn aarch64_layout() {
         let mut out = [0xffu8; STAT_MAX];
         assert_eq!(sample().encode(Arch::Aarch64, &mut out), 128);
-        assert_eq!(u32_at(&out, 16), S_IFREG | 0o644, "st_mode comes before st_nlink");
+        assert_eq!(
+            u32_at(&out, 16),
+            S_IFREG | 0o644,
+            "st_mode comes before st_nlink"
+        );
         assert_eq!(u32_at(&out, 20), 2);
         assert_eq!(u64_at(&out, 32), makedev(1, 3));
         assert_eq!(u64_at(&out, 48), 0x1_0000_0001);
@@ -188,7 +199,10 @@ mod tests {
         let mut out = [0xffu8; STATX_SIZE];
         sample().encode_statx(&mut out);
         assert_eq!(u32_at(&out, 0), 0x7ff);
-        assert_eq!(u16::from_le_bytes([out[28], out[29]]), (S_IFREG | 0o644) as u16);
+        assert_eq!(
+            u16::from_le_bytes([out[28], out[29]]),
+            (S_IFREG | 0o644) as u16
+        );
         assert_eq!(u64_at(&out, 40), 0x1_0000_0001);
         assert_eq!(u64_at(&out, 112), 1_700_000_001);
         assert_eq!(u32_at(&out, 120), 1);
@@ -198,7 +212,14 @@ mod tests {
 
     #[test]
     fn device_numbers_round_trip() {
-        for (ma, mi) in [(0, 0), (1, 3), (8, 1), (259, 65_536), (0xfff, 0xff), (0x12345, 0xabcdef)] {
+        for (ma, mi) in [
+            (0, 0),
+            (1, 3),
+            (8, 1),
+            (259, 65_536),
+            (0xfff, 0xff),
+            (0x12345, 0xabcdef),
+        ] {
             let dev = makedev(ma, mi);
             assert_eq!((major(dev), minor(dev)), (ma, mi));
         }

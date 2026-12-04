@@ -46,8 +46,28 @@ impl TrapFrame {
     /// The registers a thread enters user mode with for the first time.
     pub fn new_user(entry: usize, sp: usize) -> Self {
         Self {
-            r15: 0, r14: 0, r13: 0, r12: 0, rbp: 0, rbx: 0, r11: 0, r10: 0, r9: 0, r8: 0, rax: 0, rcx: 0, rdx: 0, rsi: 0,
-            rdi: 0, vector: 0, error: 0, rip: entry as u64, cs: USER_CS, rflags: 0x202, rsp: sp as u64, ss: USER_SS,
+            r15: 0,
+            r14: 0,
+            r13: 0,
+            r12: 0,
+            rbp: 0,
+            rbx: 0,
+            r11: 0,
+            r10: 0,
+            r9: 0,
+            r8: 0,
+            rax: 0,
+            rcx: 0,
+            rdx: 0,
+            rsi: 0,
+            rdi: 0,
+            vector: 0,
+            error: 0,
+            rip: entry as u64,
+            cs: USER_CS,
+            rflags: 0x202,
+            rsp: sp as u64,
+            ss: USER_SS,
         }
     }
 
@@ -104,8 +124,24 @@ impl TrapFrame {
     /// `rip`, `eflags`.
     pub fn export(&self) -> [u64; Self::REGS] {
         [
-            self.r8, self.r9, self.r10, self.r11, self.r12, self.r13, self.r14, self.r15, self.rdi, self.rsi, self.rbp,
-            self.rbx, self.rdx, self.rax, self.rcx, self.rsp, self.rip, self.rflags,
+            self.r8,
+            self.r9,
+            self.r10,
+            self.r11,
+            self.r12,
+            self.r13,
+            self.r14,
+            self.r15,
+            self.rdi,
+            self.rsi,
+            self.rbp,
+            self.rbx,
+            self.rdx,
+            self.rax,
+            self.rcx,
+            self.rsp,
+            self.rip,
+            self.rflags,
         ]
     }
 
@@ -113,8 +149,24 @@ impl TrapFrame {
     /// return path keeps the frame in user mode whatever the flags say.
     pub fn import(&mut self, regs: &[u64; Self::REGS]) {
         [
-            self.r8, self.r9, self.r10, self.r11, self.r12, self.r13, self.r14, self.r15, self.rdi, self.rsi, self.rbp,
-            self.rbx, self.rdx, self.rax, self.rcx, self.rsp, self.rip, self.rflags,
+            self.r8,
+            self.r9,
+            self.r10,
+            self.r11,
+            self.r12,
+            self.r13,
+            self.r14,
+            self.r15,
+            self.rdi,
+            self.rsi,
+            self.rbp,
+            self.rbx,
+            self.rdx,
+            self.rax,
+            self.rcx,
+            self.rsp,
+            self.rip,
+            self.rflags,
         ] = *regs;
         sanitize(self);
     }
@@ -144,11 +196,31 @@ impl TrapFrame {
 
 impl fmt::Display for TrapFrame {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        writeln!(f, "  rip {:016x}  rsp {:016x}  rflags {:08x}  cs {:x}  error {:x}", self.rip, self.rsp, self.rflags, self.cs, self.error)?;
-        writeln!(f, "  rax {:016x}  rbx {:016x}  rcx {:016x}  rdx {:016x}", self.rax, self.rbx, self.rcx, self.rdx)?;
-        writeln!(f, "  rsi {:016x}  rdi {:016x}  rbp {:016x}  r8  {:016x}", self.rsi, self.rdi, self.rbp, self.r8)?;
-        writeln!(f, "  r9  {:016x}  r10 {:016x}  r11 {:016x}  r12 {:016x}", self.r9, self.r10, self.r11, self.r12)?;
-        writeln!(f, "  r13 {:016x}  r14 {:016x}  r15 {:016x}", self.r13, self.r14, self.r15)
+        writeln!(
+            f,
+            "  rip {:016x}  rsp {:016x}  rflags {:08x}  cs {:x}  error {:x}",
+            self.rip, self.rsp, self.rflags, self.cs, self.error
+        )?;
+        writeln!(
+            f,
+            "  rax {:016x}  rbx {:016x}  rcx {:016x}  rdx {:016x}",
+            self.rax, self.rbx, self.rcx, self.rdx
+        )?;
+        writeln!(
+            f,
+            "  rsi {:016x}  rdi {:016x}  rbp {:016x}  r8  {:016x}",
+            self.rsi, self.rdi, self.rbp, self.r8
+        )?;
+        writeln!(
+            f,
+            "  r9  {:016x}  r10 {:016x}  r11 {:016x}  r12 {:016x}",
+            self.r9, self.r10, self.r11, self.r12
+        )?;
+        writeln!(
+            f,
+            "  r13 {:016x}  r14 {:016x}  r15 {:016x}",
+            self.r13, self.r14, self.r15
+        )
     }
 }
 
@@ -173,7 +245,11 @@ fn exception_fault(frame: &TrapFrame) -> Option<Fault> {
         1 | 3 => Fault::Breakpoint,
         6 | 7 => Fault::IllegalInstruction,
         5 | 10 | 11 | 12 | 13 => Fault::Protection,
-        14 => Fault::Page { addr: fault_address(), write: frame.error & 2 != 0, exec: frame.error & 16 != 0 },
+        14 => Fault::Page {
+            addr: fault_address(),
+            write: frame.error & 2 != 0,
+            exec: frame.error & 16 != 0,
+        },
         16 | 19 => Fault::FloatingPoint,
         17 => Fault::Alignment,
         _ => return None,
@@ -193,7 +269,9 @@ fn kernel_exception(frame: &mut TrapFrame) {
                 return;
             }
             let pc = frame.rip as usize;
-            if (&raw const jk_copy_user as usize..&raw const jk_copy_user_end as usize).contains(&pc) {
+            if (&raw const jk_copy_user as usize..&raw const jk_copy_user_end as usize)
+                .contains(&pc)
+            {
                 frame.rip = &raw const jk_copy_user_fixup as u64;
                 return;
             }
@@ -268,7 +346,10 @@ extern "C" fn jk_hal_syscall(frame: &mut TrapFrame) -> bool {
     // mode on a non-canonical rip. Use it only when the frame still returns
     // to where the call came from; anything else (a signal handler, a new
     // program) goes through IRET.
-    let fast = frame.rip == rip && frame.rflags == rflags && frame.rip < USER_END as u64 && frame.rflags & 0x100 == 0;
+    let fast = frame.rip == rip
+        && frame.rflags == rflags
+        && frame.rip < USER_END as u64
+        && frame.rflags & 0x100 == 0;
     if fast {
         frame.rcx = frame.rip;
         frame.r11 = frame.rflags;

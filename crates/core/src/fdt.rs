@@ -64,7 +64,11 @@ impl<'a> Fdt<'a> {
             return Err(FdtError::Truncated);
         }
         let data = &data[..size];
-        let field = |i: usize| be32(data, i * 4).map(|v| v as usize).ok_or(FdtError::Truncated);
+        let field = |i: usize| {
+            be32(data, i * 4)
+                .map(|v| v as usize)
+                .ok_or(FdtError::Truncated)
+        };
         let (off_struct, off_strings, off_rsv) = (field(2)?, field(3)?, field(4)?);
         let last_comp = field(6)?;
         let (size_strings, size_struct) = (field(8)?, field(9)?);
@@ -72,7 +76,9 @@ impl<'a> Fdt<'a> {
             return Err(FdtError::BadVersion);
         }
         let block = |off: usize, len: usize| {
-            off.checked_add(len).and_then(|end| data.get(off..end)).ok_or(FdtError::BadLayout)
+            off.checked_add(len)
+                .and_then(|end| data.get(off..end))
+                .ok_or(FdtError::BadLayout)
         };
         let structure = block(off_struct, size_struct)?;
         if off_struct % 4 != 0 || size_struct % 4 != 0 {
@@ -117,7 +123,9 @@ impl<'a> Fdt<'a> {
     pub fn find(&self, path: &str) -> Option<Node<'a>> {
         let mut node = self.root()?;
         for part in path.split('/').filter(|p| !p.is_empty()) {
-            node = node.children().find(|c| c.name() == part || c.base_name() == part)?;
+            node = node
+                .children()
+                .find(|c| c.name() == part || c.base_name() == part)?;
         }
         Some(node)
     }
@@ -165,7 +173,10 @@ pub struct Cells {
 
 impl Cells {
     /// What the specification says applies when a parent declares nothing.
-    pub const DEFAULT: Cells = Cells { address: 2, size: 1 };
+    pub const DEFAULT: Cells = Cells {
+        address: 2,
+        size: 1,
+    };
 }
 
 /// One node of the tree.
@@ -178,8 +189,14 @@ pub struct Node<'a> {
 }
 
 enum Token<'a> {
-    Prop { name: &'a str, value: &'a [u8], next: usize },
-    Child { node: Node<'a> },
+    Prop {
+        name: &'a str,
+        value: &'a [u8],
+        next: usize,
+    },
+    Child {
+        node: Node<'a>,
+    },
     End,
 }
 
@@ -188,7 +205,11 @@ impl<'a> Node<'a> {
         let rest = fdt.structure.get(off + 4..)?;
         let len = rest.iter().position(|&b| b == 0)?;
         let name = core::str::from_utf8(&rest[..len]).ok()?;
-        Some(Self { fdt, name, body: off + 4 + ((len + 1 + 3) & !3) })
+        Some(Self {
+            fdt,
+            name,
+            body: off + 4 + ((len + 1 + 3) & !3),
+        })
     }
 
     /// Reads the token at `off`, skipping NOPs.
@@ -205,7 +226,11 @@ impl<'a> Node<'a> {
                     let next = start + ((len + 3) & !3);
                     return Some(Token::Prop { name, value, next });
                 }
-                BEGIN_NODE => return Some(Token::Child { node: Node::at(self.fdt, off)? }),
+                BEGIN_NODE => {
+                    return Some(Token::Child {
+                        node: Node::at(self.fdt, off)?,
+                    });
+                }
                 END_NODE | END => return Some(Token::End),
                 _ => return None,
             }
@@ -311,7 +336,9 @@ impl<'a> Node<'a> {
     /// The cell sizes this node declares for its children's `reg`.
     pub fn child_cells(&self) -> Cells {
         Cells {
-            address: self.prop_u32("#address-cells").unwrap_or(Cells::DEFAULT.address),
+            address: self
+                .prop_u32("#address-cells")
+                .unwrap_or(Cells::DEFAULT.address),
             size: self.prop_u32("#size-cells").unwrap_or(Cells::DEFAULT.size),
         }
     }
@@ -328,7 +355,10 @@ impl<'a> Node<'a> {
                 return None;
             }
             let off = i * step;
-            Some((read_cells(data, off, ac)?, read_cells(data, off + ac * 4, sc)?))
+            Some((
+                read_cells(data, off, ac)?,
+                read_cells(data, off + ac * 4, sc)?,
+            ))
         })
     }
 }
@@ -424,7 +454,10 @@ mod tests {
             .end()
             .begin("memory@40000000")
             .prop("device_type", b"memory\0")
-            .prop("reg", &[0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0, 0x10, 0, 0, 0])
+            .prop(
+                "reg",
+                &[0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0, 0x10, 0, 0, 0],
+            )
             .end()
             .begin("cpus")
             .prop("#address-cells", &1u32.to_be_bytes())
@@ -450,7 +483,10 @@ mod tests {
         let blob = sample();
         let fdt = Fdt::new(&blob).unwrap();
         assert_eq!(fdt.size(), blob.len());
-        assert_eq!(fdt.find("/chosen").unwrap().prop_str("bootargs"), Some("console=ttyAMA0 trace=sched"));
+        assert_eq!(
+            fdt.find("/chosen").unwrap().prop_str("bootargs"),
+            Some("console=ttyAMA0 trace=sched")
+        );
 
         let root = fdt.root().unwrap();
         let mem = fdt.find("/memory").unwrap();
@@ -459,20 +495,29 @@ mod tests {
         assert_eq!(regs, [(0x4000_0000, 0x1000_0000)]);
 
         let cpus = fdt.find("/cpus").unwrap();
-        let ids: Vec<_> = cpus.children().flat_map(|c| c.reg(cpus.child_cells()).map(|r| r.0)).collect();
+        let ids: Vec<_> = cpus
+            .children()
+            .flat_map(|c| c.reg(cpus.child_cells()).map(|r| r.0))
+            .collect();
         assert_eq!(ids, [0, 1]);
 
         let (uart, cells) = fdt.find_compatible("arm,primecell").unwrap();
         assert_eq!(uart.reg(cells).next(), Some((0x900_0000, 0x1000)));
         assert!(fdt.find_compatible("arm,gic-v3").is_none());
-        assert_eq!(fdt.reservations().collect::<Vec<_>>(), [(0x4000_0000, 0x20_0000)]);
+        assert_eq!(
+            fdt.reservations().collect::<Vec<_>>(),
+            [(0x4000_0000, 0x20_0000)]
+        );
     }
 
     #[test]
     fn rejects_bad_headers() {
         let blob = sample();
         assert_eq!(Fdt::new(&blob[..20]).err(), Some(FdtError::Truncated));
-        assert_eq!(Fdt::new(&blob[..blob.len() - 1]).err(), Some(FdtError::Truncated));
+        assert_eq!(
+            Fdt::new(&blob[..blob.len() - 1]).err(),
+            Some(FdtError::Truncated)
+        );
         let mut bad = blob.clone();
         bad[0] = 0;
         assert_eq!(Fdt::new(&bad).err(), Some(FdtError::BadMagic));

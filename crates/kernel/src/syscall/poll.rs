@@ -10,7 +10,10 @@ use super::time::{Clock, clock, to_deadline};
 use super::{Caller, SysResult, read_sigset};
 use crate::fs::epoll::Epoll;
 use crate::fs::timerfd::TimerFd;
-use crate::fs::{self, Events, O_CLOEXEC, O_NONBLOCK, O_RDWR, Observer, OpenFile, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, POLLPRI};
+use crate::fs::{
+    self, Events, O_CLOEXEC, O_NONBLOCK, O_RDWR, Observer, OpenFile, POLLERR, POLLHUP, POLLIN,
+    POLLNVAL, POLLOUT, POLLPRI,
+};
 use crate::sched::{self, Thread};
 use crate::signal;
 use crate::uaccess::{self, get_u32, get_u64, put_u32, put_u64};
@@ -29,7 +32,9 @@ impl Timeout {
             Timeout::Millis(ms) if ms < 0 => Ok(None),
             Timeout::Millis(ms) => Ok(Some(now_ns() + ms as u64 * 1_000_000)),
             Timeout::Timespec(0) => Ok(None),
-            Timeout::Timespec(addr) => Ok(Some(now_ns().saturating_add(uaccess::read_timespec(addr)?))),
+            Timeout::Timespec(addr) => {
+                Ok(Some(now_ns().saturating_add(uaccess::read_timespec(addr)?)))
+            }
         }
     }
 }
@@ -58,7 +63,15 @@ enum Watch {
 fn wait_ready(items: &[Watch], deadline: Option<u64>) -> Result<Vec<Events>, Errno> {
     let me = sched::current();
     let observer: Arc<dyn Observer> = Arc::new(Waker(me.clone()));
-    let hubs = || items.iter().filter_map(|w| if let Watch::File(f, _) = w { f.file.hub() } else { None });
+    let hubs = || {
+        items.iter().filter_map(|w| {
+            if let Watch::File(f, _) = w {
+                f.file.hub()
+            } else {
+                None
+            }
+        })
+    };
     for hub in hubs() {
         hub.add(Arc::downgrade(&observer));
     }
@@ -211,12 +224,23 @@ pub fn select(n: usize, read: usize, write: usize, except: usize, timeout: usize
         if sec < 0 || usec < 0 {
             return Err(Errno::EINVAL);
         }
-        Some(now_ns().saturating_add((sec as u64).saturating_mul(1_000_000_000)).saturating_add(usec as u64 * 1000))
+        Some(
+            now_ns()
+                .saturating_add((sec as u64).saturating_mul(1_000_000_000))
+                .saturating_add(usec as u64 * 1000),
+        )
     };
     do_select(n, [read, write, except], deadline)
 }
 
-pub fn pselect(n: usize, read: usize, write: usize, except: usize, timeout: usize, sigmask: usize) -> SysResult {
+pub fn pselect(
+    n: usize,
+    read: usize,
+    write: usize,
+    except: usize,
+    timeout: usize,
+    sigmask: usize,
+) -> SysResult {
     let deadline = Timeout::Timespec(timeout).deadline()?;
     if sigmask != 0 {
         // The sixth argument points at {mask pointer, mask size}.
@@ -233,7 +257,11 @@ pub fn epoll_create(c: &Caller, flags: Result<usize, Errno>) -> SysResult {
     if flags & !O_CLOEXEC != 0 {
         return Err(Errno::EINVAL);
     }
-    c.process.files.install(OpenFile::new(Epoll::new(), O_RDWR), flags & O_CLOEXEC != 0, 0)
+    c.process.files.install(
+        OpenFile::new(Epoll::new(), O_RDWR),
+        flags & O_CLOEXEC != 0,
+        0,
+    )
 }
 
 /// `struct epoll_event` is packed on x86_64 and padded on ARM64.
@@ -244,9 +272,17 @@ const EPOLL_EVENT: usize = 16;
 const EPOLL_DATA: usize = EPOLL_EVENT - 8;
 
 /// Runs `f` on the epoll instance behind `epfd`.
-fn with_epoll<R>(c: &Caller, epfd: usize, f: impl FnOnce(&Epoll) -> Result<R, Errno>) -> Result<R, Errno> {
+fn with_epoll<R>(
+    c: &Caller,
+    epfd: usize,
+    f: impl FnOnce(&Epoll) -> Result<R, Errno>,
+) -> Result<R, Errno> {
     let file = c.process.files.get(epfd)?;
-    f(file.file.as_any().downcast_ref::<Epoll>().ok_or(Errno::EINVAL)?)
+    f(file
+        .file
+        .as_any()
+        .downcast_ref::<Epoll>()
+        .ok_or(Errno::EINVAL)?)
 }
 
 pub fn epoll_ctl(c: &Caller, epfd: usize, op: usize, fd: usize, event: usize) -> SysResult {
@@ -263,7 +299,15 @@ pub fn epoll_ctl(c: &Caller, epfd: usize, op: usize, fd: usize, event: usize) ->
 /// Most events one call returns: bounds the kernel memory a call can use.
 const MAX_EVENTS: usize = 4096;
 
-pub fn epoll_wait(c: &Caller, epfd: usize, events: usize, max: usize, timeout: Timeout, mask: usize, size: usize) -> SysResult {
+pub fn epoll_wait(
+    c: &Caller,
+    epfd: usize,
+    events: usize,
+    max: usize,
+    timeout: Timeout,
+    mask: usize,
+    size: usize,
+) -> SysResult {
     if max as i32 <= 0 {
         return Err(Errno::EINVAL);
     }
@@ -294,13 +338,25 @@ pub fn timerfd_create(c: &Caller, id: usize, flags: usize) -> SysResult {
         _ => return Err(Errno::EINVAL),
     };
     let file = Arc::new(TimerFd::new(realtime));
-    c.process.files.install(OpenFile::new(file, flags & O_NONBLOCK), flags & O_CLOEXEC != 0, 0)
+    c.process.files.install(
+        OpenFile::new(file, flags & O_NONBLOCK),
+        flags & O_CLOEXEC != 0,
+        0,
+    )
 }
 
 /// Runs `f` on the timer behind `fd`.
-fn with_timer<R>(c: &Caller, fd: usize, f: impl FnOnce(&TimerFd) -> Result<R, Errno>) -> Result<R, Errno> {
+fn with_timer<R>(
+    c: &Caller,
+    fd: usize,
+    f: impl FnOnce(&TimerFd) -> Result<R, Errno>,
+) -> Result<R, Errno> {
     let file = c.process.files.get(fd)?;
-    f(file.file.as_any().downcast_ref::<TimerFd>().ok_or(Errno::EINVAL)?)
+    f(file
+        .file
+        .as_any()
+        .downcast_ref::<TimerFd>()
+        .ok_or(Errno::EINVAL)?)
 }
 
 /// Writes `(value, interval)` nanoseconds as a `struct itimerspec`.
@@ -324,7 +380,14 @@ pub fn timerfd_settime(c: &Caller, fd: usize, flags: usize, new: usize, old: usi
         let deadline = if value == 0 {
             None
         } else if flags & TFD_TIMER_ABSTIME != 0 {
-            Some(to_deadline(if timer.realtime { Clock::Realtime } else { Clock::Monotonic }, value)?)
+            Some(to_deadline(
+                if timer.realtime {
+                    Clock::Realtime
+                } else {
+                    Clock::Monotonic
+                },
+                value,
+            )?)
         } else {
             Some(now_ns().saturating_add(value))
         };

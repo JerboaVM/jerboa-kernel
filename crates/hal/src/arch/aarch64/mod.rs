@@ -53,7 +53,11 @@ pub(crate) fn pte_table(pa: u64, _user: bool) -> u64 {
 
 pub(crate) fn pte_leaf(pa: u64, prot: Prot, level: usize) -> u64 {
     let mut e = pa | VALID | AF | if level == 0 { TABLE } else { 0 };
-    e |= if prot.contains(Prot::DEVICE) { ATTR_DEVICE } else { SH_INNER };
+    e |= if prot.contains(Prot::DEVICE) {
+        ATTR_DEVICE
+    } else {
+        SH_INNER
+    };
     if !prot.contains(Prot::WRITE) {
         e |= AP_RO;
     }
@@ -127,7 +131,9 @@ pub(crate) fn activate_kernel_only() {
 /// Removes one page from the TLB of every CPU.
 pub(crate) fn tlb_flush_page(va: usize) {
     // SAFETY: a TLB invalidation has no memory safety effect.
-    unsafe { asm!("tlbi vae1is, {}", "dsb ish", "isb", in(reg) (va >> 12) as u64, options(nostack)) };
+    unsafe {
+        asm!("tlbi vae1is, {}", "dsb ish", "isb", in(reg) (va >> 12) as u64, options(nostack))
+    };
 }
 
 /// Empties the TLB of every CPU.
@@ -139,7 +145,11 @@ pub(crate) fn tlb_flush_all() {
 static RAM: Once<Regions> = Once::new();
 
 pub(crate) fn is_ram(start: u64, end: u64) -> bool {
-    RAM.get().is_some_and(|ram| ram.as_slice().iter().any(|r| start < r.end && r.start < end))
+    RAM.get().is_some_and(|ram| {
+        ram.as_slice()
+            .iter()
+            .any(|r| start < r.end && r.start < end)
+    })
 }
 
 // ------------------------------------------------------------- CPU state
@@ -152,7 +162,9 @@ pub(crate) struct ArchCpu {
 
 impl ArchCpu {
     pub(crate) const fn new() -> Self {
-        Self { mpidr: Cell::new(0) }
+        Self {
+            mpidr: Cell::new(0),
+        }
     }
 }
 
@@ -257,7 +269,10 @@ pub(crate) fn init_time() {
     unsafe { asm!("mrs {}, cntfrq_el0", out(reg) freq, options(nomem, nostack, preserves_flags)) };
     assert!(freq > 0, "CNTFRQ_EL0 is zero");
     TICKS_PER_SEC.store(freq, Ordering::Relaxed);
-    NS_PER_TICK.store(((1_000_000_000u128 << 32) / u128::from(freq)) as u64, Ordering::Relaxed);
+    NS_PER_TICK.store(
+        ((1_000_000_000u128 << 32) / u128::from(freq)) as u64,
+        Ordering::Relaxed,
+    );
     COUNTER_BASE.store(counter(), Ordering::Relaxed);
 }
 
@@ -271,7 +286,8 @@ pub(crate) fn set_timer(deadline_ns: Option<u64>) {
     unsafe {
         match deadline_ns {
             Some(ns) => {
-                let ticks = (u128::from(ns) * u128::from(TICKS_PER_SEC.load(Ordering::Relaxed)) / 1_000_000_000) as u64;
+                let ticks = (u128::from(ns) * u128::from(TICKS_PER_SEC.load(Ordering::Relaxed))
+                    / 1_000_000_000) as u64;
                 let cval = COUNTER_BASE.load(Ordering::Relaxed).wrapping_add(ticks);
                 asm!("msr cntv_cval_el0, {}", "msr cntv_ctl_el0, {}", in(reg) cval, in(reg) 1u64, options(nomem, nostack));
             }
@@ -318,7 +334,10 @@ pub(crate) fn stop_other_cpus() {
 }
 
 pub(crate) fn send_resched_ipi(cpu: usize) {
-    gic::send_sgi(crate::cpu::slot_peek(cpu).arch.mpidr.get(), gic::SGI_RESCHED);
+    gic::send_sgi(
+        crate::cpu::slot_peek(cpu).arch.mpidr.get(),
+        gic::SGI_RESCHED,
+    );
 }
 
 pub(crate) use start::start_secondaries;
@@ -337,7 +356,12 @@ pub(crate) struct UserState {
 
 impl UserState {
     pub(crate) fn new() -> Self {
-        Self { tls: 0, fpcr: 0, fpsr: 0, v: [0; 32] }
+        Self {
+            tls: 0,
+            fpcr: 0,
+            fpsr: 0,
+            v: [0; 32],
+        }
     }
 }
 
@@ -421,7 +445,11 @@ pub(crate) fn fp_read(state: &mut UserState, bytes: &[u8]) {
     state.fpsr = word(0);
     state.fpcr = word(4);
     for (i, v) in state.v.iter_mut().enumerate() {
-        *v = u128::from_le_bytes(bytes[8 + i * 16..24 + i * 16].try_into().expect("sixteen bytes"));
+        *v = u128::from_le_bytes(
+            bytes[8 + i * 16..24 + i * 16]
+                .try_into()
+                .expect("sixteen bytes"),
+        );
     }
 }
 
@@ -458,7 +486,9 @@ pub(crate) fn hardware_random() -> Option<u64> {
     let (value, failed): (u64, u64);
     // SAFETY: the identification register says RNDR (s3_3_c2_c4_0)
     // exists; it sets the Z flag when it has no number to give.
-    unsafe { asm!("mrs {v}, s3_3_c2_c4_0", "cset {f}, eq", v = out(reg) value, f = out(reg) failed, options(nomem, nostack)) };
+    unsafe {
+        asm!("mrs {v}, s3_3_c2_c4_0", "cset {f}, eq", v = out(reg) value, f = out(reg) failed, options(nomem, nostack))
+    };
     (failed == 0).then_some(value)
 }
 

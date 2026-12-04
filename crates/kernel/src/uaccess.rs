@@ -79,7 +79,9 @@ pub fn read_timespec(addr: usize) -> Result<u64, Errno> {
     if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
         return Err(Errno::EINVAL);
     }
-    Ok((sec as u64).saturating_mul(1_000_000_000).saturating_add(nsec as u64))
+    Ok((sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(nsec as u64))
 }
 
 /// Writes `ns` nanoseconds as a `struct timespec`.
@@ -104,7 +106,11 @@ pub fn read_cstr(addr: usize, max: usize) -> Result<Vec<u8>, Errno> {
         match chunk[..n].iter().position(|&b| b == 0) {
             Some(end) => {
                 out.extend_from_slice(&chunk[..end]);
-                return if out.len() > max { Err(Errno::ENAMETOOLONG) } else { Ok(out) };
+                return if out.len() > max {
+                    Err(Errno::ENAMETOOLONG)
+                } else {
+                    Ok(out)
+                };
             }
             None => out.extend_from_slice(&chunk[..n]),
         }
@@ -132,7 +138,13 @@ impl UserIo {
     pub fn buffer(addr: usize, len: usize) -> Self {
         // One call moves less than 2 GiB, as on Linux.
         let len = len.min(0x7fff_f000);
-        Self { pieces: alloc::vec![(addr, len)], index: 0, offset: 0, remaining: len, done: 0 }
+        Self {
+            pieces: alloc::vec![(addr, len)],
+            index: 0,
+            offset: 0,
+            remaining: len,
+            done: 0,
+        }
     }
 
     /// The `count` pieces of the `iovec` array at `iov`.
@@ -145,10 +157,19 @@ impl UserIo {
         for i in 0..count {
             let raw = read::<16>(iov + i * 16)?;
             let (base, len) = (get_u64(&raw, 0) as usize, get_u64(&raw, 8) as usize);
-            total = total.checked_add(len).filter(|t| *t <= isize::MAX as usize).ok_or(Errno::EINVAL)?;
+            total = total
+                .checked_add(len)
+                .filter(|t| *t <= isize::MAX as usize)
+                .ok_or(Errno::EINVAL)?;
             pieces.push((base, len));
         }
-        Ok(Self { pieces, index: 0, offset: 0, remaining: total.min(0x7fff_f000), done: 0 })
+        Ok(Self {
+            pieces,
+            index: 0,
+            offset: 0,
+            remaining: total.min(0x7fff_f000),
+            done: 0,
+        })
     }
 
     /// Bytes not yet transferred.
@@ -161,7 +182,11 @@ impl UserIo {
         self.done
     }
 
-    fn step(&mut self, mut len: usize, mut copy: impl FnMut(usize, usize, usize) -> Result<(), Errno>) -> Result<usize, Errno> {
+    fn step(
+        &mut self,
+        mut len: usize,
+        mut copy: impl FnMut(usize, usize, usize) -> Result<(), Errno>,
+    ) -> Result<usize, Errno> {
         len = len.min(self.remaining);
         let mut moved = 0;
         while moved < len {
@@ -188,6 +213,8 @@ impl UserIo {
 
     /// Fills `buf` from the application. Returns how much there was.
     pub fn take(&mut self, buf: &mut [u8]) -> Result<usize, Errno> {
-        self.step(buf.len(), |addr, at, n| user::copy_in(&mut buf[at..at + n], addr).map_err(|_| Errno::EFAULT))
+        self.step(buf.len(), |addr, at, n| {
+            user::copy_in(&mut buf[at..at + n], addr).map_err(|_| Errno::EFAULT)
+        })
     }
 }

@@ -4,12 +4,19 @@ use jk_core::abi::errno::Errno;
 use jk_hal::time::now_ns;
 
 use super::{Caller, SysResult, read_sigset};
-use crate::signal::{self, AltStack, MINSIGSTKSZ, NSIG, SI_TKILL, SI_USER, SIGKILL, SIGSTOP, SS_DISABLE, SS_ONSTACK, SigAction, SigInfo};
+use crate::signal::{
+    self, AltStack, MINSIGSTKSZ, NSIG, SI_TKILL, SI_USER, SIGKILL, SIGSTOP, SS_DISABLE, SS_ONSTACK,
+    SigAction, SigInfo,
+};
 use crate::uaccess::{self, get_u32, get_u64, put_u32, put_u64};
 
 /// A signal number from the application, checked.
 fn signal_number(sig: usize) -> Result<u8, Errno> {
-    if (1..=NSIG).contains(&sig) { Ok(sig as u8) } else { Err(Errno::EINVAL) }
+    if (1..=NSIG).contains(&sig) {
+        Ok(sig as u8)
+    } else {
+        Err(Errno::EINVAL)
+    }
 }
 
 pub fn sigaction(c: &Caller, sig: usize, act: usize, old: usize, size: usize) -> SysResult {
@@ -51,7 +58,11 @@ pub fn sigprocmask(how: usize, set: usize, old: usize, size: usize) -> SysResult
     if size != 8 {
         return Err(Errno::EINVAL);
     }
-    let new = if set == 0 { None } else { Some(uaccess::read_u64(set)?) };
+    let new = if set == 0 {
+        None
+    } else {
+        Some(uaccess::read_u64(set)?)
+    };
     let before = signal::change_mask(how, new)?;
     if old != 0 {
         uaccess::write_u64(old, before)?;
@@ -81,7 +92,11 @@ pub fn sigtimedwait(set: usize, info: usize, timeout: usize, size: usize) -> Sys
         return Err(Errno::EINVAL);
     }
     let set = uaccess::read_u64(set)?;
-    let deadline = if timeout == 0 { None } else { Some(now_ns().saturating_add(uaccess::read_timespec(timeout)?)) };
+    let deadline = if timeout == 0 {
+        None
+    } else {
+        Some(now_ns().saturating_add(uaccess::read_timespec(timeout)?))
+    };
     let taken = signal::wait_for(set, deadline)?;
     if info != 0 {
         uaccess::write(info, &taken.to_bytes())?;
@@ -108,7 +123,11 @@ pub fn sigaltstack(c: &Caller, new: usize, old: usize) -> SysResult {
             return Err(Errno::EPERM);
         }
         let stack = if flags & SS_DISABLE != 0 {
-            AltStack { sp: 0, size: 0, disabled: true }
+            AltStack {
+                sp: 0,
+                size: 0,
+                disabled: true,
+            }
         } else {
             if flags & !SS_ONSTACK != 0 {
                 return Err(Errno::EINVAL);
@@ -117,7 +136,11 @@ pub fn sigaltstack(c: &Caller, new: usize, old: usize) -> SysResult {
             if size < MINSIGSTKSZ {
                 return Err(Errno::ENOMEM);
             }
-            AltStack { sp: get_u64(&raw, 0) as usize, size, disabled: false }
+            AltStack {
+                sp: get_u64(&raw, 0) as usize,
+                size,
+                disabled: false,
+            }
         };
         c.thread.user.signals.lock().altstack = stack;
     }
@@ -143,7 +166,10 @@ pub fn tgkill(c: &Caller, tgid: Option<usize>, tid: usize, sig: usize) -> SysRes
     if tgid.is_some_and(|g| g != c.process.pid as usize) {
         return Err(Errno::ESRCH);
     }
-    let target = u32::try_from(tid).ok().and_then(|tid| c.process.thread(tid)).ok_or(Errno::ESRCH)?;
+    let target = u32::try_from(tid)
+        .ok()
+        .and_then(|tid| c.process.thread(tid))
+        .ok_or(Errno::ESRCH)?;
     if sig == 0 {
         return Ok(0);
     }

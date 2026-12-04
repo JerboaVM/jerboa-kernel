@@ -48,7 +48,8 @@ const EMERGENCY_STACK: usize = 16 * 1024;
 struct EmergencyStack(UnsafeCell<[u8; EMERGENCY_STACK]>);
 // SAFETY: each stack is used by one CPU, and only after it overflowed its own.
 unsafe impl Sync for EmergencyStack {}
-static EMERGENCY: [EmergencyStack; MAX_CPUS] = [const { EmergencyStack(UnsafeCell::new([0; EMERGENCY_STACK])) }; MAX_CPUS];
+static EMERGENCY: [EmergencyStack; MAX_CPUS] =
+    [const { EmergencyStack(UnsafeCell::new([0; EMERGENCY_STACK])) }; MAX_CPUS];
 
 static BOOT_INFO: Once<BootInfo> = Once::new();
 static UART_MMIO: Once<Mmio> = Once::new();
@@ -56,7 +57,8 @@ static UART_MMIO: Once<Mmio> = Once::new();
 /// Points this CPU at its per-CPU slot and at the exception vectors.
 fn init_cpu_registers(id: usize) {
     let slot = cpu::slot(id);
-    slot.emergency_sp.set(EMERGENCY[id].0.get() as usize + EMERGENCY_STACK);
+    slot.emergency_sp
+        .set(EMERGENCY[id].0.get() as usize + EMERGENCY_STACK);
     // SAFETY: the slot and the vector table are static; these registers
     // belong to the kernel.
     unsafe {
@@ -75,7 +77,9 @@ fn find_fdt(x0: u64) -> Fdt<'static> {
         // SAFETY: the boot tables map the first 512 GiB, so the header can
         // be read; nothing writes to the blob.
         let header = unsafe { core::slice::from_raw_parts(PhysAddr(at).as_ptr::<u8>(), 8) };
-        let Ok(size) = fdt::total_size(header) else { continue };
+        let Ok(size) = fdt::total_size(header) else {
+            continue;
+        };
         if !(40..=2 << 20).contains(&size) {
             continue;
         }
@@ -100,22 +104,33 @@ extern "C" fn jk_hal_start(x0: u64) -> ! {
     let cells = root.child_cells();
 
     let mut ram = Regions::new();
-    for node in root.children().filter(|n| n.prop_str("device_type") == Some("memory")) {
+    for node in root
+        .children()
+        .filter(|n| n.prop_str("device_type") == Some("memory"))
+    {
         for (start, len) in node.reg(cells) {
             ram.add(start, start.saturating_add(len));
         }
     }
-    assert!(!ram.as_slice().is_empty(), "device tree describes no memory");
+    assert!(
+        !ram.as_slice().is_empty(),
+        "device tree describes no memory"
+    );
     RAM.call_once(|| ram);
 
     let chosen = fdt.find("/chosen");
     let cmdline = chosen.and_then(|c| c.prop_str("bootargs")).unwrap_or("");
     let payload = chosen.and_then(|c| {
-        let (start, end) = (c.prop_u64("linux,initrd-start")?, c.prop_u64("linux,initrd-end")?);
+        let (start, end) = (
+            c.prop_u64("linux,initrd-start")?,
+            c.prop_u64("linux,initrd-end")?,
+        );
         (start < end).then_some((PhysAddr(start), (end - start) as usize))
     });
     let payload = payload.or_else(|| boot::payload_from_cmdline(cmdline, &ram));
-    let seed = chosen.and_then(|c| c.prop("rng-seed")).map_or(boot::Seed::empty(), boot::Seed::from_bytes);
+    let seed = chosen
+        .and_then(|c| c.prop("rng-seed"))
+        .map_or(boot::Seed::empty(), boot::Seed::from_bytes);
 
     // Everything that is RAM but already holds something.
     let mut free = ram;
@@ -139,7 +154,9 @@ extern "C" fn jk_hal_start(x0: u64) -> ! {
     }
     let uart_phys = (UART.load(Ordering::Relaxed) - PHYS_OFFSET) as u64;
 
-    if let Some((psci, _)) = fdt.find_compatible("arm,psci-0.2").or_else(|| fdt.find_compatible("arm,psci-1.0"))
+    if let Some((psci, _)) = fdt
+        .find_compatible("arm,psci-0.2")
+        .or_else(|| fdt.find_compatible("arm,psci-1.0"))
         && psci.prop_str("method") == Some("smc")
     {
         super::PSCI_SMC.store(1, Ordering::Relaxed);
@@ -151,7 +168,11 @@ extern "C" fn jk_hal_start(x0: u64) -> ! {
     let mut cpus = 1;
     if let Some(node) = fdt.find("/cpus") {
         let cells = node.child_cells();
-        for id in node.children().filter(|n| n.prop_str("device_type") == Some("cpu")).filter_map(|n| n.reg(cells).next()) {
+        for id in node
+            .children()
+            .filter(|n| n.prop_str("device_type") == Some("cpu"))
+            .filter_map(|n| n.reg(cells).next())
+        {
             if id.0 != boot_mpidr && cpus < MAX_CPUS {
                 cpu::slot(cpus).arch.mpidr.set(id.0);
                 cpus += 1;
@@ -161,7 +182,9 @@ extern "C" fn jk_hal_start(x0: u64) -> ! {
 
     build_page_tables(&ram, uart_phys);
 
-    let (gic_node, cells) = fdt.find_compatible("arm,gic-v3").expect("device tree has no GICv3");
+    let (gic_node, cells) = fdt
+        .find_compatible("arm,gic-v3")
+        .expect("device tree has no GICv3");
     let mut regs = gic_node.reg(cells);
     let (dist, _) = regs.next().expect("GICv3 without a distributor");
     let (redist, redist_len) = regs.next().expect("GICv3 without redistributors");
@@ -173,12 +196,22 @@ extern "C" fn jk_hal_start(x0: u64) -> ! {
 
     // The PL031 real-time clock: its data register counts seconds since
     // the Unix epoch. Read once; time is kept by the counter from here on.
-    let wall_clock = fdt.find_compatible("arm,pl031").and_then(|(rtc, cells)| rtc.reg(cells).next()).map(|(addr, _)| {
-        let rtc = Mmio::map(PhysAddr(addr), 0x1000);
-        u64::from(rtc.read::<u32>(0))
-    });
+    let wall_clock = fdt
+        .find_compatible("arm,pl031")
+        .and_then(|(rtc, cells)| rtc.reg(cells).next())
+        .map(|(addr, _)| {
+            let rtc = Mmio::map(PhysAddr(addr), 0x1000);
+            u64::from(rtc.read::<u32>(0))
+        });
 
-    upcall::jk_main(BOOT_INFO.call_once(|| BootInfo { ram, cmdline, payload, cpus, seed, wall_clock }))
+    upcall::jk_main(BOOT_INFO.call_once(|| BootInfo {
+        ram,
+        cmdline,
+        payload,
+        cpus,
+        seed,
+        wall_clock,
+    }))
 }
 
 /// Replaces the boot tables: RAM in the direct map without execute
@@ -199,15 +232,41 @@ fn build_page_tables(ram: &Regions, uart_phys: u64) {
     let mut direct = *ram;
     direct.remove(image_phys(text), image_phys(rodata_end));
     for r in direct.as_slice() {
-        paging::kernel_map(PHYS_OFFSET + r.start as usize, r.start, r.len() as usize, Prot::READ | Prot::WRITE, true);
+        paging::kernel_map(
+            PHYS_OFFSET + r.start as usize,
+            r.start,
+            r.len() as usize,
+            Prot::READ | Prot::WRITE,
+            true,
+        );
     }
-    paging::kernel_map(text, image_phys(text), text_end - text, Prot::READ | Prot::EXEC, false);
-    paging::kernel_map(rodata, image_phys(rodata), rodata_end - rodata, Prot::READ, false);
-    paging::kernel_map(data, image_phys(data), end - data, Prot::READ | Prot::WRITE, false);
+    paging::kernel_map(
+        text,
+        image_phys(text),
+        text_end - text,
+        Prot::READ | Prot::EXEC,
+        false,
+    );
+    paging::kernel_map(
+        rodata,
+        image_phys(rodata),
+        rodata_end - rodata,
+        Prot::READ,
+        false,
+    );
+    paging::kernel_map(
+        data,
+        image_phys(data),
+        end - data,
+        Prot::READ | Prot::WRITE,
+        false,
+    );
     let uart = UART_MMIO.call_once(|| Mmio::map(PhysAddr(uart_phys), 0x1000));
     // SAFETY: the new tables map everything this code uses (image, stack in
     // the image's data, direct map) at the addresses it already has.
-    unsafe { asm!("msr ttbr1_el1, {}", "isb", "tlbi vmalle1", "dsb nsh", "isb", in(reg) root, options(nostack)) };
+    unsafe {
+        asm!("msr ttbr1_el1, {}", "isb", "tlbi vmalle1", "dsb nsh", "isb", in(reg) root, options(nostack))
+    };
     UART.store(uart.base(), Ordering::Relaxed);
     super::activate_kernel_only();
 }
@@ -235,11 +294,15 @@ pub(crate) fn start_secondaries() {
     // SAFETY: reading addresses the linker wrote, and writing the boot
     // code's variable through the direct map before any secondary reads it.
     let entry = unsafe {
-        PhysAddr(jk_secondary_ttbr1_addr).as_ptr::<u64>().write_volatile(paging::kernel_root());
+        PhysAddr(jk_secondary_ttbr1_addr)
+            .as_ptr::<u64>()
+            .write_volatile(paging::kernel_root());
         jk_secondary_entry_addr
     };
     for id in 1..cpus {
-        let Some(stack_top) = thread::alloc_boot_stack() else { break };
+        let Some(stack_top) = thread::alloc_boot_stack() else {
+            break;
+        };
         let record = Box::leak(Box::new(SecondaryBoot { stack_top, id }));
         let before = cpu::online();
         let mpidr = cpu::slot(id).arch.mpidr.get();

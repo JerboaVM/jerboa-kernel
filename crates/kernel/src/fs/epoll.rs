@@ -71,7 +71,10 @@ fn identity(file: &Arc<OpenFile>) -> usize {
 impl Epoll {
     pub fn new() -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
-            inner: SpinLock::new(Inner { items: BTreeMap::new(), ready: VecDeque::new() }),
+            inner: SpinLock::new(Inner {
+                items: BTreeMap::new(),
+                ready: VecDeque::new(),
+            }),
             hub: PollHub::new(),
             me: me.clone(),
         })
@@ -85,7 +88,12 @@ impl Epoll {
             }
             // The list holds strong references; find this item's. It is
             // gone if the item was removed while the file announced.
-            let Some(strong) = inner.items.get(&item.key).filter(|i| core::ptr::eq(Arc::as_ptr(i), item)).cloned() else {
+            let Some(strong) = inner
+                .items
+                .get(&item.key)
+                .filter(|i| core::ptr::eq(Arc::as_ptr(i), item))
+                .cloned()
+            else {
                 item.queued.store(false, Ordering::Release);
                 return;
             };
@@ -94,10 +102,22 @@ impl Epoll {
         self.hub.notify();
     }
 
-    pub fn ctl(&self, op: usize, fd: usize, file: &Arc<OpenFile>, events: u32, data: u64) -> Result<(), Errno> {
+    pub fn ctl(
+        &self,
+        op: usize,
+        fd: usize,
+        file: &Arc<OpenFile>,
+        events: u32,
+        data: u64,
+    ) -> Result<(), Errno> {
         let key = (fd, identity(file));
         // An instance watching itself would never settle.
-        if file.file.as_any().downcast_ref::<Epoll>().is_some_and(|other| core::ptr::eq(other, self)) {
+        if file
+            .file
+            .as_any()
+            .downcast_ref::<Epoll>()
+            .is_some_and(|other| core::ptr::eq(other, self))
+        {
             return Err(Errno::EINVAL);
         }
         let events = events & !(EPOLLEXCLUSIVE | EPOLLWAKEUP);
@@ -126,7 +146,13 @@ impl Epoll {
                 Ok(())
             }
             EPOLL_CTL_MOD => {
-                let item = self.inner.lock().items.get(&key).cloned().ok_or(Errno::ENOENT)?;
+                let item = self
+                    .inner
+                    .lock()
+                    .items
+                    .get(&key)
+                    .cloned()
+                    .ok_or(Errno::ENOENT)?;
                 *item.interest.lock() = (events, data);
                 self.mark_ready(&item);
                 Ok(())
@@ -157,11 +183,16 @@ impl Epoll {
             if out.len() >= max {
                 break;
             }
-            let Some(item) = self.inner.lock().ready.pop_front() else { break };
+            let Some(item) = self.inner.lock().ready.pop_front() else {
+                break;
+            };
             item.queued.store(false, Ordering::Release);
             let Some(file) = item.file.upgrade() else {
                 // Its last descriptor was closed: forget it.
-                self.inner.lock().items.retain(|_, i| !Arc::ptr_eq(i, &item));
+                self.inner
+                    .lock()
+                    .items
+                    .retain(|_, i| !Arc::ptr_eq(i, &item));
                 continue;
             };
             let (events, data) = *item.interest.lock();
@@ -191,7 +222,10 @@ impl Epoll {
             if !out.is_empty() {
                 return Ok(out);
             }
-            match self.hub.wait(deadline, || !self.inner.lock().ready.is_empty()) {
+            match self
+                .hub
+                .wait(deadline, || !self.inner.lock().ready.is_empty())
+            {
                 Wake::Ready => {}
                 Wake::TimedOut => return Ok(out),
                 Wake::Interrupted => return Err(Errno::EINTR),
@@ -202,7 +236,11 @@ impl Epoll {
 
 impl File for Epoll {
     fn poll(&self) -> Events {
-        if self.inner.lock().ready.is_empty() { 0 } else { POLLIN }
+        if self.inner.lock().ready.is_empty() {
+            0
+        } else {
+            POLLIN
+        }
     }
 
     fn hub(&self) -> Option<&PollHub> {
@@ -210,7 +248,12 @@ impl File for Epoll {
     }
 
     fn stat(&self) -> Stat {
-        Stat { mode: 0o600, nlink: 1, blksize: 4096, ..Stat::default() }
+        Stat {
+            mode: 0o600,
+            nlink: 1,
+            blksize: 4096,
+            ..Stat::default()
+        }
     }
 
     fn as_any(&self) -> &dyn Any {

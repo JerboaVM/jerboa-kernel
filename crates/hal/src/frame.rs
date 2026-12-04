@@ -9,7 +9,10 @@
 use crate::addr::{PAGE_SIZE, PhysAddr};
 
 fn check(pa: PhysAddr, off: usize, len: usize) {
-    assert!(pa.0 as usize % PAGE_SIZE == 0 && off <= PAGE_SIZE && len <= PAGE_SIZE - off, "frame access out of bounds");
+    assert!(
+        pa.0 as usize % PAGE_SIZE == 0 && off <= PAGE_SIZE && len <= PAGE_SIZE - off,
+        "frame access out of bounds"
+    );
 }
 
 /// Fills a frame with zeroes.
@@ -33,7 +36,9 @@ pub fn read(pa: PhysAddr, off: usize, buf: &mut [u8]) {
     check(pa, off, buf.len());
     // SAFETY: the range is inside one frame of the direct map; `buf` is a
     // kernel buffer and cannot overlap a frame the caller reads from.
-    unsafe { core::ptr::copy_nonoverlapping(pa.as_ptr::<u8>().add(off), buf.as_mut_ptr(), buf.len()) };
+    unsafe {
+        core::ptr::copy_nonoverlapping(pa.as_ptr::<u8>().add(off), buf.as_mut_ptr(), buf.len())
+    };
 }
 
 /// Writes `buf` at `off` in the frame.

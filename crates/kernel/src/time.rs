@@ -38,7 +38,9 @@ static REALTIME_AT_BOOT: AtomicU64 = AtomicU64::new(0);
 
 /// Nanoseconds since the Unix epoch (`CLOCK_REALTIME`).
 pub fn realtime_ns() -> u64 {
-    REALTIME_AT_BOOT.load(Ordering::Relaxed).wrapping_add(now_ns())
+    REALTIME_AT_BOOT
+        .load(Ordering::Relaxed)
+        .wrapping_add(now_ns())
 }
 
 /// Sets the wall clock to `ns` since the Unix epoch.
@@ -57,7 +59,10 @@ pub fn next_deadline() -> u64 {
 }
 
 fn publish_next(timers: &BTreeMap<TimerKey, Action>) {
-    NEXT.store(timers.keys().next().map_or(u64::MAX, |k| k.0), Ordering::Release);
+    NEXT.store(
+        timers.keys().next().map_or(u64::MAX, |k| k.0),
+        Ordering::Release,
+    );
 }
 
 fn add(deadline: u64, action: Action) -> TimerKey {
@@ -157,7 +162,12 @@ impl TimerHandler for Shot {
 impl Periodic {
     pub fn new(on_fire: impl Fn(u64) + Send + Sync + 'static) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
-            state: SpinLock::new(PeriodicState { deadline: None, interval: 0, key: None, generation: 0 }),
+            state: SpinLock::new(PeriodicState {
+                deadline: None,
+                interval: 0,
+                key: None,
+                generation: 0,
+            }),
             on_fire: alloc::boxed::Box::new(on_fire),
             me: me.clone(),
         })
@@ -165,7 +175,10 @@ impl Periodic {
 
     fn arm(&self, state: &mut PeriodicState, deadline: u64) {
         state.deadline = Some(deadline);
-        let shot = Arc::new(Shot { timer: self.me.clone(), generation: state.generation });
+        let shot = Arc::new(Shot {
+            timer: self.me.clone(),
+            generation: state.generation,
+        });
         state.key = Some(add_call(deadline, shot));
     }
 
@@ -175,7 +188,9 @@ impl Periodic {
             if state.generation != generation {
                 return;
             }
-            let Some(deadline) = state.deadline else { return };
+            let Some(deadline) = state.deadline else {
+                return;
+            };
             state.key = None;
             if state.interval == 0 {
                 state.deadline = None;
@@ -212,7 +227,12 @@ impl Periodic {
 
     fn remaining(state: &PeriodicState) -> (u64, u64) {
         // An armed timer never reports zero left: zero means disarmed.
-        (state.deadline.map_or(0, |d| d.saturating_sub(now_ns()).max(1)), state.interval)
+        (
+            state
+                .deadline
+                .map_or(0, |d| d.saturating_sub(now_ns()).max(1)),
+            state.interval,
+        )
     }
 
     /// Time until the next expiration and the interval, in nanoseconds;

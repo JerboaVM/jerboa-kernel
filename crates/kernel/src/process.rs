@@ -199,7 +199,9 @@ impl Process {
 /// process ends, and the VM with it: one application per VM.
 pub fn exit_current_thread() -> ! {
     let me = sched::current();
-    let Some(process) = me.process.clone() else { sched::exit_current() };
+    let Some(process) = me.process.clone() else {
+        sched::exit_current()
+    };
     // What `pthread_join` waits for: the kernel clears the thread's
     // identifier and wakes whoever sleeps on it. Pointless once the whole
     // process is going away.
@@ -217,7 +219,9 @@ pub fn exit_current_thread() -> ! {
             futex::wake(&process.space, clear_tid, 1, u32::MAX);
         }
     }
-    process.dead_cpu_ns.fetch_add(me.cpu_time(), Ordering::Relaxed);
+    process
+        .dead_cpu_ns
+        .fetch_add(me.cpu_time(), Ordering::Relaxed);
     let last = {
         let mut threads = process.threads.lock();
         threads.retain(|t| !Arc::ptr_eq(t, &me));

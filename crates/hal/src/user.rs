@@ -43,7 +43,11 @@ pub fn load_u32(addr: usize) -> Result<u32, BadAddress> {
     let mut value = 0;
     // SAFETY: an aligned user word below `USER_END`; faults are fixed up.
     let failed = unsafe { arch::user_load32(addr as *const u32, &mut value) };
-    if failed == 0 { Ok(value) } else { Err(BadAddress) }
+    if failed == 0 {
+        Ok(value)
+    } else {
+        Err(BadAddress)
+    }
 }
 
 /// Stores `new` in the word at user address `addr` if it holds `expected`,
@@ -54,7 +58,11 @@ pub fn compare_exchange_u32(addr: usize, expected: u32, new: u32) -> Result<u32,
     let mut seen = expected;
     // SAFETY: as in `load_u32`.
     let failed = unsafe { arch::user_cas32(addr as *mut u32, &mut seen, new) };
-    if failed == 0 { Ok(seen) } else { Err(BadAddress) }
+    if failed == 0 {
+        Ok(seen)
+    } else {
+        Err(BadAddress)
+    }
 }
 
 /// Copies `src` to user address `dst`.

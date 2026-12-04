@@ -36,12 +36,24 @@ pub struct Writer(Arc<Pipe>);
 
 /// A new pipe: its reading and its writing end.
 pub fn new() -> (Arc<Reader>, Arc<Writer>) {
-    let pipe = Arc::new(Pipe { state: SpinLock::new(State { data: VecDeque::new(), readers: 1, writers: 1 }), hub: PollHub::new() });
+    let pipe = Arc::new(Pipe {
+        state: SpinLock::new(State {
+            data: VecDeque::new(),
+            readers: 1,
+            writers: 1,
+        }),
+        hub: PollHub::new(),
+    });
     (Arc::new(Reader(pipe.clone())), Arc::new(Writer(pipe)))
 }
 
 fn fifo_stat() -> Stat {
-    Stat { mode: S_IFIFO | 0o600, nlink: 1, blksize: 4096, ..Stat::default() }
+    Stat {
+        mode: S_IFIFO | 0o600,
+        nlink: 1,
+        blksize: 4096,
+        ..Stat::default()
+    }
 }
 
 impl File for Reader {
@@ -145,11 +157,19 @@ impl File for Writer {
                     if state.readers == 0 {
                         drop(state);
                         signal::send_thread(&crate::sched::current(), SigInfo::kernel(SIGPIPE));
-                        return if written > 0 { Ok(written) } else { Err(Errno::EPIPE) };
+                        return if written > 0 {
+                            Ok(written)
+                        } else {
+                            Err(Errno::EPIPE)
+                        };
                     }
                     let room = CAPACITY - state.data.len();
                     let want = n - sent;
-                    let take = if atomic && room < want { 0 } else { room.min(want) };
+                    let take = if atomic && room < want {
+                        0
+                    } else {
+                        room.min(want)
+                    };
                     state.data.extend(&bytes[sent..sent + take]);
                     take
                 };
@@ -160,7 +180,11 @@ impl File for Writer {
                     continue;
                 }
                 if nonblock {
-                    return if written > 0 { Ok(written) } else { Err(Errno::EAGAIN) };
+                    return if written > 0 {
+                        Ok(written)
+                    } else {
+                        Err(Errno::EAGAIN)
+                    };
                 }
                 let need = if atomic { n - sent } else { 1 };
                 let wake = pipe.hub.wait(None, || {

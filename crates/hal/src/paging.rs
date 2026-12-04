@@ -71,7 +71,11 @@ unsafe fn table<'a>(pa: u64) -> &'a mut [u64; 512] {
 }
 
 fn alloc_table() -> Option<u64> {
-    let pa = if boot::kernel_owns_memory() { upcall::jk_frame_alloc(0) } else { boot::early_alloc(1) };
+    let pa = if boot::kernel_owns_memory() {
+        upcall::jk_frame_alloc(0)
+    } else {
+        boot::early_alloc(1)
+    };
     pa.map(|p| p.0)
 }
 
@@ -81,7 +85,13 @@ fn alloc_table() -> Option<u64> {
 ///
 /// # Safety
 /// The caller must have exclusive access to the tables under `root`.
-unsafe fn entry<'a>(root: u64, va: usize, level: usize, create: bool, user: bool) -> Option<&'a mut u64> {
+unsafe fn entry<'a>(
+    root: u64,
+    va: usize,
+    level: usize,
+    create: bool,
+    user: bool,
+) -> Option<&'a mut u64> {
     let mut at = root;
     for l in (level + 1..4).rev() {
         // SAFETY: `at` is a table under `root`; exclusivity is the caller's.
@@ -127,11 +137,17 @@ pub(crate) fn kernel_map(va: usize, pa: u64, len: usize, prot: Prot, large: bool
     while va < end {
         let level = (1..=arch::max_leaf_level())
             .rev()
-            .find(|&l| large && va % span(l) == 0 && pa as usize % span(l) == 0 && end - va >= span(l))
+            .find(|&l| {
+                large && va % span(l) == 0 && pa as usize % span(l) == 0 && end - va >= span(l)
+            })
             .unwrap_or(0);
         // SAFETY: the kernel tables are only changed under `KERNEL_LOCK`.
-        let e = unsafe { entry(root, va, level, true, false) }.expect("no memory for kernel page tables");
-        assert!(!arch::pte_present(*e), "kernel address {va:#x} mapped twice");
+        let e = unsafe { entry(root, va, level, true, false) }
+            .expect("no memory for kernel page tables");
+        assert!(
+            !arch::pte_present(*e),
+            "kernel address {va:#x} mapped twice"
+        );
         *e = arch::pte_leaf(pa, prot, level);
         va += span(level);
         pa += span(level) as u64;
@@ -158,11 +174,23 @@ impl Mmio {
     pub fn map(pa: PhysAddr, len: usize) -> Mmio {
         let start = align_down(pa.0 as usize, PAGE_SIZE);
         let size = align_up(pa.0 as usize + len, PAGE_SIZE) - start;
-        assert!(!arch::is_ram(start as u64, (start + size) as u64), "refusing to map RAM as a device");
+        assert!(
+            !arch::is_ram(start as u64, (start + size) as u64),
+            "refusing to map RAM as a device"
+        );
         // A guard page between mappings turns an overrun into a fault.
         let va = MMIO_NEXT.fetch_add(size + PAGE_SIZE, Ordering::Relaxed);
-        kernel_map(va, start as u64, size, Prot::READ | Prot::WRITE | Prot::DEVICE, false);
-        Mmio { base: va + (pa.0 as usize - start), len }
+        kernel_map(
+            va,
+            start as u64,
+            size,
+            Prot::READ | Prot::WRITE | Prot::DEVICE,
+            false,
+        );
+        Mmio {
+            base: va + (pa.0 as usize - start),
+            len,
+        }
     }
 
     /// Virtual address of the first register.
@@ -172,7 +200,10 @@ impl Mmio {
     }
 
     fn at<T>(&self, off: usize) -> *mut T {
-        assert!(off % core::mem::size_of::<T>() == 0 && off + core::mem::size_of::<T>() <= self.len, "MMIO access out of range");
+        assert!(
+            off % core::mem::size_of::<T>() == 0 && off + core::mem::size_of::<T>() <= self.len,
+            "MMIO access out of range"
+        );
         (self.base + off) as *mut T
     }
 
@@ -264,7 +295,11 @@ pub struct PageTable {
 }
 
 fn user_page(va: usize) -> Result<(), MapError> {
-    if va % PAGE_SIZE == 0 && va < USER_END { Ok(()) } else { Err(MapError::BadAddress) }
+    if va % PAGE_SIZE == 0 && va < USER_END {
+        Ok(())
+    } else {
+        Err(MapError::BadAddress)
+    }
 }
 
 impl PageTable {
@@ -317,19 +352,29 @@ impl PageTable {
     /// Unmaps every page in `start..end`, calling `unmapped(va, frame)` for
     /// each one that was mapped, after the TLBs no longer hold it.
     pub fn unmap(&mut self, start: usize, end: usize, mut unmapped: impl FnMut(usize, PhysAddr)) {
-        self.walk(start, end, &mut |e| {
-            let pa = PhysAddr(arch::pte_addr(*e));
-            *e = 0;
-            Some(pa)
-        }, &mut unmapped);
+        self.walk(
+            start,
+            end,
+            &mut |e| {
+                let pa = PhysAddr(arch::pte_addr(*e));
+                *e = 0;
+                Some(pa)
+            },
+            &mut unmapped,
+        );
     }
 
     /// Changes the permissions of every mapped page in `start..end`.
     pub fn protect(&mut self, start: usize, end: usize, prot: Prot) {
-        self.walk(start, end, &mut |e| {
-            *e = arch::pte_leaf(arch::pte_addr(*e), prot | Prot::USER, 0);
-            None
-        }, &mut |_, _| {});
+        self.walk(
+            start,
+            end,
+            &mut |e| {
+                *e = arch::pte_leaf(arch::pte_addr(*e), prot | Prot::USER, 0);
+                None
+            },
+            &mut |_, _| {},
+        );
     }
 
     /// Applies `change` to every present leaf entry in `start..end`, skipping
@@ -343,11 +388,17 @@ impl PageTable {
         change: &mut dyn FnMut(&mut u64) -> Option<PhysAddr>,
         after: &mut dyn FnMut(usize, PhysAddr),
     ) {
-        let (start, end) = (align_down(start, PAGE_SIZE), align_up(end.min(USER_END), PAGE_SIZE));
+        let (start, end) = (
+            align_down(start, PAGE_SIZE),
+            align_up(end.min(USER_END), PAGE_SIZE),
+        );
         if start >= end {
             return;
         }
-        let mut batch = Batch { items: [(0, None); BATCH], len: 0 };
+        let mut batch = Batch {
+            items: [(0, None); BATCH],
+            len: 0,
+        };
         // SAFETY: `&mut self` gives exclusive access to these tables.
         unsafe {
             walk_level(self.root, 3, start, end, &mut |va, e| {
@@ -377,7 +428,13 @@ pub fn activate_kernel_only() {
 ///
 /// # Safety
 /// The caller must have exclusive access to the tables under `table_pa`.
-unsafe fn walk_level(table_pa: u64, level: usize, start: usize, end: usize, f: &mut dyn FnMut(usize, &mut u64)) {
+unsafe fn walk_level(
+    table_pa: u64,
+    level: usize,
+    start: usize,
+    end: usize,
+    f: &mut dyn FnMut(usize, &mut u64),
+) {
     let mut va = start;
     while va < end {
         let next = (align_down(va, span(level)) + span(level)).min(end);

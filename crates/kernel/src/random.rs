@@ -28,7 +28,12 @@ struct PerCpu {
     generation: u64,
 }
 
-static CPUS: [SpinLock<PerCpu>; MAX_CPUS] = [const { SpinLock::new(PerCpu { rng: Rng::new(), generation: 0 }) }; MAX_CPUS];
+static CPUS: [SpinLock<PerCpu>; MAX_CPUS] = [const {
+    SpinLock::new(PerCpu {
+        rng: Rng::new(),
+        generation: 0,
+    })
+}; MAX_CPUS];
 
 /// Mixes entropy into the generator. `bits` is how much of it the caller
 /// vouches for.
@@ -48,7 +53,9 @@ pub fn init(boot: &BootInfo) {
     let mut words = [0u8; 64];
     let mut got = 0;
     for chunk in words.chunks_mut(8) {
-        let Some(value) = cpu::hardware_random() else { break };
+        let Some(value) = cpu::hardware_random() else {
+            break;
+        };
         chunk.copy_from_slice(&value.to_le_bytes());
         got += 8;
     }
@@ -58,7 +65,9 @@ pub fn init(boot: &BootInfo) {
     // Helps against two VMs with the same seed; proves nothing.
     add_entropy(&jk_hal::time::now_ns().to_le_bytes(), 0);
     if !seeded() {
-        crate::klog!("random: the machine gave no entropy (no seed from the VMM, no generator in the CPU): random numbers are predictable until the entropy device is read");
+        crate::klog!(
+            "random: the machine gave no entropy (no seed from the VMM, no generator in the CPU): random numbers are predictable until the entropy device is read"
+        );
     }
 }
 

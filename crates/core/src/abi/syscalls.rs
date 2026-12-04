@@ -251,8 +251,16 @@ mod tests {
     #[test]
     fn every_partial_or_stub_call_says_what_is_missing() {
         for info in TABLE {
-            assert!(info.level == Level::Full || !info.note.is_empty(), "{} needs a note", info.name);
-            assert!(info.x86_64.is_some() || info.aarch64.is_some(), "{} has no number", info.name);
+            assert!(
+                info.level == Level::Full || !info.note.is_empty(),
+                "{} needs a note",
+                info.name
+            );
+            assert!(
+                info.x86_64.is_some() || info.aarch64.is_some(),
+                "{} has no number",
+                info.name
+            );
         }
     }
 }

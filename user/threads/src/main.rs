@@ -46,7 +46,10 @@ fn main() {
     for h in handles {
         h.join().unwrap();
     }
-    check("a mutex under contention loses no update", *counter.lock().unwrap() == THREADS as u64 * ROUNDS);
+    check(
+        "a mutex under contention loses no update",
+        *counter.lock().unwrap() == THREADS as u64 * ROUNDS,
+    );
 
     // Thread-local storage: each thread sees its own copy, and floating
     // point survives being scheduled among the others.
@@ -64,12 +67,24 @@ fn main() {
         })
         .collect();
     let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-    check("thread-local storage is per thread", results.iter().enumerate().all(|(i, r)| r.0 == 7 + i as u64));
-    check("floating point state is per thread", results.iter().all(|r| r.1));
-    check("the main thread's copy is untouched", LOCAL.with(|l| l.get()) == 7);
+    check(
+        "thread-local storage is per thread",
+        results.iter().enumerate().all(|(i, r)| r.0 == 7 + i as u64),
+    );
+    check(
+        "floating point state is per thread",
+        results.iter().all(|r| r.1),
+    );
+    check(
+        "the main thread's copy is untouched",
+        LOCAL.with(|l| l.get()) == 7,
+    );
 
     // A condition variable: producers and consumers.
-    let queue = Arc::new((Mutex::new(std::collections::VecDeque::<u64>::new()), Condvar::new()));
+    let queue = Arc::new((
+        Mutex::new(std::collections::VecDeque::<u64>::new()),
+        Condvar::new(),
+    ));
     let consumed = Arc::new(AtomicU64::new(0));
     let consumers: Vec<_> = (0..4)
         .map(|_| {
@@ -77,7 +92,9 @@ fn main() {
             thread::spawn(move || {
                 loop {
                     let (lock, ready) = &*queue;
-                    let mut items = ready.wait_while(lock.lock().unwrap(), |q| q.is_empty()).unwrap();
+                    let mut items = ready
+                        .wait_while(lock.lock().unwrap(), |q| q.is_empty())
+                        .unwrap();
                     let item = items.pop_front().unwrap();
                     drop(items);
                     if item == 0 {
@@ -99,7 +116,10 @@ fn main() {
     for c in consumers {
         c.join().unwrap();
     }
-    check("a condition variable delivers every item once", consumed.load(Ordering::Relaxed) == 500_500);
+    check(
+        "a condition variable delivers every item once",
+        consumed.load(Ordering::Relaxed) == 500_500,
+    );
 
     // Channels and a barrier.
     let (tx, rx) = mpsc::channel();
@@ -120,8 +140,14 @@ fn main() {
     for v in rx {
         per_sender.entry(v / 1000).or_default().push(v % 1000);
     }
-    check("a barrier releases all eight threads", started.load(Ordering::SeqCst) == 8);
-    check("a channel keeps each sender's order", per_sender.len() == 8 && per_sender.values().all(|v| v.iter().copied().eq(0..100)));
+    check(
+        "a barrier releases all eight threads",
+        started.load(Ordering::SeqCst) == 8,
+    );
+    check(
+        "a channel keeps each sender's order",
+        per_sender.len() == 8 && per_sender.values().all(|v| v.iter().copied().eq(0..100)),
+    );
 
     // Readers and writers.
     let shared = Arc::new(RwLock::new(0u64));
@@ -142,19 +168,34 @@ fn main() {
     for h in handles {
         h.join().unwrap();
     }
-    check("a read-write lock loses no write", *shared.read().unwrap() == 4000);
+    check(
+        "a read-write lock loses no write",
+        *shared.read().unwrap() == 4000,
+    );
 
     // Timed waits.
     let start = Instant::now();
     thread::sleep(Duration::from_millis(50));
     let slept = start.elapsed();
-    check("sleep lasts at least what was asked", slept >= Duration::from_millis(50));
-    check("sleep does not overshoot by much", slept < Duration::from_millis(500));
+    check(
+        "sleep lasts at least what was asked",
+        slept >= Duration::from_millis(50),
+    );
+    check(
+        "sleep does not overshoot by much",
+        slept < Duration::from_millis(500),
+    );
 
     let pair = (Mutex::new(()), Condvar::new());
     let start = Instant::now();
-    let (_guard, timeout) = pair.1.wait_timeout(pair.0.lock().unwrap(), Duration::from_millis(30)).unwrap();
-    check("a timed wait times out", timeout.timed_out() && start.elapsed() >= Duration::from_millis(30));
+    let (_guard, timeout) = pair
+        .1
+        .wait_timeout(pair.0.lock().unwrap(), Duration::from_millis(30))
+        .unwrap();
+    check(
+        "a timed wait times out",
+        timeout.timed_out() && start.elapsed() >= Duration::from_millis(30),
+    );
 
     // Park and unpark across threads.
     let parked = thread::spawn(|| {
@@ -167,7 +208,9 @@ fn main() {
 
     // Many short-lived threads: stacks and identifiers are given back.
     for round in 0..50 {
-        let handles: Vec<_> = (0..8).map(|i| thread::spawn(move || round * 8 + i)).collect();
+        let handles: Vec<_> = (0..8)
+            .map(|i| thread::spawn(move || round * 8 + i))
+            .collect();
         let sum: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
         if sum != (0..8).map(|i| round * 8 + i).sum() {
             check("short-lived threads return their values", false);

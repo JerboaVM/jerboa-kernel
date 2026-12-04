@@ -7,7 +7,10 @@ use jk_core::abi::stat::{S_IFDIR, STAT_MAX, STATX_SIZE, Stat};
 
 use super::{Caller, SysResult};
 use crate::arch;
-use crate::fs::{self, File, O_ACCMODE, O_CLOEXEC, O_NONBLOCK, O_RDWR, O_WRONLY, OpenFile, devices, eventfd, pipe};
+use crate::fs::{
+    self, File, O_ACCMODE, O_CLOEXEC, O_NONBLOCK, O_RDWR, O_WRONLY, OpenFile, devices, eventfd,
+    pipe,
+};
 use crate::uaccess::{self, UserIo};
 
 /// Longest path a call accepts (`PATH_MAX`, including the terminator).
@@ -18,7 +21,10 @@ pub fn read(c: &Caller, fd: usize, buf: usize, len: usize) -> SysResult {
 }
 
 pub fn write(c: &Caller, fd: usize, buf: usize, len: usize) -> SysResult {
-    c.process.files.get(fd)?.write(&mut UserIo::buffer(buf, len))
+    c.process
+        .files
+        .get(fd)?
+        .write(&mut UserIo::buffer(buf, len))
 }
 
 pub fn readv(c: &Caller, fd: usize, iov: usize, count: usize) -> SysResult {
@@ -46,7 +52,11 @@ pub fn close_range(c: &Caller, first: usize, last: usize, flags: usize) -> SysRe
     let last = last.min(fs::MAX_FDS - 1);
     for fd in first..=last {
         // Descriptors that are not open are skipped, not errors.
-        let _ = if flags & CLOSE_RANGE_CLOEXEC != 0 { c.process.files.set_cloexec(fd, true) } else { c.process.files.close(fd) };
+        let _ = if flags & CLOSE_RANGE_CLOEXEC != 0 {
+            c.process.files.set_cloexec(fd, true)
+        } else {
+            c.process.files.close(fd)
+        };
         if fd >= c.process.files.capacity() {
             break;
         }
@@ -72,7 +82,9 @@ pub fn dup3(c: &Caller, old: usize, new: usize, flags: usize) -> SysResult {
     if old == new || flags & !(O_CLOEXEC as usize) != 0 {
         return Err(Errno::EINVAL);
     }
-    c.process.files.replace(old, new, flags & O_CLOEXEC as usize != 0)
+    c.process
+        .files
+        .replace(old, new, flags & O_CLOEXEC as usize != 0)
 }
 
 pub fn fcntl(c: &Caller, fd: usize, cmd: usize, arg: usize) -> SysResult {
@@ -104,7 +116,11 @@ pub fn fcntl(c: &Caller, fd: usize, cmd: usize, arg: usize) -> SysResult {
         F_GETPIPE_SZ | F_SETPIPE_SZ => {
             let file = files.get(fd)?;
             let any = file.file.as_any();
-            if any.is::<pipe::Reader>() || any.is::<pipe::Writer>() { Ok(pipe::CAPACITY) } else { Err(Errno::EBADF) }
+            if any.is::<pipe::Reader>() || any.is::<pipe::Writer>() {
+                Ok(pipe::CAPACITY)
+            } else {
+                Err(Errno::EBADF)
+            }
         }
         _ => {
             files.get(fd)?;
@@ -164,8 +180,15 @@ pub fn eventfd(c: &Caller, initial: usize, flags: usize) -> SysResult {
     if flags & !(O_CLOEXEC | O_NONBLOCK | eventfd::EFD_SEMAPHORE) != 0 {
         return Err(Errno::EINVAL);
     }
-    let file = Arc::new(eventfd::EventFd::new(initial as u32 as u64, flags & eventfd::EFD_SEMAPHORE != 0));
-    c.process.files.install(OpenFile::new(file, (flags & O_NONBLOCK) | O_RDWR), flags & O_CLOEXEC != 0, 0)
+    let file = Arc::new(eventfd::EventFd::new(
+        initial as u32 as u64,
+        flags & eventfd::EFD_SEMAPHORE != 0,
+    ));
+    c.process.files.install(
+        OpenFile::new(file, (flags & O_NONBLOCK) | O_RDWR),
+        flags & O_CLOEXEC != 0,
+        0,
+    )
 }
 
 /// What a path names, before there is a file system.
@@ -186,7 +209,13 @@ fn lookup(path: &[u8]) -> Result<Node, Errno> {
 }
 
 fn directory_stat() -> Stat {
-    Stat { ino: 1, mode: S_IFDIR | 0o755, nlink: 2, blksize: 4096, ..Stat::default() }
+    Stat {
+        ino: 1,
+        mode: S_IFDIR | 0o755,
+        nlink: 2,
+        blksize: 4096,
+        ..Stat::default()
+    }
 }
 
 fn stat_of(node: &Node) -> Stat {
@@ -206,7 +235,11 @@ pub fn open(c: &Caller, path: usize, flags: usize) -> SysResult {
             if flags & fs::O_DIRECTORY != 0 {
                 return Err(Errno::ENOTDIR);
             }
-            c.process.files.install(OpenFile::new(file, flags & (O_ACCMODE | O_NONBLOCK | fs::O_APPEND)), flags & O_CLOEXEC != 0, 0)
+            c.process.files.install(
+                OpenFile::new(file, flags & (O_ACCMODE | O_NONBLOCK | fs::O_APPEND)),
+                flags & O_CLOEXEC != 0,
+                0,
+            )
         }
         // Directories cannot be listed yet.
         Node::Directory if flags & O_ACCMODE != 0 => Err(Errno::EISDIR),

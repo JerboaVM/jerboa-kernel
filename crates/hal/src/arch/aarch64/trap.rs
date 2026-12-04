@@ -22,7 +22,12 @@ impl TrapFrame {
     /// The registers a thread enters user mode with for the first time.
     pub fn new_user(entry: usize, sp: usize) -> Self {
         // PSTATE 0: EL0, interrupts on.
-        Self { x: [0; 31], sp: sp as u64, pc: entry as u64, pstate: 0 }
+        Self {
+            x: [0; 31],
+            sp: sp as u64,
+            pc: entry as u64,
+            pstate: 0,
+        }
     }
 
     /// The system call number.
@@ -113,7 +118,11 @@ const PSTATE_USER: u64 = 0xf000_0000;
 
 impl fmt::Display for TrapFrame {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        writeln!(f, "  pc  {:016x}  sp  {:016x}  pstate {:08x}", self.pc, self.sp, self.pstate)?;
+        writeln!(
+            f,
+            "  pc  {:016x}  sp  {:016x}  pstate {:08x}",
+            self.pc, self.sp, self.pstate
+        )?;
         for (i, pair) in self.x.chunks(4).enumerate() {
             write!(f, " ")?;
             for (j, v) in pair.iter().enumerate() {
@@ -144,7 +153,11 @@ fn syndrome() -> (u64, usize) {
 fn abort_fault(esr: u64, far: usize, exec: bool) -> Fault {
     match esr & 0x3f {
         // Translation, access flag and permission faults, levels 0 to 3.
-        0x04..=0x0f => Fault::Page { addr: far, write: !exec && esr & (1 << 6) != 0, exec },
+        0x04..=0x0f => Fault::Page {
+            addr: far,
+            write: !exec && esr & (1 << 6) != 0,
+            exec,
+        },
         0x21 => Fault::Alignment,
         _ => Fault::Protection,
     }

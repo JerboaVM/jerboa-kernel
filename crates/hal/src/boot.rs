@@ -36,7 +36,10 @@ pub struct Regions {
 
 impl Regions {
     pub(crate) const fn new() -> Self {
-        Self { list: [Region { start: 0, end: 0 }; MAX_REGIONS], len: 0 }
+        Self {
+            list: [Region { start: 0, end: 0 }; MAX_REGIONS],
+            len: 0,
+        }
     }
 
     /// The regions, in the order they were added.
@@ -67,8 +70,14 @@ impl Regions {
                 continue;
             }
             // Keep what is left below and above the hole.
-            self.list[i] = Region { start: r.start, end: start.max(r.start) };
-            let above = Region { start: end.min(r.end), end: r.end };
+            self.list[i] = Region {
+                start: r.start,
+                end: start.max(r.start),
+            };
+            let above = Region {
+                start: end.min(r.end),
+                end: r.end,
+            };
             if !above.is_empty() {
                 if self.list[i].is_empty() {
                     self.list[i] = above;
@@ -89,7 +98,9 @@ impl Regions {
     /// Takes `pages` frames from the start of the first region that has them.
     pub(crate) fn take(&mut self, pages: usize) -> Option<u64> {
         let bytes = (pages * PAGE_SIZE) as u64;
-        let r = self.list[..self.len].iter_mut().find(|r| r.len() >= bytes)?;
+        let r = self.list[..self.len]
+            .iter_mut()
+            .find(|r| r.len() >= bytes)?;
         let at = r.start;
         r.start += bytes;
         Some(at)
@@ -127,7 +138,10 @@ pub struct Seed {
 impl Seed {
     /// No seed.
     pub const fn empty() -> Self {
-        Self { bytes: [0; MAX_SEED], len: 0 }
+        Self {
+            bytes: [0; MAX_SEED],
+            len: 0,
+        }
     }
 
     /// The first `MAX_SEED` bytes of `data`.
@@ -153,11 +167,19 @@ pub(crate) fn payload_from_cmdline(cmdline: &str, ram: &Regions) -> Option<(Phys
         Some(hex) => u64::from_str_radix(hex, 16).ok(),
         None => s.parse().ok(),
     };
-    let spec = cmdline.split_ascii_whitespace().take_while(|w| *w != "--").find_map(|w| w.strip_prefix("payload="))?;
+    let spec = cmdline
+        .split_ascii_whitespace()
+        .take_while(|w| *w != "--")
+        .find_map(|w| w.strip_prefix("payload="))?;
     let (addr, len) = spec.split_once(',')?;
     let (addr, len) = (number(addr)?, number(len)?);
     let end = addr.checked_add(len)?;
-    (len > 0 && ram.as_slice().iter().any(|r| r.start <= addr && end <= r.end)).then_some((PhysAddr(addr), len as usize))
+    (len > 0
+        && ram
+            .as_slice()
+            .iter()
+            .any(|r| r.start <= addr && end <= r.end))
+    .then_some((PhysAddr(addr), len as usize))
 }
 
 /// RAM nobody owns yet. The hardware layer takes its page tables from here
@@ -171,7 +193,10 @@ struct BootMem {
 // only until `taken` is set.
 unsafe impl Sync for BootMem {}
 
-static BOOT_MEM: BootMem = BootMem { free: UnsafeCell::new(Regions::new()), taken: AtomicBool::new(false) };
+static BOOT_MEM: BootMem = BootMem {
+    free: UnsafeCell::new(Regions::new()),
+    taken: AtomicBool::new(false),
+};
 
 /// Sets the free memory. Called once by the architecture's boot code.
 pub(crate) fn set_free(regions: Regions) {

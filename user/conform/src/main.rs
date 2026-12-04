@@ -117,7 +117,8 @@ struct SigAction {
 
 unsafe extern "C" {
     fn syscall(nr: i64, ...) -> i64;
-    fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
+    fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64)
+    -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> i32;
     fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
     fn mremap(addr: *mut c_void, old: usize, new: usize, flags: i32, ...) -> *mut c_void;
@@ -164,7 +165,12 @@ unsafe extern "C" {
     fn epoll_ctl(ep: i32, op: i32, fd: i32, event: *mut [u8; 16]) -> i32;
     fn epoll_wait(ep: i32, events: *mut [u8; 16], max: i32, timeout: i32) -> i32;
     fn timerfd_create(clock: i32, flags: i32) -> i32;
-    fn timerfd_settime(fd: i32, flags: i32, new: *const [TimeSpec; 2], old: *mut [TimeSpec; 2]) -> i32;
+    fn timerfd_settime(
+        fd: i32,
+        flags: i32,
+        new: *const [TimeSpec; 2],
+        old: *mut [TimeSpec; 2],
+    ) -> i32;
     fn poll(fds: *mut c_void, n: u64, timeout: i32) -> i32;
     fn __errno_location() -> *mut i32;
 }
@@ -217,7 +223,11 @@ impl Probe {
     }
     fn writable(&self, addr: *mut u8) -> bool {
         // Keep the byte that is there if the page turns out writable.
-        let keep = if self.readable(addr) { unsafe { addr.read_volatile() } } else { 0 };
+        let keep = if self.readable(addr) {
+            unsafe { addr.read_volatile() }
+        } else {
+            0
+        };
         unsafe { write(self.1, (&keep as *const u8).cast(), 1) };
         let ok = unsafe { read(self.0, addr.cast(), 1) == 1 };
         if !ok {
@@ -231,32 +241,100 @@ impl Probe {
 
 fn memory(probe: &Probe) {
     let p = map(4 * PAGE, RW);
-    check("mmap: anonymous memory starts as zeros", unsafe { std::slice::from_raw_parts(p, 4 * PAGE) }.iter().all(|&b| b == 0));
+    check(
+        "mmap: anonymous memory starts as zeros",
+        unsafe { std::slice::from_raw_parts(p, 4 * PAGE) }
+            .iter()
+            .all(|&b| b == 0),
+    );
     unsafe { p.add(PAGE).write_volatile(0x11) };
-    check("mmap: a length of zero is EINVAL", unsafe { mmap(std::ptr::null_mut(), 0, RW, ANON, -1, 0) } == FAILED && errno() == EINVAL);
-    check("mmap: neither private nor shared is EINVAL", unsafe { mmap(std::ptr::null_mut(), PAGE, RW, MAP_ANON, -1, 0) } == FAILED && errno() == EINVAL);
-    check("mmap: an offset that is not a page multiple is EINVAL", unsafe { mmap(std::ptr::null_mut(), PAGE, RW, ANON, -1, 1) } == FAILED && errno() == EINVAL);
-    check("mmap: a file mapping of a bad descriptor is EBADF", unsafe { mmap(std::ptr::null_mut(), PAGE, RW, MAP_PRIVATE, -1, 0) } == FAILED && errno() == EBADF);
-    check("mmap: a length beyond the address space is ENOMEM", unsafe { mmap(std::ptr::null_mut(), 1 << 60, RW, ANON, -1, 0) } == FAILED && errno() == ENOMEM);
+    check(
+        "mmap: a length of zero is EINVAL",
+        unsafe { mmap(std::ptr::null_mut(), 0, RW, ANON, -1, 0) } == FAILED && errno() == EINVAL,
+    );
+    check(
+        "mmap: neither private nor shared is EINVAL",
+        unsafe { mmap(std::ptr::null_mut(), PAGE, RW, MAP_ANON, -1, 0) } == FAILED
+            && errno() == EINVAL,
+    );
+    check(
+        "mmap: an offset that is not a page multiple is EINVAL",
+        unsafe { mmap(std::ptr::null_mut(), PAGE, RW, ANON, -1, 1) } == FAILED && errno() == EINVAL,
+    );
+    check(
+        "mmap: a file mapping of a bad descriptor is EBADF",
+        unsafe { mmap(std::ptr::null_mut(), PAGE, RW, MAP_PRIVATE, -1, 0) } == FAILED
+            && errno() == EBADF,
+    );
+    check(
+        "mmap: a length beyond the address space is ENOMEM",
+        unsafe { mmap(std::ptr::null_mut(), 1 << 60, RW, ANON, -1, 0) } == FAILED
+            && errno() == ENOMEM,
+    );
     let q = unsafe { mmap(p.cast(), PAGE, RW, ANON | MAP_FIXED_NOREPLACE, -1, 0) };
-    check("mmap: MAP_FIXED_NOREPLACE over a mapping is EEXIST", q == FAILED && errno() == EEXIST);
+    check(
+        "mmap: MAP_FIXED_NOREPLACE over a mapping is EEXIST",
+        q == FAILED && errno() == EEXIST,
+    );
     let q = unsafe { mmap(p.add(PAGE).cast(), PAGE, RW, ANON | MAP_FIXED, -1, 0) };
-    check("mmap: MAP_FIXED replaces what was there with zeros", q == unsafe { p.add(PAGE) }.cast() && unsafe { p.add(PAGE).read_volatile() } == 0);
-    check("mmap: MAP_FIXED at an unaligned address is EINVAL", unsafe { mmap(p.add(1).cast(), PAGE, RW, ANON | MAP_FIXED, -1, 0) } == FAILED && errno() == EINVAL);
+    check(
+        "mmap: MAP_FIXED replaces what was there with zeros",
+        q == unsafe { p.add(PAGE) }.cast() && unsafe { p.add(PAGE).read_volatile() } == 0,
+    );
+    check(
+        "mmap: MAP_FIXED at an unaligned address is EINVAL",
+        unsafe { mmap(p.add(1).cast(), PAGE, RW, ANON | MAP_FIXED, -1, 0) } == FAILED
+            && errno() == EINVAL,
+    );
     let shared = unsafe { mmap(std::ptr::null_mut(), PAGE, RW, MAP_SHARED | MAP_ANON, -1, 0) };
-    check("mmap: shared anonymous memory can be mapped", shared != FAILED);
+    check(
+        "mmap: shared anonymous memory can be mapped",
+        shared != FAILED,
+    );
 
-    check("munmap: an unaligned address is EINVAL", fails(unsafe { munmap(p.add(1).cast(), PAGE) } as i64, EINVAL));
-    check("munmap: a length of zero is EINVAL", fails(unsafe { munmap(p.cast(), 0) } as i64, EINVAL));
-    check("munmap: a hole in the middle splits the mapping", unsafe { munmap(p.add(PAGE).cast(), PAGE) } == 0 && probe.readable(p) && !probe.readable(unsafe { p.add(PAGE) }) && probe.readable(unsafe { p.add(2 * PAGE) }));
-    check("munmap: a range with nothing mapped succeeds", unsafe { munmap(p.add(PAGE).cast(), PAGE) } == 0);
+    check(
+        "munmap: an unaligned address is EINVAL",
+        fails(unsafe { munmap(p.add(1).cast(), PAGE) } as i64, EINVAL),
+    );
+    check(
+        "munmap: a length of zero is EINVAL",
+        fails(unsafe { munmap(p.cast(), 0) } as i64, EINVAL),
+    );
+    check(
+        "munmap: a hole in the middle splits the mapping",
+        unsafe { munmap(p.add(PAGE).cast(), PAGE) } == 0
+            && probe.readable(p)
+            && !probe.readable(unsafe { p.add(PAGE) })
+            && probe.readable(unsafe { p.add(2 * PAGE) }),
+    );
+    check(
+        "munmap: a range with nothing mapped succeeds",
+        unsafe { munmap(p.add(PAGE).cast(), PAGE) } == 0,
+    );
 
-    check("mprotect: read-only memory can be read, not written", unsafe { mprotect(p.cast(), PAGE, PROT_READ) } == 0 && probe.readable(p) && !probe.writable(p));
-    check("mprotect: no access means neither", unsafe { mprotect(p.cast(), PAGE, PROT_NONE) } == 0 && !probe.readable(p));
-    check("mprotect: access comes back with the contents", unsafe { mprotect(p.cast(), PAGE, RW) } == 0 && probe.writable(p));
-    check("mprotect: a range with a hole is ENOMEM", fails(unsafe { mprotect(p.cast(), 3 * PAGE, RW) } as i64, ENOMEM));
+    check(
+        "mprotect: read-only memory can be read, not written",
+        unsafe { mprotect(p.cast(), PAGE, PROT_READ) } == 0
+            && probe.readable(p)
+            && !probe.writable(p),
+    );
+    check(
+        "mprotect: no access means neither",
+        unsafe { mprotect(p.cast(), PAGE, PROT_NONE) } == 0 && !probe.readable(p),
+    );
+    check(
+        "mprotect: access comes back with the contents",
+        unsafe { mprotect(p.cast(), PAGE, RW) } == 0 && probe.writable(p),
+    );
+    check(
+        "mprotect: a range with a hole is ENOMEM",
+        fails(unsafe { mprotect(p.cast(), 3 * PAGE, RW) } as i64, ENOMEM),
+    );
     // The raw call: musl rounds the address before the kernel sees it.
-    check("mprotect: an unaligned address is EINVAL", fails(unsafe { syscall(nr::MPROTECT, p.add(1), PAGE, RW) }, EINVAL));
+    check(
+        "mprotect: an unaligned address is EINVAL",
+        fails(unsafe { syscall(nr::MPROTECT, p.add(1), PAGE, RW) }, EINVAL),
+    );
     unsafe { munmap(p.cast(), 4 * PAGE) };
 
     // mremap.
@@ -265,29 +343,74 @@ fn memory(probe: &Probe) {
         unsafe { p.add(i).write((i % 253) as u8) };
     }
     let q = unsafe { mremap(p.cast(), 2 * PAGE, 8 * PAGE, MREMAP_MAYMOVE) } as *mut u8;
-    let kept = q.cast() != FAILED && (0..2 * PAGE).all(|i| unsafe { q.add(i).read() } == (i % 253) as u8);
-    check("mremap: growing keeps the contents and adds zeros", kept && unsafe { q.add(5 * PAGE).read() } == 0);
+    let kept =
+        q.cast() != FAILED && (0..2 * PAGE).all(|i| unsafe { q.add(i).read() } == (i % 253) as u8);
+    check(
+        "mremap: growing keeps the contents and adds zeros",
+        kept && unsafe { q.add(5 * PAGE).read() } == 0,
+    );
     let r = unsafe { mremap(q.cast(), 8 * PAGE, PAGE, 0) } as *mut u8;
-    check("mremap: shrinking stays in place and frees the tail", r == q && !probe.readable(unsafe { q.add(PAGE) }));
+    check(
+        "mremap: shrinking stays in place and frees the tail",
+        r == q && !probe.readable(unsafe { q.add(PAGE) }),
+    );
     // Something right behind it: growing in place is impossible.
     let wall = unsafe { mmap(q.add(PAGE).cast(), PAGE, RW, ANON | MAP_FIXED, -1, 0) };
-    check("mremap: no room and no permission to move is ENOMEM", wall != FAILED && unsafe { mremap(q.cast(), PAGE, 2 * PAGE, 0) } == FAILED && errno() == ENOMEM);
-    check("mremap: an address that is not mapped is EFAULT", unsafe { mremap((q as usize + 64 * PAGE) as *mut c_void, PAGE, 2 * PAGE, MREMAP_MAYMOVE) } == FAILED && errno() == EFAULT);
+    check(
+        "mremap: no room and no permission to move is ENOMEM",
+        wall != FAILED
+            && unsafe { mremap(q.cast(), PAGE, 2 * PAGE, 0) } == FAILED
+            && errno() == ENOMEM,
+    );
+    check(
+        "mremap: an address that is not mapped is EFAULT",
+        unsafe {
+            mremap(
+                (q as usize + 64 * PAGE) as *mut c_void,
+                PAGE,
+                2 * PAGE,
+                MREMAP_MAYMOVE,
+            )
+        } == FAILED
+            && errno() == EFAULT,
+    );
     unsafe { munmap(q.cast(), 2 * PAGE) };
 
     let p = map(2 * PAGE, RW);
     unsafe { p.write_volatile(9) };
-    check("madvise: MADV_DONTNEED gives the memory back as zeros", unsafe { madvise(p.cast(), 2 * PAGE, MADV_DONTNEED) } == 0 && unsafe { p.read_volatile() } == 0);
-    check("madvise: unknown advice is EINVAL", fails(unsafe { madvise(p.cast(), PAGE, 9999) } as i64, EINVAL));
+    check(
+        "madvise: MADV_DONTNEED gives the memory back as zeros",
+        unsafe { madvise(p.cast(), 2 * PAGE, MADV_DONTNEED) } == 0
+            && unsafe { p.read_volatile() } == 0,
+    );
+    check(
+        "madvise: unknown advice is EINVAL",
+        fails(unsafe { madvise(p.cast(), PAGE, 9999) } as i64, EINVAL),
+    );
     unsafe { munmap(p.cast(), 2 * PAGE) };
-    check("madvise: memory that is not mapped is ENOMEM", fails(unsafe { madvise(p.cast(), PAGE, MADV_DONTNEED) } as i64, ENOMEM));
+    check(
+        "madvise: memory that is not mapped is ENOMEM",
+        fails(
+            unsafe { madvise(p.cast(), PAGE, MADV_DONTNEED) } as i64,
+            ENOMEM,
+        ),
+    );
 
     // The raw call: musl's sbrk refuses to move the break.
     let brk = |to: usize| unsafe { syscall(nr::BRK, to) } as usize;
     let top = brk(0);
-    check("brk: the heap grows where it ended", brk(top + 3 * PAGE) == top + 3 * PAGE && probe.writable((top + 2 * PAGE) as *mut u8));
-    check("brk: and shrinks again", brk(top) == top && !probe.readable((top + 2 * PAGE) as *const u8));
-    check("brk: an address it cannot reach leaves it where it was", brk(1 << 60) == top && brk(PAGE) == top);
+    check(
+        "brk: the heap grows where it ended",
+        brk(top + 3 * PAGE) == top + 3 * PAGE && probe.writable((top + 2 * PAGE) as *mut u8),
+    );
+    check(
+        "brk: and shrinks again",
+        brk(top) == top && !probe.readable((top + 2 * PAGE) as *const u8),
+    );
+    check(
+        "brk: an address it cannot reach leaves it where it was",
+        brk(1 << 60) == top && brk(PAGE) == top,
+    );
 }
 
 fn descriptors(probe: &Probe) {
@@ -296,87 +419,253 @@ fn descriptors(probe: &Probe) {
     let b = unsafe { dup(r) };
     unsafe { close(a) };
     let c = unsafe { dup(r) };
-    check("dup: takes the lowest free descriptor", a > 2 && b == a + 1 && c == a);
-    check("dup: a bad descriptor is EBADF", fails(unsafe { dup(999) } as i64, EBADF));
+    check(
+        "dup: takes the lowest free descriptor",
+        a > 2 && b == a + 1 && c == a,
+    );
+    check(
+        "dup: a bad descriptor is EBADF",
+        fails(unsafe { dup(999) } as i64, EBADF),
+    );
     check("dup2: onto itself returns it", unsafe { dup2(r, r) } == r);
-    check("dup2: from a bad descriptor is EBADF", fails(unsafe { dup2(999, c) } as i64, EBADF));
-    check("dup2: replaces an open descriptor", unsafe { dup2(w, c) } == c && unsafe { write(c, b"x".as_ptr().cast(), 1) } == 1);
+    check(
+        "dup2: from a bad descriptor is EBADF",
+        fails(unsafe { dup2(999, c) } as i64, EBADF),
+    );
+    check(
+        "dup2: replaces an open descriptor",
+        unsafe { dup2(w, c) } == c && unsafe { write(c, b"x".as_ptr().cast(), 1) } == 1,
+    );
     let mut byte = 0u8;
     unsafe { read(r, (&mut byte as *mut u8).cast(), 1) };
-    check("dup3: onto itself is EINVAL", fails(unsafe { dup3(r, r, 0) } as i64, EINVAL));
-    check("dup3: unknown flags are EINVAL", fails(unsafe { dup3(r, c, 1) } as i64, EINVAL));
-    check("dup3: O_CLOEXEC marks the copy only", unsafe { dup3(r, c, O_CLOEXEC) } == c && unsafe { fcntl(c, F_GETFD) } == FD_CLOEXEC && unsafe { fcntl(r, F_GETFD) } == 0);
-    check("fcntl: F_SETFD clears the mark", unsafe { fcntl(c, F_SETFD, 0) } == 0 && unsafe { fcntl(c, F_GETFD) } == 0);
+    check(
+        "dup3: onto itself is EINVAL",
+        fails(unsafe { dup3(r, r, 0) } as i64, EINVAL),
+    );
+    check(
+        "dup3: unknown flags are EINVAL",
+        fails(unsafe { dup3(r, c, 1) } as i64, EINVAL),
+    );
+    check(
+        "dup3: O_CLOEXEC marks the copy only",
+        unsafe { dup3(r, c, O_CLOEXEC) } == c
+            && unsafe { fcntl(c, F_GETFD) } == FD_CLOEXEC
+            && unsafe { fcntl(r, F_GETFD) } == 0,
+    );
+    check(
+        "fcntl: F_SETFD clears the mark",
+        unsafe { fcntl(c, F_SETFD, 0) } == 0 && unsafe { fcntl(c, F_GETFD) } == 0,
+    );
     let d = unsafe { fcntl(r, F_DUPFD, 100) };
     let e = unsafe { fcntl(r, F_DUPFD_CLOEXEC, 100) };
-    check("fcntl: F_DUPFD starts at the number given", d == 100 && e == 101 && unsafe { fcntl(e, F_GETFD) } == FD_CLOEXEC);
-    check("fcntl: F_GETFL reports the access mode", unsafe { fcntl(r, F_GETFL) } & 3 == 0 && unsafe { fcntl(w, F_GETFL) } & 3 == O_WRONLY);
+    check(
+        "fcntl: F_DUPFD starts at the number given",
+        d == 100 && e == 101 && unsafe { fcntl(e, F_GETFD) } == FD_CLOEXEC,
+    );
+    check(
+        "fcntl: F_GETFL reports the access mode",
+        unsafe { fcntl(r, F_GETFL) } & 3 == 0 && unsafe { fcntl(w, F_GETFL) } & 3 == O_WRONLY,
+    );
     unsafe { fcntl(d, F_SETFL, O_NONBLOCK) };
-    check("fcntl: status flags are shared by duplicates", unsafe { fcntl(r, F_GETFL) } & O_NONBLOCK != 0 && fails(unsafe { read(r, (&mut byte as *mut u8).cast(), 1) } as i64, EAGAIN));
+    check(
+        "fcntl: status flags are shared by duplicates",
+        unsafe { fcntl(r, F_GETFL) } & O_NONBLOCK != 0
+            && fails(
+                unsafe { read(r, (&mut byte as *mut u8).cast(), 1) } as i64,
+                EAGAIN,
+            ),
+    );
     unsafe { fcntl(d, F_SETFL, 0) };
-    check("fcntl: an unknown command is EINVAL", fails(unsafe { fcntl(r, 9999) } as i64, EINVAL));
-    check("fcntl: a bad descriptor is EBADF", fails(unsafe { fcntl(999, F_GETFD) } as i64, EBADF));
-    check("close_range: closes every descriptor in the range", unsafe { syscall(NR_CLOSE_RANGE, 100u32, 101u32, 0u32) } == 0 && fails(unsafe { fcntl(d, F_GETFD) } as i64, EBADF) && fails(unsafe { fcntl(e, F_GETFD) } as i64, EBADF));
-    check("close_range: first above last is EINVAL", fails(unsafe { syscall(NR_CLOSE_RANGE, 5u32, 4u32, 0u32) }, EINVAL));
-    check("close: twice is EBADF", unsafe { close(b) } == 0 && fails(unsafe { close(b) } as i64, EBADF));
+    check(
+        "fcntl: an unknown command is EINVAL",
+        fails(unsafe { fcntl(r, 9999) } as i64, EINVAL),
+    );
+    check(
+        "fcntl: a bad descriptor is EBADF",
+        fails(unsafe { fcntl(999, F_GETFD) } as i64, EBADF),
+    );
+    check(
+        "close_range: closes every descriptor in the range",
+        unsafe { syscall(NR_CLOSE_RANGE, 100u32, 101u32, 0u32) } == 0
+            && fails(unsafe { fcntl(d, F_GETFD) } as i64, EBADF)
+            && fails(unsafe { fcntl(e, F_GETFD) } as i64, EBADF),
+    );
+    check(
+        "close_range: first above last is EINVAL",
+        fails(unsafe { syscall(NR_CLOSE_RANGE, 5u32, 4u32, 0u32) }, EINVAL),
+    );
+    check(
+        "close: twice is EBADF",
+        unsafe { close(b) } == 0 && fails(unsafe { close(b) } as i64, EBADF),
+    );
     unsafe { close(c) };
 
-    check("read: from the writing end is EBADF", fails(unsafe { read(w, (&mut byte as *mut u8).cast(), 1) } as i64, EBADF));
-    check("write: to the reading end is EBADF", fails(unsafe { write(r, b"x".as_ptr().cast(), 1) } as i64, EBADF));
-    check("write: nothing is written from a bad address", fails(unsafe { write(w, 8 as *const c_void, 1) } as i64, EFAULT));
-    check("write: a length of zero writes nothing", unsafe { write(w, b"".as_ptr().cast(), 0) } == 0);
+    check(
+        "read: from the writing end is EBADF",
+        fails(
+            unsafe { read(w, (&mut byte as *mut u8).cast(), 1) } as i64,
+            EBADF,
+        ),
+    );
+    check(
+        "write: to the reading end is EBADF",
+        fails(unsafe { write(r, b"x".as_ptr().cast(), 1) } as i64, EBADF),
+    );
+    check(
+        "write: nothing is written from a bad address",
+        fails(unsafe { write(w, 8 as *const c_void, 1) } as i64, EFAULT),
+    );
+    check(
+        "write: a length of zero writes nothing",
+        unsafe { write(w, b"".as_ptr().cast(), 0) } == 0,
+    );
     unsafe { write(w, b"abcdef".as_ptr().cast(), 6) };
-    check("read: into a bad address is EFAULT", fails(unsafe { read(r, 8 as *mut c_void, 6) } as i64, EFAULT));
+    check(
+        "read: into a bad address is EFAULT",
+        fails(unsafe { read(r, 8 as *mut c_void, 6) } as i64, EFAULT),
+    );
     let (mut x, mut y) = ([0u8; 2], [0u8; 8]);
-    let iov = [IoVec { base: x.as_mut_ptr().cast(), len: 2 }, IoVec { base: y.as_mut_ptr().cast(), len: 8 }];
+    let iov = [
+        IoVec {
+            base: x.as_mut_ptr().cast(),
+            len: 2,
+        },
+        IoVec {
+            base: y.as_mut_ptr().cast(),
+            len: 8,
+        },
+    ];
     // The failed read must have left the bytes in the pipe. Without
     // blocking, so that a kernel that lost them fails instead of hanging.
     unsafe { fcntl(r, F_SETFL, O_NONBLOCK) };
     let n = unsafe { readv(r, iov.as_ptr(), 2) };
     unsafe { fcntl(r, F_SETFL, 0) };
     check("read: a failed read leaves the data in the pipe", n == 6);
-    check("readv: fills the buffers in order", &x == b"ab" && &y[..4] == b"cdef");
-    let out = [IoVec { base: x.as_mut_ptr().cast(), len: 2 }, IoVec { base: std::ptr::null_mut(), len: 0 }, IoVec { base: y.as_mut_ptr().cast(), len: 4 }];
+    check(
+        "readv: fills the buffers in order",
+        &x == b"ab" && &y[..4] == b"cdef",
+    );
+    let out = [
+        IoVec {
+            base: x.as_mut_ptr().cast(),
+            len: 2,
+        },
+        IoVec {
+            base: std::ptr::null_mut(),
+            len: 0,
+        },
+        IoVec {
+            base: y.as_mut_ptr().cast(),
+            len: 4,
+        },
+    ];
     let mut back = [0u8; 8];
-    check("writev: gathers the buffers", unsafe { writev(w, out.as_ptr(), 3) } == 6 && unsafe { read(r, back.as_mut_ptr().cast(), 8) } == 6 && &back[..6] == b"abcdef");
-    check("writev: more than 1024 buffers is EINVAL", fails(unsafe { writev(w, out.as_ptr(), 1025) } as i64, EINVAL));
-    check("writev: a negative count is EINVAL", fails(unsafe { writev(w, out.as_ptr(), -1) } as i64, EINVAL));
-    check("lseek: a pipe has no position", fails(unsafe { lseek(r, 0, 0) }, ESPIPE));
-    check("ioctl: a pipe is not a terminal", fails(unsafe { ioctl(r, 0x5413, back.as_mut_ptr()) } as i64, ENOTTY));
+    check(
+        "writev: gathers the buffers",
+        unsafe { writev(w, out.as_ptr(), 3) } == 6
+            && unsafe { read(r, back.as_mut_ptr().cast(), 8) } == 6
+            && &back[..6] == b"abcdef",
+    );
+    check(
+        "writev: more than 1024 buffers is EINVAL",
+        fails(unsafe { writev(w, out.as_ptr(), 1025) } as i64, EINVAL),
+    );
+    check(
+        "writev: a negative count is EINVAL",
+        fails(unsafe { writev(w, out.as_ptr(), -1) } as i64, EINVAL),
+    );
+    check(
+        "lseek: a pipe has no position",
+        fails(unsafe { lseek(r, 0, 0) }, ESPIPE),
+    );
+    check(
+        "ioctl: a pipe is not a terminal",
+        fails(
+            unsafe { ioctl(r, 0x5413, back.as_mut_ptr()) } as i64,
+            ENOTTY,
+        ),
+    );
     let mut st = [0u64; 32];
     // st_mode is the 32-bit word at byte 24 on x86_64 and at byte 16 on ARM64.
-    let mode = |st: &[u64; 32]| if cfg!(target_arch = "x86_64") { st[3] as u32 } else { st[2] as u32 };
-    check("fstat: a pipe is a FIFO", unsafe { fstat(r, &mut st) } == 0 && mode(&st) & S_IFMT == S_IFIFO);
-    check("fstat: standard output is a character device", unsafe { fstat(1, &mut st) } == 0 && mode(&st) & S_IFMT == S_IFCHR);
-    check("fstat: a bad descriptor is EBADF", fails(unsafe { fstat(999, &mut st) } as i64, EBADF));
+    let mode = |st: &[u64; 32]| {
+        if cfg!(target_arch = "x86_64") {
+            st[3] as u32
+        } else {
+            st[2] as u32
+        }
+    };
+    check(
+        "fstat: a pipe is a FIFO",
+        unsafe { fstat(r, &mut st) } == 0 && mode(&st) & S_IFMT == S_IFIFO,
+    );
+    check(
+        "fstat: standard output is a character device",
+        unsafe { fstat(1, &mut st) } == 0 && mode(&st) & S_IFMT == S_IFCHR,
+    );
+    check(
+        "fstat: a bad descriptor is EBADF",
+        fails(unsafe { fstat(999, &mut st) } as i64, EBADF),
+    );
     let mut fds = [0i32; 2];
-    check("pipe2: unknown flags are EINVAL", fails(unsafe { pipe2(fds.as_mut_ptr(), 1) } as i64, EINVAL));
-    check("pipe2: a bad address is EFAULT", fails(unsafe { pipe2(8 as *mut i32, 0) } as i64, EFAULT));
+    check(
+        "pipe2: unknown flags are EINVAL",
+        fails(unsafe { pipe2(fds.as_mut_ptr(), 1) } as i64, EINVAL),
+    );
+    check(
+        "pipe2: a bad address is EFAULT",
+        fails(unsafe { pipe2(8 as *mut i32, 0) } as i64, EFAULT),
+    );
 
     let null = unsafe { open(c"/dev/null".as_ptr(), O_RDWR) };
-    check("/dev/null: swallows writes and reads as empty", null >= 0 && unsafe { write(null, b"abc".as_ptr().cast(), 3) } == 3 && unsafe { read(null, back.as_mut_ptr().cast(), 8) } == 0);
+    check(
+        "/dev/null: swallows writes and reads as empty",
+        null >= 0
+            && unsafe { write(null, b"abc".as_ptr().cast(), 3) } == 3
+            && unsafe { read(null, back.as_mut_ptr().cast(), 8) } == 0,
+    );
     let zero = unsafe { open(c"/dev/zero".as_ptr(), 0) };
     back = [7; 8];
-    check("/dev/zero: reads as zeros", zero >= 0 && unsafe { read(zero, back.as_mut_ptr().cast(), 8) } == 8 && back == [0; 8]);
+    check(
+        "/dev/zero: reads as zeros",
+        zero >= 0 && unsafe { read(zero, back.as_mut_ptr().cast(), 8) } == 8 && back == [0; 8],
+    );
     let random = unsafe { open(c"/dev/urandom".as_ptr(), 0) };
     let mut big = [0u8; 64];
-    check("/dev/urandom: reads as something else", random >= 0 && unsafe { read(random, big.as_mut_ptr().cast(), 64) } == 64 && big.iter().any(|&b| b != 0));
-    check("open: a file that does not exist is ENOENT", fails(unsafe { open(c"/no/such/file".as_ptr(), 0) } as i64, ENOENT));
-    check("open: a bad path address is EFAULT", fails(unsafe { open(8 as *const c_char, 0) } as i64, EFAULT));
+    check(
+        "/dev/urandom: reads as something else",
+        random >= 0
+            && unsafe { read(random, big.as_mut_ptr().cast(), 64) } == 64
+            && big.iter().any(|&b| b != 0),
+    );
+    check(
+        "open: a file that does not exist is ENOENT",
+        fails(unsafe { open(c"/no/such/file".as_ptr(), 0) } as i64, ENOENT),
+    );
+    check(
+        "open: a bad path address is EFAULT",
+        fails(unsafe { open(8 as *const c_char, 0) } as i64, EFAULT),
+    );
     unsafe {
         close(null);
         close(zero);
         close(random);
     }
     let mut cwd = [0u8; 64];
-    check("getcwd: a directory that starts at the root", !unsafe { getcwd(cwd.as_mut_ptr(), 64) }.is_null() && cwd[0] == b'/');
+    check(
+        "getcwd: a directory that starts at the root",
+        !unsafe { getcwd(cwd.as_mut_ptr(), 64) }.is_null() && cwd[0] == b'/',
+    );
     let old = unsafe { umask(0o027) };
-    check("umask: returns the mask it replaces", unsafe { umask(old) } == 0o027);
+    check(
+        "umask: returns the mask it replaces",
+        unsafe { umask(old) } == 0o027,
+    );
 }
 
 fn now(clock: i32) -> Option<u64> {
     let mut ts = TimeSpec::default();
-    (unsafe { clock_gettime(clock, &mut ts) } == 0).then_some(ts.sec as u64 * 1_000_000_000 + ts.nsec as u64)
+    (unsafe { clock_gettime(clock, &mut ts) } == 0)
+        .then_some(ts.sec as u64 * 1_000_000_000 + ts.nsec as u64)
 }
 
 fn time() {
@@ -388,156 +677,487 @@ fn time() {
         monotonic &= t >= last;
         last = t;
     }
-    check("clock_gettime: the monotonic clock never goes back", monotonic && last > a);
+    check(
+        "clock_gettime: the monotonic clock never goes back",
+        monotonic && last > a,
+    );
     // 2024-01-01: a wall clock that works is later than that.
-    check("clock_gettime: the wall clock knows the date", now(0).is_some_and(|t| t / 1_000_000_000 > 1_704_067_200));
+    check(
+        "clock_gettime: the wall clock knows the date",
+        now(0).is_some_and(|t| t / 1_000_000_000 > 1_704_067_200),
+    );
     let mut tv = [0i64; 2];
     let wall = now(0).unwrap_or(0) / 1_000_000_000;
-    check("gettimeofday: agrees with the wall clock", unsafe { gettimeofday(&mut tv, std::ptr::null_mut()) } == 0 && (tv[0] as u64).abs_diff(wall) <= 1);
-    check("clock_gettime: the boot clock runs", now(7).is_some_and(|t| t > 0));
-    check("clock_gettime: an unknown clock is EINVAL", fails(unsafe { clock_gettime(999, &mut TimeSpec::default()) } as i64, EINVAL));
+    check(
+        "gettimeofday: agrees with the wall clock",
+        unsafe { gettimeofday(&mut tv, std::ptr::null_mut()) } == 0
+            && (tv[0] as u64).abs_diff(wall) <= 1,
+    );
+    check(
+        "clock_gettime: the boot clock runs",
+        now(7).is_some_and(|t| t > 0),
+    );
+    check(
+        "clock_gettime: an unknown clock is EINVAL",
+        fails(
+            unsafe { clock_gettime(999, &mut TimeSpec::default()) } as i64,
+            EINVAL,
+        ),
+    );
     let mut res = TimeSpec::default();
-    check("clock_getres: nanosecond resolution", unsafe { clock_getres(1, &mut res) } == 0 && res.sec == 0 && res.nsec == 1);
+    check(
+        "clock_getres: nanosecond resolution",
+        unsafe { clock_getres(1, &mut res) } == 0 && res.sec == 0 && res.nsec == 1,
+    );
     let (p0, t0) = (now(2).unwrap_or(0), now(3).unwrap_or(0));
     let started = now(1).unwrap_or(0);
     while now(1).unwrap_or(u64::MAX) < started + 20_000_000 {
         std::hint::spin_loop();
     }
     let (p1, t1) = (now(2).unwrap_or(0), now(3).unwrap_or(0));
-    check("clock_gettime: CPU time advances while the thread computes", p1 - p0 >= 15_000_000 && t1 - t0 >= 15_000_000 && t1 - t0 <= 40_000_000);
+    check(
+        "clock_gettime: CPU time advances while the thread computes",
+        p1 - p0 >= 15_000_000 && t1 - t0 >= 15_000_000 && t1 - t0 <= 40_000_000,
+    );
     let started = now(1).unwrap_or(0);
-    unsafe { nanosleep(&TimeSpec { sec: 0, nsec: 20_000_000 }, std::ptr::null_mut()) };
+    unsafe {
+        nanosleep(
+            &TimeSpec {
+                sec: 0,
+                nsec: 20_000_000,
+            },
+            std::ptr::null_mut(),
+        )
+    };
     let slept = now(1).unwrap_or(0) - started;
     let t2 = now(3).unwrap_or(0);
-    check("nanosleep: sleeps at least as long as asked", (20_000_000..500_000_000).contains(&slept));
-    check("clock_gettime: CPU time stands still while it sleeps", t2 - t1 < 5_000_000);
-    check("nanosleep: a billion nanoseconds is EINVAL", fails(unsafe { nanosleep(&TimeSpec { sec: 0, nsec: 1_000_000_000 }, std::ptr::null_mut()) } as i64, EINVAL));
-    check("nanosleep: a negative time is EINVAL", fails(unsafe { nanosleep(&TimeSpec { sec: -1, nsec: 0 }, std::ptr::null_mut()) } as i64, EINVAL));
+    check(
+        "nanosleep: sleeps at least as long as asked",
+        (20_000_000..500_000_000).contains(&slept),
+    );
+    check(
+        "clock_gettime: CPU time stands still while it sleeps",
+        t2 - t1 < 5_000_000,
+    );
+    check(
+        "nanosleep: a billion nanoseconds is EINVAL",
+        fails(
+            unsafe {
+                nanosleep(
+                    &TimeSpec {
+                        sec: 0,
+                        nsec: 1_000_000_000,
+                    },
+                    std::ptr::null_mut(),
+                )
+            } as i64,
+            EINVAL,
+        ),
+    );
+    check(
+        "nanosleep: a negative time is EINVAL",
+        fails(
+            unsafe { nanosleep(&TimeSpec { sec: -1, nsec: 0 }, std::ptr::null_mut()) } as i64,
+            EINVAL,
+        ),
+    );
     // clock_nanosleep returns the error instead of setting errno.
     let past = TimeSpec { sec: 0, nsec: 1 };
     let started = now(1).unwrap_or(0);
-    check("clock_nanosleep: an absolute time in the past returns at once", unsafe { clock_nanosleep(1, 1, &past, std::ptr::null_mut()) } == 0 && now(1).unwrap_or(0) - started < 10_000_000);
+    check(
+        "clock_nanosleep: an absolute time in the past returns at once",
+        unsafe { clock_nanosleep(1, 1, &past, std::ptr::null_mut()) } == 0
+            && now(1).unwrap_or(0) - started < 10_000_000,
+    );
     let target = now(1).unwrap_or(0) + 20_000_000;
-    let abs = TimeSpec { sec: (target / 1_000_000_000) as i64, nsec: (target % 1_000_000_000) as i64 };
-    check("clock_nanosleep: an absolute time is waited for", unsafe { clock_nanosleep(1, 1, &abs, std::ptr::null_mut()) } == 0 && now(1).unwrap_or(0) >= target);
-    check("clock_nanosleep: an unknown clock is EINVAL", unsafe { clock_nanosleep(999, 0, &past, std::ptr::null_mut()) } == EINVAL);
+    let abs = TimeSpec {
+        sec: (target / 1_000_000_000) as i64,
+        nsec: (target % 1_000_000_000) as i64,
+    };
+    check(
+        "clock_nanosleep: an absolute time is waited for",
+        unsafe { clock_nanosleep(1, 1, &abs, std::ptr::null_mut()) } == 0
+            && now(1).unwrap_or(0) >= target,
+    );
+    check(
+        "clock_nanosleep: an unknown clock is EINVAL",
+        unsafe { clock_nanosleep(999, 0, &past, std::ptr::null_mut()) } == EINVAL,
+    );
 }
 
 fn process() {
     let pid = unsafe { getpid() };
     let tid = unsafe { syscall(nr::GETTID) };
-    check("getpid: the main thread's id is the process's", pid > 0 && tid == pid as i64);
-    check("getppid: there is no parent to speak of", unsafe { getppid() } >= 0);
-    check("getuid: the application is root in its VM", unsafe { getuid() } == 0 && unsafe { geteuid() } == 0 && unsafe { getgid() } == 0);
+    check(
+        "getpid: the main thread's id is the process's",
+        pid > 0 && tid == pid as i64,
+    );
+    check(
+        "getppid: there is no parent to speak of",
+        unsafe { getppid() } >= 0,
+    );
+    check(
+        "getuid: the application is root in its VM",
+        unsafe { getuid() } == 0 && unsafe { geteuid() } == 0 && unsafe { getgid() } == 0,
+    );
     let mut u: UtsName = unsafe { std::mem::zeroed() };
-    let machine = if cfg!(target_arch = "x86_64") { &b"x86_64\0"[..] } else { &b"aarch64\0"[..] };
-    check("uname: says Linux and the architecture", unsafe { uname(&mut u) } == 0 && u.sysname.starts_with(b"Linux\0") && u.machine.starts_with(machine));
+    let machine = if cfg!(target_arch = "x86_64") {
+        &b"x86_64\0"[..]
+    } else {
+        &b"aarch64\0"[..]
+    };
+    check(
+        "uname: says Linux and the architecture",
+        unsafe { uname(&mut u) } == 0
+            && u.sysname.starts_with(b"Linux\0")
+            && u.machine.starts_with(machine),
+    );
     // glibc refuses to start on a kernel older than the one it was built for.
-    let release: Vec<u32> = u.release.split(|&b| !b.is_ascii_digit()).take(2).filter_map(|s| std::str::from_utf8(s).ok()?.parse().ok()).collect();
-    check("uname: a release recent enough for today's C libraries", release.len() == 2 && (release[0], release[1]) >= (5, 10));
-    check("uname: a bad address is EFAULT", fails(unsafe { syscall(if cfg!(target_arch = "x86_64") { 63 } else { 160 }, 8usize) }, EFAULT));
+    let release: Vec<u32> = u
+        .release
+        .split(|&b| !b.is_ascii_digit())
+        .take(2)
+        .filter_map(|s| std::str::from_utf8(s).ok()?.parse().ok())
+        .collect();
+    check(
+        "uname: a release recent enough for today's C libraries",
+        release.len() == 2 && (release[0], release[1]) >= (5, 10),
+    );
+    check(
+        "uname: a bad address is EFAULT",
+        fails(
+            unsafe {
+                syscall(
+                    if cfg!(target_arch = "x86_64") {
+                        63
+                    } else {
+                        160
+                    },
+                    8usize,
+                )
+            },
+            EFAULT,
+        ),
+    );
     let mut lim = RLimit { cur: 0, max: 0 };
-    check("getrlimit: the stack has a limit", unsafe { getrlimit(3, &mut lim) } == 0 && lim.cur >= 1 << 20);
-    check("getrlimit: descriptors have a limit", unsafe { getrlimit(7, &mut lim) } == 0 && lim.cur >= 1024);
-    check("getrlimit: an unknown resource is EINVAL", fails(unsafe { getrlimit(999, &mut lim) } as i64, EINVAL));
+    check(
+        "getrlimit: the stack has a limit",
+        unsafe { getrlimit(3, &mut lim) } == 0 && lim.cur >= 1 << 20,
+    );
+    check(
+        "getrlimit: descriptors have a limit",
+        unsafe { getrlimit(7, &mut lim) } == 0 && lim.cur >= 1024,
+    );
+    check(
+        "getrlimit: an unknown resource is EINVAL",
+        fails(unsafe { getrlimit(999, &mut lim) } as i64, EINVAL),
+    );
     let mut mask = [0u64; 16];
     let cpus = std::thread::available_parallelism().map_or(0, |n| n.get() as u32);
-    check("sched_getaffinity: one bit per CPU", unsafe { sched_getaffinity(0, 128, mask.as_mut_ptr()) } == 0 && mask.iter().map(|m| m.count_ones()).sum::<u32>() == cpus);
+    check(
+        "sched_getaffinity: one bit per CPU",
+        unsafe { sched_getaffinity(0, 128, mask.as_mut_ptr()) } == 0
+            && mask.iter().map(|m| m.count_ones()).sum::<u32>() == cpus,
+    );
     let mut name = [0u8; 16];
-    check("prctl: a thread name is kept", unsafe { prctl(15, c"conformance".as_ptr()) } == 0 && unsafe { prctl(16, name.as_mut_ptr()) } == 0 && name.starts_with(b"conformance\0"));
-    check("prctl: an unknown operation is EINVAL", fails(unsafe { prctl(9999, 0usize, 0usize, 0usize, 0usize) } as i64, EINVAL));
+    check(
+        "prctl: a thread name is kept",
+        unsafe { prctl(15, c"conformance".as_ptr()) } == 0
+            && unsafe { prctl(16, name.as_mut_ptr()) } == 0
+            && name.starts_with(b"conformance\0"),
+    );
+    check(
+        "prctl: an unknown operation is EINVAL",
+        fails(
+            unsafe { prctl(9999, 0usize, 0usize, 0usize, 0usize) } as i64,
+            EINVAL,
+        ),
+    );
 
     let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
-    let got = unsafe { getrandom(a.as_mut_ptr().cast(), 32, 0) } == 32 && unsafe { getrandom(b.as_mut_ptr().cast(), 32, 0) } == 32;
+    let got = unsafe { getrandom(a.as_mut_ptr().cast(), 32, 0) } == 32
+        && unsafe { getrandom(b.as_mut_ptr().cast(), 32, 0) } == 32;
     check("getrandom: two draws differ", got && a != b && a != [0; 32]);
-    check("getrandom: unknown flags are EINVAL", fails(unsafe { getrandom(a.as_mut_ptr().cast(), 32, 0x80) } as i64, EINVAL));
-    check("getrandom: a bad address is EFAULT", fails(unsafe { getrandom(8 as *mut c_void, 32, 0) } as i64, EFAULT));
-    check("getrandom: a length of zero returns zero", unsafe { getrandom(a.as_mut_ptr().cast(), 0, 0) } == 0);
+    check(
+        "getrandom: unknown flags are EINVAL",
+        fails(
+            unsafe { getrandom(a.as_mut_ptr().cast(), 32, 0x80) } as i64,
+            EINVAL,
+        ),
+    );
+    check(
+        "getrandom: a bad address is EFAULT",
+        fails(unsafe { getrandom(8 as *mut c_void, 32, 0) } as i64, EFAULT),
+    );
+    check(
+        "getrandom: a length of zero returns zero",
+        unsafe { getrandom(a.as_mut_ptr().cast(), 0, 0) } == 0,
+    );
 
-    check("a system call that does not exist is ENOSYS", fails(unsafe { syscall(1023) }, ENOSYS));
+    check(
+        "a system call that does not exist is ENOSYS",
+        fails(unsafe { syscall(1023) }, ENOSYS),
+    );
     // One application per VM: a new process needs a capability the
     // manifest does not grant by default.
     let child = unsafe { fork() };
     if child == 0 {
         std::process::exit(0);
     }
-    check("fork: refused without the capability", fails(child as i64, ENOSYS));
+    check(
+        "fork: refused without the capability",
+        fails(child as i64, ENOSYS),
+    );
 }
 
 fn signals_and_futexes() {
     let pid = unsafe { getpid() };
-    check("kill: signal 0 only checks that the process exists", unsafe { kill(pid, 0) } == 0);
-    check("kill: a process that does not exist is ESRCH", fails(unsafe { kill(pid + 1000, 0) } as i64, ESRCH));
-    check("kill: a signal number out of range is EINVAL", fails(unsafe { kill(pid, 65) } as i64, EINVAL));
-    let act = SigAction { handler: 1, mask: SigSet([0; 16]), flags: 0, restorer: 0 };
-    check("sigaction: SIGKILL cannot be caught", fails(unsafe { sigaction(9, &act, std::ptr::null_mut()) } as i64, EINVAL));
-    check("sigaction: SIGSTOP cannot be caught", fails(unsafe { sigaction(19, &act, std::ptr::null_mut()) } as i64, EINVAL));
-    check("sigaction: signal 0 is EINVAL", fails(unsafe { sigaction(0, &act, std::ptr::null_mut()) } as i64, EINVAL));
+    check(
+        "kill: signal 0 only checks that the process exists",
+        unsafe { kill(pid, 0) } == 0,
+    );
+    check(
+        "kill: a process that does not exist is ESRCH",
+        fails(unsafe { kill(pid + 1000, 0) } as i64, ESRCH),
+    );
+    check(
+        "kill: a signal number out of range is EINVAL",
+        fails(unsafe { kill(pid, 65) } as i64, EINVAL),
+    );
+    let act = SigAction {
+        handler: 1,
+        mask: SigSet([0; 16]),
+        flags: 0,
+        restorer: 0,
+    };
+    check(
+        "sigaction: SIGKILL cannot be caught",
+        fails(
+            unsafe { sigaction(9, &act, std::ptr::null_mut()) } as i64,
+            EINVAL,
+        ),
+    );
+    check(
+        "sigaction: SIGSTOP cannot be caught",
+        fails(
+            unsafe { sigaction(19, &act, std::ptr::null_mut()) } as i64,
+            EINVAL,
+        ),
+    );
+    check(
+        "sigaction: signal 0 is EINVAL",
+        fails(
+            unsafe { sigaction(0, &act, std::ptr::null_mut()) } as i64,
+            EINVAL,
+        ),
+    );
     let mut old: SigAction = unsafe { std::mem::zeroed() };
-    check("sigaction: the previous action can be read", unsafe { sigaction(10, std::ptr::null(), &mut old) } == 0 && old.handler == 0);
+    check(
+        "sigaction: the previous action can be read",
+        unsafe { sigaction(10, std::ptr::null(), &mut old) } == 0 && old.handler == 0,
+    );
     let all = SigSet([u64::MAX; 16]);
     let mut cur = SigSet([0; 16]);
     unsafe { sigprocmask(2, &all, std::ptr::null_mut()) };
     unsafe { sigprocmask(2, &SigSet([0; 16]), &mut cur) };
     let (kill_bit, stop_bit) = (1u64 << 8, 1u64 << 18);
-    check("sigprocmask: SIGKILL and SIGSTOP cannot be blocked", cur.0[0] & (kill_bit | stop_bit) == 0 && cur.0[0] & 1 == 1);
+    check(
+        "sigprocmask: SIGKILL and SIGSTOP cannot be blocked",
+        cur.0[0] & (kill_bit | stop_bit) == 0 && cur.0[0] & 1 == 1,
+    );
 
     let word = AtomicU32::new(5);
     let addr = word.as_ptr();
-    let short = TimeSpec { sec: 0, nsec: 10_000_000 };
-    check("futex: a word that changed is EAGAIN", fails(unsafe { syscall(nr::FUTEX, addr, 0, 4u32, 0usize) }, EAGAIN));
-    check("futex: a wait with a timeout ends with ETIMEDOUT", fails(unsafe { syscall(nr::FUTEX, addr, 0, 5u32, &short) }, ETIMEDOUT));
-    check("futex: waking nobody returns zero", unsafe { syscall(nr::FUTEX, addr, 1, 10) } == 0);
-    check("futex: an unaligned address is EINVAL", fails(unsafe { syscall(nr::FUTEX, addr as usize + 1, 0, 5u32, &short) }, EINVAL));
-    check("futex: a bad address is EFAULT", fails(unsafe { syscall(nr::FUTEX, 4096usize, 0, 5u32, &short) }, EFAULT));
-    check("futex: an unknown operation is ENOSYS", fails(unsafe { syscall(nr::FUTEX, addr, 99, 0) }, ENOSYS));
+    let short = TimeSpec {
+        sec: 0,
+        nsec: 10_000_000,
+    };
+    check(
+        "futex: a word that changed is EAGAIN",
+        fails(unsafe { syscall(nr::FUTEX, addr, 0, 4u32, 0usize) }, EAGAIN),
+    );
+    check(
+        "futex: a wait with a timeout ends with ETIMEDOUT",
+        fails(
+            unsafe { syscall(nr::FUTEX, addr, 0, 5u32, &short) },
+            ETIMEDOUT,
+        ),
+    );
+    check(
+        "futex: waking nobody returns zero",
+        unsafe { syscall(nr::FUTEX, addr, 1, 10) } == 0,
+    );
+    check(
+        "futex: an unaligned address is EINVAL",
+        fails(
+            unsafe { syscall(nr::FUTEX, addr as usize + 1, 0, 5u32, &short) },
+            EINVAL,
+        ),
+    );
+    check(
+        "futex: a bad address is EFAULT",
+        fails(
+            unsafe { syscall(nr::FUTEX, 4096usize, 0, 5u32, &short) },
+            EFAULT,
+        ),
+    );
+    check(
+        "futex: an unknown operation is ENOSYS",
+        fails(unsafe { syscall(nr::FUTEX, addr, 99, 0) }, ENOSYS),
+    );
     let tid = unsafe { syscall(nr::GETTID) };
-    check("set_tid_address: returns the thread's id", unsafe { syscall(nr::SET_TID_ADDRESS, 0usize) } == tid);
+    check(
+        "set_tid_address: returns the thread's id",
+        unsafe { syscall(nr::SET_TID_ADDRESS, 0usize) } == tid,
+    );
 }
 
 fn events() {
-    check("eventfd: unknown flags are EINVAL", fails(unsafe { eventfd(0, 0x10) } as i64, EINVAL));
+    check(
+        "eventfd: unknown flags are EINVAL",
+        fails(unsafe { eventfd(0, 0x10) } as i64, EINVAL),
+    );
     let ev = unsafe { eventfd(0, O_NONBLOCK) };
-    check("eventfd: a write of fewer than 8 bytes is EINVAL", fails(unsafe { write(ev, b"abcd".as_ptr().cast(), 4) } as i64, EINVAL));
-    check("eventfd: the largest value cannot be written", fails(unsafe { write(ev, u64::MAX.to_ne_bytes().as_ptr().cast(), 8) } as i64, EINVAL));
-    check("eventfd: a counter that would overflow is EAGAIN", unsafe { write(ev, (u64::MAX - 1).to_ne_bytes().as_ptr().cast(), 8) } == 8 && fails(unsafe { write(ev, 1u64.to_ne_bytes().as_ptr().cast(), 8) } as i64, EAGAIN));
+    check(
+        "eventfd: a write of fewer than 8 bytes is EINVAL",
+        fails(
+            unsafe { write(ev, b"abcd".as_ptr().cast(), 4) } as i64,
+            EINVAL,
+        ),
+    );
+    check(
+        "eventfd: the largest value cannot be written",
+        fails(
+            unsafe { write(ev, u64::MAX.to_ne_bytes().as_ptr().cast(), 8) } as i64,
+            EINVAL,
+        ),
+    );
+    check(
+        "eventfd: a counter that would overflow is EAGAIN",
+        unsafe { write(ev, (u64::MAX - 1).to_ne_bytes().as_ptr().cast(), 8) } == 8
+            && fails(
+                unsafe { write(ev, 1u64.to_ne_bytes().as_ptr().cast(), 8) } as i64,
+                EAGAIN,
+            ),
+    );
 
-    check("epoll_create: a size of zero is EINVAL", fails(unsafe { epoll_create(0) } as i64, EINVAL));
-    check("epoll_create1: unknown flags are EINVAL", fails(unsafe { epoll_create1(1) } as i64, EINVAL));
+    check(
+        "epoll_create: a size of zero is EINVAL",
+        fails(unsafe { epoll_create(0) } as i64, EINVAL),
+    );
+    check(
+        "epoll_create1: unknown flags are EINVAL",
+        fails(unsafe { epoll_create1(1) } as i64, EINVAL),
+    );
     let ep = unsafe { epoll_create1(O_CLOEXEC) };
     let mut event = [0u8; 16];
     event[0] = 1;
-    check("epoll_create1: O_CLOEXEC is honoured", ep >= 0 && unsafe { fcntl(ep, F_GETFD) } == FD_CLOEXEC);
-    check("epoll_ctl: an instance cannot watch itself", fails(unsafe { epoll_ctl(ep, 1, ep, &mut event) } as i64, EINVAL));
-    check("epoll_ctl: a bad descriptor is EBADF", fails(unsafe { epoll_ctl(ep, 1, 999, &mut event) } as i64, EBADF));
-    check("epoll_ctl: on something that is not an epoll is EINVAL", fails(unsafe { epoll_ctl(ev, 1, 0, &mut event) } as i64, EINVAL));
-    check("epoll_ctl: an unknown operation is EINVAL", fails(unsafe { epoll_ctl(ep, 9, ev, &mut event) } as i64, EINVAL));
+    check(
+        "epoll_create1: O_CLOEXEC is honoured",
+        ep >= 0 && unsafe { fcntl(ep, F_GETFD) } == FD_CLOEXEC,
+    );
+    check(
+        "epoll_ctl: an instance cannot watch itself",
+        fails(unsafe { epoll_ctl(ep, 1, ep, &mut event) } as i64, EINVAL),
+    );
+    check(
+        "epoll_ctl: a bad descriptor is EBADF",
+        fails(unsafe { epoll_ctl(ep, 1, 999, &mut event) } as i64, EBADF),
+    );
+    check(
+        "epoll_ctl: on something that is not an epoll is EINVAL",
+        fails(unsafe { epoll_ctl(ev, 1, 0, &mut event) } as i64, EINVAL),
+    );
+    check(
+        "epoll_ctl: an unknown operation is EINVAL",
+        fails(unsafe { epoll_ctl(ep, 9, ev, &mut event) } as i64, EINVAL),
+    );
     check("epoll_ctl: /dev/null cannot be polled", {
         let null = unsafe { open(c"/dev/null".as_ptr(), 0) };
         let r = fails(unsafe { epoll_ctl(ep, 1, null, &mut event) } as i64, EPERM);
         unsafe { close(null) };
         r
     });
-    check("epoll_wait: room for no events is EINVAL", fails(unsafe { epoll_wait(ep, &mut event, 0, 0) } as i64, EINVAL));
-    check("epoll_wait: a bad descriptor is EBADF", fails(unsafe { epoll_wait(999, &mut event, 1, 0) } as i64, EBADF));
-    check("epoll_wait: on something that is not an epoll is EINVAL", fails(unsafe { epoll_wait(ev, &mut event, 1, 0) } as i64, EINVAL));
+    check(
+        "epoll_wait: room for no events is EINVAL",
+        fails(unsafe { epoll_wait(ep, &mut event, 0, 0) } as i64, EINVAL),
+    );
+    check(
+        "epoll_wait: a bad descriptor is EBADF",
+        fails(unsafe { epoll_wait(999, &mut event, 1, 0) } as i64, EBADF),
+    );
+    check(
+        "epoll_wait: on something that is not an epoll is EINVAL",
+        fails(unsafe { epoll_wait(ev, &mut event, 1, 0) } as i64, EINVAL),
+    );
     let outer = unsafe { epoll_create1(0) };
-    check("epoll_ctl: one instance can watch another", unsafe { epoll_ctl(outer, 1, ep, &mut event) } == 0);
+    check(
+        "epoll_ctl: one instance can watch another",
+        unsafe { epoll_ctl(outer, 1, ep, &mut event) } == 0,
+    );
     unsafe { epoll_ctl(ep, 1, ev, &mut event) };
     let mut got = [0u8; 16];
-    check("epoll_wait: readiness passes through a nested instance", unsafe { epoll_wait(outer, &mut got, 1, 0) } == 1);
+    check(
+        "epoll_wait: readiness passes through a nested instance",
+        unsafe { epoll_wait(outer, &mut got, 1, 0) } == 1,
+    );
 
-    check("timerfd_create: an unknown clock is EINVAL", fails(unsafe { timerfd_create(999, 0) } as i64, EINVAL));
-    check("timerfd_create: unknown flags are EINVAL", fails(unsafe { timerfd_create(1, 1) } as i64, EINVAL));
+    check(
+        "timerfd_create: an unknown clock is EINVAL",
+        fails(unsafe { timerfd_create(999, 0) } as i64, EINVAL),
+    );
+    check(
+        "timerfd_create: unknown flags are EINVAL",
+        fails(unsafe { timerfd_create(1, 1) } as i64, EINVAL),
+    );
     let tf = unsafe { timerfd_create(1, O_NONBLOCK) };
-    let bad = [TimeSpec::default(), TimeSpec { sec: 0, nsec: 1_000_000_000 }];
-    check("timerfd_settime: a billion nanoseconds is EINVAL", fails(unsafe { timerfd_settime(tf, 0, &bad, std::ptr::null_mut()) } as i64, EINVAL));
-    check("timerfd_settime: on another kind of descriptor is EINVAL", fails(unsafe { timerfd_settime(ev, 0, &bad, std::ptr::null_mut()) } as i64, EINVAL));
+    let bad = [
+        TimeSpec::default(),
+        TimeSpec {
+            sec: 0,
+            nsec: 1_000_000_000,
+        },
+    ];
+    check(
+        "timerfd_settime: a billion nanoseconds is EINVAL",
+        fails(
+            unsafe { timerfd_settime(tf, 0, &bad, std::ptr::null_mut()) } as i64,
+            EINVAL,
+        ),
+    );
+    check(
+        "timerfd_settime: on another kind of descriptor is EINVAL",
+        fails(
+            unsafe { timerfd_settime(ev, 0, &bad, std::ptr::null_mut()) } as i64,
+            EINVAL,
+        ),
+    );
     let mut buf = [0u8; 8];
-    check("timerfd: an unarmed timer has nothing to read", fails(unsafe { read(tf, buf.as_mut_ptr().cast(), 8) } as i64, EAGAIN));
-    check("timerfd: a read of fewer than 8 bytes is EINVAL", fails(unsafe { read(tf, buf.as_mut_ptr().cast(), 4) } as i64, EINVAL));
-    check("poll: a bad address is EFAULT", fails(unsafe { poll(8 as *mut c_void, 1, 0) } as i64, EFAULT));
-    check("poll: more descriptors than the limit is EINVAL", fails(unsafe { poll(buf.as_mut_ptr().cast(), 1 << 30, 0) } as i64, EINVAL));
+    check(
+        "timerfd: an unarmed timer has nothing to read",
+        fails(
+            unsafe { read(tf, buf.as_mut_ptr().cast(), 8) } as i64,
+            EAGAIN,
+        ),
+    );
+    check(
+        "timerfd: a read of fewer than 8 bytes is EINVAL",
+        fails(
+            unsafe { read(tf, buf.as_mut_ptr().cast(), 4) } as i64,
+            EINVAL,
+        ),
+    );
+    check(
+        "poll: a bad address is EFAULT",
+        fails(unsafe { poll(8 as *mut c_void, 1, 0) } as i64, EFAULT),
+    );
+    check(
+        "poll: more descriptors than the limit is EINVAL",
+        fails(
+            unsafe { poll(buf.as_mut_ptr().cast(), 1 << 30, 0) } as i64,
+            EINVAL,
+        ),
+    );
     unsafe {
         close(tf);
         close(outer);
@@ -557,9 +1177,15 @@ fn layout() {
     // lands there once in tens of millions of boots.
     let fixed = (stack, mapped) == (0x7f_ffff, 0x7e_ffff);
     if std::env::args().any(|a| a == "--fixed-layout") {
-        check("layout: aslr=off puts the stack and the mappings where they always were", fixed);
+        check(
+            "layout: aslr=off puts the stack and the mappings where they always were",
+            fixed,
+        );
     } else {
-        check("layout: the stack and the mappings move from boot to boot", !fixed);
+        check(
+            "layout: the stack and the mappings move from boot to boot",
+            !fixed,
+        );
     }
 }
 
@@ -572,7 +1198,10 @@ fn main() {
     process();
     signals_and_futexes();
     events();
-    let (checks, failures) = (CHECKS.load(Ordering::Relaxed), FAILURES.load(Ordering::Relaxed));
+    let (checks, failures) = (
+        CHECKS.load(Ordering::Relaxed),
+        FAILURES.load(Ordering::Relaxed),
+    );
     println!("conform: {checks} checks, {failures} failed");
     std::process::exit(if failures == 0 { 0 } else { 1 });
 }

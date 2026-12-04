@@ -85,10 +85,12 @@ unsafe extern "C" fn start(stack: *const usize) -> ! {
     }
     // `--fault`: the program dies on a bad pointer, as a broken one would.
     // SAFETY: argv[1] is a valid NUL-terminated string when argc is 2.
-    if argc == 2 && unsafe {
-        let arg = *stack.add(2) as *const u8;
-        core::slice::from_raw_parts(arg, strlen(arg)) == b"--fault"
-    } {
+    if argc == 2
+        && unsafe {
+            let arg = *stack.add(2) as *const u8;
+            core::slice::from_raw_parts(arg, strlen(arg)) == b"--fault"
+        }
+    {
         // SAFETY: none; the write is meant to fault.
         unsafe { core::ptr::write_volatile(0x1000 as *mut u8, 1) };
         write(b"FAIL: a write to an unmapped page went through\n");

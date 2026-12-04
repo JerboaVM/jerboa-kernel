@@ -97,17 +97,29 @@ pub struct SigInfo {
 impl SigInfo {
     /// A signal sent by the application to itself (`kill`, `tgkill`).
     pub fn user(signo: u8, code: i32, pid: u32) -> Self {
-        Self { signo, code, fields: [u64::from(pid), 0, 0] }
+        Self {
+            signo,
+            code,
+            fields: [u64::from(pid), 0, 0],
+        }
     }
 
     /// A signal the kernel raises on its own account.
     pub fn kernel(signo: u8) -> Self {
-        Self { signo, code: SI_KERNEL, fields: [0; 3] }
+        Self {
+            signo,
+            code: SI_KERNEL,
+            fields: [0; 3],
+        }
     }
 
     /// A fault at `addr`.
     pub fn fault(signo: u8, code: i32, addr: usize) -> Self {
-        Self { signo, code, fields: [addr as u64, 0, 0] }
+        Self {
+            signo,
+            code,
+            fields: [addr as u64, 0, 0],
+        }
     }
 
     /// The 128 bytes of `siginfo_t`.
@@ -210,7 +222,16 @@ pub struct ThreadSignals {
 
 impl Default for ThreadSignals {
     fn default() -> Self {
-        Self { mask: 0, pending: Pending::default(), altstack: AltStack { sp: 0, size: 0, disabled: true }, saved_mask: None }
+        Self {
+            mask: 0,
+            pending: Pending::default(),
+            altstack: AltStack {
+                sp: 0,
+                size: 0,
+                disabled: true,
+            },
+            saved_mask: None,
+        }
     }
 }
 
@@ -223,7 +244,14 @@ pub struct ProcessSignals {
 impl Default for ProcessSignals {
     fn default() -> Self {
         Self {
-            actions: SpinLock::new([SigAction { handler: SIG_DFL, flags: 0, restorer: 0, mask: 0 }; NSIG]),
+            actions: SpinLock::new(
+                [SigAction {
+                    handler: SIG_DFL,
+                    flags: 0,
+                    restorer: 0,
+                    mask: 0,
+                }; NSIG],
+            ),
             pending: SpinLock::new(Pending::default()),
         }
     }
@@ -256,7 +284,9 @@ enum Default_ {
 
 fn default_action(sig: u8) -> Default_ {
     match sig {
-        SIGCHLD | SIGURG | SIGWINCH | SIGCONT | SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU => Default_::Ignore,
+        SIGCHLD | SIGURG | SIGWINCH | SIGCONT | SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU => {
+            Default_::Ignore
+        }
         _ => Default_::Terminate,
     }
 }
@@ -266,13 +296,16 @@ fn ignored(action: &SigAction, sig: u8) -> bool {
     if bit(sig) & UNBLOCKABLE != 0 {
         return sig == SIGSTOP;
     }
-    action.handler == SIG_IGN || (action.handler == SIG_DFL && matches!(default_action(sig), Default_::Ignore))
+    action.handler == SIG_IGN
+        || (action.handler == SIG_DFL && matches!(default_action(sig), Default_::Ignore))
 }
 
 /// Works out again whether `thread` has a signal it can take, after its
 /// mask or what is pending changed.
 pub fn recalc(thread: &Thread) {
-    let Some(process) = &thread.process else { return };
+    let Some(process) = &thread.process else {
+        return;
+    };
     let signals = thread.user.signals.lock();
     let deliverable = (signals.pending.set() | process.signals.pending_set()) & !signals.mask;
     thread.user.set_attention(deliverable != 0);
@@ -280,7 +313,9 @@ pub fn recalc(thread: &Thread) {
 
 /// Sends a signal to one thread.
 pub fn send_thread(thread: &Arc<Thread>, info: SigInfo) {
-    let Some(process) = &thread.process else { return };
+    let Some(process) = &thread.process else {
+        return;
+    };
     let action = process.signals.action(info.signo);
     let blocked = {
         let mut signals = thread.user.signals.lock();
@@ -293,7 +328,13 @@ pub fn send_thread(thread: &Arc<Thread>, info: SigInfo) {
         signals.pending.add(info);
         blocked
     };
-    trace!(Proc, "signal {} to thread {}{}", info.signo, thread.tid, if blocked { " (blocked)" } else { "" });
+    trace!(
+        Proc,
+        "signal {} to thread {}{}",
+        info.signo,
+        thread.tid,
+        if blocked { " (blocked)" } else { "" }
+    );
     if !blocked {
         thread.user.set_attention(true);
         sched::kick(thread);
@@ -324,7 +365,9 @@ pub fn send_process(process: &Arc<Process>, info: SigInfo) {
 /// run.
 pub fn force(info: SigInfo) -> bool {
     let me = sched::current();
-    let Some(process) = me.process.clone() else { return false };
+    let Some(process) = me.process.clone() else {
+        return false;
+    };
     let action = process.signals.action(info.signo);
     let mut signals = me.user.signals.lock();
     let blocked = signals.mask & bit(info.signo) != 0;
@@ -343,13 +386,18 @@ pub fn force(info: SigInfo) -> bool {
 /// to user mode, with `frame` holding the registers it returns with.
 pub fn deliver(frame: &mut TrapFrame) {
     let me = sched::current();
-    let Some(process) = me.process.clone() else { return };
+    let Some(process) = me.process.clone() else {
+        return;
+    };
     let mut restart = me.user.take_restart();
     while !process.exiting() {
         let (info, mask_to_save, altstack) = {
             let mut signals = me.user.signals.lock();
             let wanted = !signals.mask;
-            let info = signals.pending.take(wanted).or_else(|| process.signals.pending.lock().take(wanted));
+            let info = signals
+                .pending
+                .take(wanted)
+                .or_else(|| process.signals.pending.lock().take(wanted));
             let Some(info) = info else {
                 // Nothing left: a mask replaced for the duration of one
                 // call goes back to what it was.
@@ -358,7 +406,11 @@ pub fn deliver(frame: &mut TrapFrame) {
                 }
                 break;
             };
-            (info, signals.saved_mask.unwrap_or(signals.mask), signals.altstack)
+            (
+                info,
+                signals.saved_mask.unwrap_or(signals.mask),
+                signals.altstack,
+            )
         };
         let sig = info.signo;
         let action = {
@@ -378,11 +430,27 @@ pub fn deliver(frame: &mut TrapFrame) {
                     frame.set_return(Errno::EINTR.to_return());
                 }
             }
-            trace!(Proc, "deliver signal {sig} to thread {} at {:#x}", me.tid, action.handler);
-            if arch::signal::push_frame(frame, &action, &info, mask_to_save, &altstack, process.sigreturn_addr()).is_err() {
+            trace!(
+                Proc,
+                "deliver signal {sig} to thread {} at {:#x}", me.tid, action.handler
+            );
+            if arch::signal::push_frame(
+                frame,
+                &action,
+                &info,
+                mask_to_save,
+                &altstack,
+                process.sigreturn_addr(),
+            )
+            .is_err()
+            {
                 // No room for the frame: the stack is gone. Linux kills
                 // the process with SIGSEGV here.
-                klog!("{} (pid {}): no stack to deliver signal {sig}", process.name, process.pid);
+                klog!(
+                    "{} (pid {}): no stack to deliver signal {sig}",
+                    process.name,
+                    process.pid
+                );
                 process.begin_exit(128 + i32::from(SIGSEGV));
                 break;
             }
@@ -398,7 +466,11 @@ pub fn deliver(frame: &mut TrapFrame) {
         if ignored(&action, sig) {
             continue;
         }
-        klog!("{} (pid {}): killed by signal {sig}", process.name, process.pid);
+        klog!(
+            "{} (pid {}): killed by signal {sig}",
+            process.name,
+            process.pid
+        );
         process.begin_exit(128 + i32::from(sig));
     }
     // No handler ran: the interrupted call simply runs again.
@@ -478,7 +550,10 @@ pub fn wait_for(set: u64, deadline: Option<u64>) -> Result<SigInfo, Errno> {
     let set = set & !UNBLOCKABLE;
     let take = || {
         let mut signals = me.user.signals.lock();
-        signals.pending.take(set).or_else(|| process.signals.pending.lock().take(set))
+        signals
+            .pending
+            .take(set)
+            .or_else(|| process.signals.pending.lock().take(set))
     };
     if let Some(info) = take() {
         recalc(&me);

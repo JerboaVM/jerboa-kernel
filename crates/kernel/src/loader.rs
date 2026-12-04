@@ -25,7 +25,9 @@ pub struct Image {
 
 impl Image {
     fn read(&self, off: usize, buf: &mut [u8]) -> Result<(), LoadError> {
-        let end = off.checked_add(buf.len()).ok_or(LoadError::Elf(ElfError::Truncated))?;
+        let end = off
+            .checked_add(buf.len())
+            .ok_or(LoadError::Elf(ElfError::Truncated))?;
         if end > self.len {
             return Err(LoadError::Elf(ElfError::Truncated));
         }
@@ -76,13 +78,22 @@ const MAX_ARG_BYTES: usize = 128 * 1024;
 
 /// Maps `image` into `space` and builds the initial stack with `args` and
 /// `env`. `random` fills the 16 bytes the C library seeds itself from.
-pub fn load(space: &AddressSpace, image: Image, args: &[String], env: &[String], random: [u8; 16]) -> Result<Start, LoadError> {
+pub fn load(
+    space: &AddressSpace,
+    image: Image,
+    args: &[String],
+    env: &[String],
+    random: [u8; 16],
+) -> Result<Start, LoadError> {
     let mut header = [0u8; Elf::HEADER_SIZE];
     image.read(0, &mut header)?;
     let elf = Elf::parse(&header, MACHINE).map_err(LoadError::Elf)?;
     let mut table = vec![0u8; elf.phdr_bytes()];
     image.read(elf.phoff as usize, &mut table)?;
-    let segments: Vec<Segment> = elf.segments(&table, image.len as u64).map_err(LoadError::Elf)?.collect();
+    let segments: Vec<Segment> = elf
+        .segments(&table, image.len as u64)
+        .map_err(LoadError::Elf)?
+        .collect();
     if segments.iter().any(|s| s.kind == elf::PT_INTERP) {
         return Err(LoadError::NeedsInterpreter);
     }
@@ -91,12 +102,19 @@ pub fn load(space: &AddressSpace, image: Image, args: &[String], env: &[String],
     let bias = if elf.pie { layout.pie_base } else { 0 };
     let mut image_end = 0;
     let mut phdr_addr = 0;
-    for s in segments.iter().filter(|s| s.kind == elf::PT_LOAD && s.mem_size > 0) {
+    for s in segments
+        .iter()
+        .filter(|s| s.kind == elf::PT_LOAD && s.mem_size > 0)
+    {
         let vaddr = bias + s.vaddr as usize;
         let start = align_down(vaddr, PAGE_SIZE);
         let end = align_up(vaddr + s.mem_size as usize, PAGE_SIZE);
         let mut perm = Perm::NONE;
-        for (flag, p) in [(elf::PF_R, Perm::R), (elf::PF_W, Perm::W), (elf::PF_X, Perm::X)] {
+        for (flag, p) in [
+            (elf::PF_R, Perm::R),
+            (elf::PF_W, Perm::W),
+            (elf::PF_X, Perm::X),
+        ] {
             if s.flags & flag != 0 {
                 perm = Perm(perm.0 | p.0);
             }
@@ -109,7 +127,9 @@ pub fn load(space: &AddressSpace, image: Image, args: &[String], env: &[String],
             addr: PhysAddr(image.addr.0 + s.offset - lead as u64),
             len: lead + s.file_size as usize,
         };
-        space.map(Place::Fixed(start), end - start, perm, backing).map_err(LoadError::Map)?;
+        space
+            .map(Place::Fixed(start), end - start, perm, backing)
+            .map_err(LoadError::Map)?;
         image_end = image_end.max(end);
         // The program headers are in the segment that holds their file offset.
         if (s.offset..s.offset + s.file_size).contains(&elf.phoff) {
@@ -122,7 +142,12 @@ pub fn load(space: &AddressSpace, image: Image, args: &[String], env: &[String],
     space.set_brk_start(image_end);
 
     space
-        .map(Place::Fixed(layout.stack_top - STACK_SIZE), STACK_SIZE, Perm::RW, Backing::Anonymous)
+        .map(
+            Place::Fixed(layout.stack_top - STACK_SIZE),
+            STACK_SIZE,
+            Perm::RW,
+            Backing::Anonymous,
+        )
         .map_err(LoadError::Map)?;
     let entry = bias + elf.entry as usize;
     let aux = [
@@ -139,20 +164,44 @@ pub fn load(space: &AddressSpace, image: Image, args: &[String], env: &[String],
         (AT_CLKTCK, 100),
         (AT_SECURE, 0),
     ];
-    let sp = build_stack(space, layout.stack_top - layout.stack_skew, args, env, &aux, random)?;
+    let sp = build_stack(
+        space,
+        layout.stack_top - layout.stack_skew,
+        args,
+        env,
+        &aux,
+        random,
+    )?;
 
     // One page of code for signal handlers to return through when the
     // program supplies none of its own (ARM64 C libraries never do).
-    let sigreturn = space.map(Place::Any, PAGE_SIZE, Perm::RW, Backing::Anonymous).map_err(LoadError::Map)?;
-    space.write(sigreturn, crate::arch::signal::SIGRETURN_CODE).map_err(LoadError::Map)?;
-    space.protect(sigreturn, PAGE_SIZE, Perm::RX).map_err(LoadError::Map)?;
-    Ok(Start { entry, sp, sigreturn })
+    let sigreturn = space
+        .map(Place::Any, PAGE_SIZE, Perm::RW, Backing::Anonymous)
+        .map_err(LoadError::Map)?;
+    space
+        .write(sigreturn, crate::arch::signal::SIGRETURN_CODE)
+        .map_err(LoadError::Map)?;
+    space
+        .protect(sigreturn, PAGE_SIZE, Perm::RX)
+        .map_err(LoadError::Map)?;
+    Ok(Start {
+        entry,
+        sp,
+        sigreturn,
+    })
 }
 
 /// Lays out the stack a program finds at its entry point, from the top
 /// down: the strings, then (16-byte aligned) the auxiliary vector, the
 /// environment pointers, the argument pointers and the argument count.
-fn build_stack(space: &AddressSpace, stack_top: usize, args: &[String], env: &[String], aux: &[(usize, usize)], random: [u8; 16]) -> Result<usize, LoadError> {
+fn build_stack(
+    space: &AddressSpace,
+    stack_top: usize,
+    args: &[String],
+    env: &[String],
+    aux: &[(usize, usize)],
+    random: [u8; 16],
+) -> Result<usize, LoadError> {
     let strings: usize = args.iter().chain(env).map(|s| s.len() + 1).sum();
     if strings > MAX_ARG_BYTES {
         return Err(LoadError::TooManyArguments);
@@ -186,7 +235,14 @@ fn build_stack(space: &AddressSpace, stack_top: usize, args: &[String], env: &[S
     for &(key, value) in aux {
         words.extend([key, value]);
     }
-    words.extend([AT_RANDOM, strings_at + random_off, AT_EXECFN, execfn, AT_NULL, 0]);
+    words.extend([
+        AT_RANDOM,
+        strings_at + random_off,
+        AT_EXECFN,
+        execfn,
+        AT_NULL,
+        0,
+    ]);
 
     let sp = align_down(top - words.len() * 8, 16);
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();

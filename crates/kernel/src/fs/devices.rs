@@ -12,7 +12,14 @@ use crate::uaccess::UserIo;
 const CHUNK: usize = 4096;
 
 fn char_device(major: u32, minor: u32, mode: u32) -> Stat {
-    Stat { ino: u64::from(major) << 8 | u64::from(minor), mode: S_IFCHR | mode, nlink: 1, rdev: makedev(major, minor), blksize: 4096, ..Stat::default() }
+    Stat {
+        ino: u64::from(major) << 8 | u64::from(minor),
+        mode: S_IFCHR | mode,
+        nlink: 1,
+        rdev: makedev(major, minor),
+        blksize: 4096,
+        ..Stat::default()
+    }
 }
 
 /// Reads everything `io` offers and hands it to `sink` in pieces.

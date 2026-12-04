@@ -54,7 +54,14 @@ struct Options {
 static OPTIONS: Once<Options> = Once::new();
 
 fn parse_cmdline(cmdline: &str) -> Options {
-    let mut options = Options { args: Vec::new(), env: Vec::new(), dump: false, selftest_panic: false, time: None, aslr: true };
+    let mut options = Options {
+        args: Vec::new(),
+        env: Vec::new(),
+        dump: false,
+        selftest_panic: false,
+        time: None,
+        aslr: true,
+    };
     let mut words = cmdline.split_ascii_whitespace();
     for word in words.by_ref() {
         if word == "--" {
@@ -91,7 +98,12 @@ pub fn main(boot: &'static BootInfo) -> ! {
         time::set_realtime(seconds.saturating_mul(1_000_000_000));
     }
     let ram: u64 = boot.ram.as_slice().iter().map(|r| r.len()).sum();
-    klog!("Jerboa kernel {} on {}, {} MiB of RAM", env!("CARGO_PKG_VERSION"), arch::NAME, ram >> 20);
+    klog!(
+        "Jerboa kernel {} on {}, {} MiB of RAM",
+        env!("CARGO_PKG_VERSION"),
+        arch::NAME,
+        ram >> 20
+    );
     let cpus = cpu::start_secondaries();
     klog!("{cpus} of {} CPUs online", boot.cpus);
 
@@ -105,8 +117,20 @@ pub fn main(boot: &'static BootInfo) -> ! {
         panic!("self-test: panic requested on the command line");
     }
     let image = loader::Image { addr, len };
-    let name = options.args.first().cloned().unwrap_or_else(|| "program".into());
-    let started = sched::spawn(sched::Spawn { name: "init", process: None, tls: None, inherit: false }, move || start_program(image, name));
+    let name = options
+        .args
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "program".into());
+    let started = sched::spawn(
+        sched::Spawn {
+            name: "init",
+            process: None,
+            tls: None,
+            inherit: false,
+        },
+        move || start_program(image, name),
+    );
     assert!(started.is_some(), "no memory to start the program");
     cpu::irq_enable();
     sched::idle_loop()
@@ -150,9 +174,15 @@ fn start_program(image: loader::Image, name: String) {
     let process = process::Process::new(pid, &name, space);
     process.sigreturn.store(start.sigreturn, Ordering::Relaxed);
     let frame = TrapFrame::new_user(start.entry, start.sp);
-    let main = sched::spawn(sched::Spawn { name: &name, process: Some((process, pid)), tls: None, inherit: false }, move || {
-        jk_hal::thread::enter_user(&frame)
-    });
+    let main = sched::spawn(
+        sched::Spawn {
+            name: &name,
+            process: Some((process, pid)),
+            tls: None,
+            inherit: false,
+        },
+        move || jk_hal::thread::enter_user(&frame),
+    );
     assert!(main.is_some(), "no memory for the program's first thread");
 }
 
@@ -190,7 +220,9 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     // same time (usually on the same broken state) would interleave its
     // report with the first and race it to the power-off.
     let me = cpu::id();
-    if let Err(owner) = PANIC_CPU.compare_exchange(usize::MAX, me, Ordering::AcqRel, Ordering::Acquire) {
+    if let Err(owner) =
+        PANIC_CPU.compare_exchange(usize::MAX, me, Ordering::AcqRel, Ordering::Acquire)
+    {
         if owner != me {
             power::halt();
         }
@@ -199,7 +231,11 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     let print = jk_hal::console::print_unlocked;
     if nth < 2 {
         power::stop_other_cpus();
-        print(format_args!("\nKERNEL PANIC on cpu {}: {}\n", cpu::id(), info));
+        print(format_args!(
+            "\nKERNEL PANIC on cpu {}: {}\n",
+            cpu::id(),
+            info
+        ));
     }
     if nth == 0 {
         jk_hal::backtrace(|addr| print(format_args!("  at {addr:#x}\n")));

@@ -22,7 +22,11 @@ pub fn user_fault(frame: &mut TrapFrame, fault: Fault) {
             Ok(()) => return,
             Err(FaultError::OutOfMemory) => {
                 // No handler can run without memory either.
-                klog!("{} (pid {}): out of memory at {addr:#x}", process.name, process.pid);
+                klog!(
+                    "{} (pid {}): out of memory at {addr:#x}",
+                    process.name,
+                    process.pid
+                );
                 process.begin_exit(128 + i32::from(signal::SIGKILL));
                 return;
             }
@@ -38,7 +42,13 @@ pub fn user_fault(frame: &mut TrapFrame, fault: Fault) {
     if !signal::force(info) {
         // Nothing in the program handles it: say what happened and where,
         // as a core dump would.
-        klog!("{} (pid {}): fatal {fault:x?} at pc {:#x}, sp {:#x}", process.name, process.pid, frame.pc(), frame.sp());
+        klog!(
+            "{} (pid {}): fatal {fault:x?} at pc {:#x}, sp {:#x}",
+            process.name,
+            process.pid,
+            frame.pc(),
+            frame.sp()
+        );
         process.space.dump();
     }
 }

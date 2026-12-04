@@ -32,7 +32,12 @@ macro_rules! trace {
 /// Prints `args` with the time since boot in front.
 pub fn log(args: fmt::Arguments) {
     let ns = time::now_ns();
-    println!("[{:5}.{:06}] {}", ns / 1_000_000_000, (ns / 1000) % 1_000_000, args);
+    println!(
+        "[{:5}.{:06}] {}",
+        ns / 1_000_000_000,
+        (ns / 1000) % 1_000_000,
+        args
+    );
 }
 
 /// What a trace event is about.
@@ -46,8 +51,13 @@ pub enum Cat {
     Proc = 4,
 }
 
-const NAMES: [(&str, Cat); 5] =
-    [("sched", Cat::Sched), ("syscall", Cat::Syscall), ("mm", Cat::Mm), ("irq", Cat::Irq), ("proc", Cat::Proc)];
+const NAMES: [(&str, Cat); 5] = [
+    ("sched", Cat::Sched),
+    ("syscall", Cat::Syscall),
+    ("mm", Cat::Mm),
+    ("irq", Cat::Irq),
+    ("proc", Cat::Proc),
+];
 
 static ENABLED: AtomicU32 = AtomicU32::new(0);
 static ECHO: AtomicBool = AtomicBool::new(false);
@@ -92,7 +102,16 @@ struct Ring {
 }
 
 static RINGS: [SpinLock<Ring>; MAX_CPUS] = [const {
-    SpinLock::new(Ring { events: [Event { ns: 0, cat: Cat::Sched, len: 0, text: [0; TEXT] }; EVENTS], next: 0, count: 0 })
+    SpinLock::new(Ring {
+        events: [Event {
+            ns: 0,
+            cat: Cat::Sched,
+            len: 0,
+            text: [0; TEXT],
+        }; EVENTS],
+        next: 0,
+        count: 0,
+    })
 }; MAX_CPUS];
 
 /// Formats into a fixed buffer, dropping what does not fit.
@@ -117,8 +136,16 @@ impl Write for Cut<'_> {
 
 /// Records one event. Use the `trace!` macro, which checks the category first.
 pub fn trace(cat: Cat, args: fmt::Arguments) {
-    let mut event = Event { ns: time::now_ns(), cat, len: 0, text: [0; TEXT] };
-    let mut cut = Cut { buf: &mut event.text, len: 0 };
+    let mut event = Event {
+        ns: time::now_ns(),
+        cat,
+        len: 0,
+        text: [0; TEXT],
+    };
+    let mut cut = Cut {
+        buf: &mut event.text,
+        len: 0,
+    };
     let _ = cut.write_fmt(args);
     event.len = cut.len as u8;
     let cpu = cpu::id();
@@ -134,7 +161,12 @@ pub fn trace(cat: Cat, args: fmt::Arguments) {
 
 fn print_event(cpu: usize, e: &Event) {
     let text = core::str::from_utf8(&e.text[..e.len as usize]).unwrap_or("?");
-    println!("[{:5}.{:06}] cpu{cpu} {:?}: {text}", e.ns / 1_000_000_000, (e.ns / 1000) % 1_000_000, e.cat);
+    println!(
+        "[{:5}.{:06}] cpu{cpu} {:?}: {text}",
+        e.ns / 1_000_000_000,
+        (e.ns / 1000) % 1_000_000,
+        e.cat
+    );
 }
 
 /// Prints the last `last` events of every CPU, oldest first.

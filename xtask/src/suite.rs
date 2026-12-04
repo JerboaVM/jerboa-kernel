@@ -28,7 +28,13 @@ const TESTS: &[Test] = &[
         args: &["one", "two"],
         smp: 4,
         exit: 14,
-        expect: &["Hello from user mode (raw system calls)", "arg: hello-raw", "arg: one", "arg: two", "raw: ok"],
+        expect: &[
+            "Hello from user mode (raw system calls)",
+            "arg: hello-raw",
+            "arg: one",
+            "arg: two",
+            "raw: ok",
+        ],
     },
     Test {
         name: "raw-hello-one-cpu",
@@ -98,7 +104,15 @@ const TESTS: &[Test] = &[
             "signals: ok",
         ],
     },
-    Test { name: "std-signals-one-cpu", program: "signals", append: "", args: &[], smp: 1, exit: 0, expect: &["signals: ok"] },
+    Test {
+        name: "std-signals-one-cpu",
+        program: "signals",
+        append: "",
+        args: &[],
+        smp: 1,
+        exit: 0,
+        expect: &["signals: ok"],
+    },
     // A signal nobody handles ends the program with 128 + its number.
     Test {
         name: "std-signals-fatal",
@@ -134,7 +148,15 @@ const TESTS: &[Test] = &[
             "events: ok",
         ],
     },
-    Test { name: "std-events-one-cpu", program: "events", append: "", args: &[], smp: 1, exit: 0, expect: &["events: ok"] },
+    Test {
+        name: "std-events-one-cpu",
+        program: "events",
+        append: "",
+        args: &[],
+        smp: 1,
+        exit: 0,
+        expect: &["events: ok"],
+    },
     // Every system call at its edges: wrong arguments, bad addresses,
     // limits. The program prints each check; one line says how many failed.
     Test {
@@ -144,7 +166,10 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 2,
         exit: 0,
-        expect: &["ok: layout: the stack and the mappings move from boot to boot", "checks, 0 failed"],
+        expect: &[
+            "ok: layout: the stack and the mappings move from boot to boot",
+            "checks, 0 failed",
+        ],
     },
     Test {
         name: "std-conform-fixed-layout",
@@ -153,7 +178,10 @@ const TESTS: &[Test] = &[
         args: &["--fixed-layout"],
         smp: 2,
         exit: 0,
-        expect: &["ok: layout: aslr=off puts the stack and the mappings where they always were", "checks, 0 failed"],
+        expect: &[
+            "ok: layout: aslr=off puts the stack and the mappings where they always were",
+            "checks, 0 failed",
+        ],
     },
     Test {
         name: "glibc-hello",
@@ -162,7 +190,13 @@ const TESTS: &[Test] = &[
         args: &["one", "two"],
         smp: 2,
         exit: 2,
-        expect: &["Hello from user mode (C on glibc)", "arg 1: one", "arg 2: two", "GREETING=hola", "glibc: ok"],
+        expect: &[
+            "Hello from user mode (C on glibc)",
+            "arg 1: one",
+            "arg 2: two",
+            "GREETING=hola",
+            "glibc: ok",
+        ],
     },
     Test {
         name: "glibc-threads",
@@ -179,7 +213,15 @@ const TESTS: &[Test] = &[
             "glibc-threads: ok",
         ],
     },
-    Test { name: "glibc-threads-one-cpu", program: "threads-glibc", append: "", args: &[], smp: 1, exit: 0, expect: &["glibc-threads: ok"] },
+    Test {
+        name: "glibc-threads-one-cpu",
+        program: "threads-glibc",
+        append: "",
+        args: &[],
+        smp: 1,
+        exit: 0,
+        expect: &["glibc-threads: ok"],
+    },
     // The Go runtime is the test: threads, futexes, preemption by signal
     // on an alternate stack, epoll and the garbage collector.
     Test {
@@ -198,7 +240,15 @@ const TESTS: &[Test] = &[
             "go: ok",
         ],
     },
-    Test { name: "go-hello-one-cpu", program: "go-hello", append: "env.GREETING=hola", args: &[], smp: 1, exit: 7, expect: &["go: ok"] },
+    Test {
+        name: "go-hello-one-cpu",
+        program: "go-hello",
+        append: "env.GREETING=hola",
+        args: &[],
+        smp: 1,
+        exit: 7,
+        expect: &["go: ok"],
+    },
     // A program that faults must end as it would on Linux, 128 + SIGSEGV,
     // and take the VM down with it instead of hanging.
     Test {
@@ -219,7 +269,12 @@ const TESTS: &[Test] = &[
         args: &[],
         smp: 4,
         exit: 255,
-        expect: &["KERNEL PANIC on cpu 0", "self-test: panic requested", "  at 0x", "jk: exit 255"],
+        expect: &[
+            "KERNEL PANIC on cpu 0",
+            "self-test: panic requested",
+            "  at 0x",
+            "jk: exit 255",
+        ],
     },
 ];
 
@@ -227,7 +282,10 @@ const TESTS: &[Test] = &[
 /// or inside one (kernel lines carry a time stamp).
 fn missing<'a>(console: &[String], expect: &[&'a str]) -> Option<&'a str> {
     let mut lines = console.iter();
-    expect.iter().find(|want| !lines.any(|l| l.contains(**want))).copied()
+    expect
+        .iter()
+        .find(|want| !lines.any(|l| l.contains(**want)))
+        .copied()
 }
 
 pub fn run(o: &Options) -> Result<u8, String> {
@@ -236,24 +294,46 @@ pub fn run(o: &Options) -> Result<u8, String> {
         let kernel = build_kernel(arch, o.release)?;
         // Emulated x86_64 on an ARM64 host is an order of magnitude slower.
         let timeout = Duration::from_secs(if arch == Arch::host() { 30 } else { 120 });
-        for t in TESTS.iter().filter(|t| o.filter.as_ref().is_none_or(|f| t.name.contains(f.as_str()))) {
+        for t in TESTS.iter().filter(|t| {
+            o.filter
+                .as_ref()
+                .is_none_or(|f| t.name.contains(f.as_str()))
+        }) {
             let label = format!("{:8} {}", arch.name(), t.name);
             let Some(payload) = build_program(arch, t.program)? else {
-                println!("SKIP  {label}: the compiler for {} is not installed", t.program);
+                println!(
+                    "SKIP  {label}: the compiler for {} is not installed",
+                    t.program
+                );
                 skipped += 1;
                 continue;
             };
             let mut argv = vec![t.program.to_string()];
             argv.extend(t.args.iter().map(|a| a.to_string()));
-            let vm = Vm { arch, kernel: &kernel, payload: &payload, smp: t.smp, mem_mib: 256, append: t.append, args: &argv, gdb: false };
+            let vm = Vm {
+                arch,
+                kernel: &kernel,
+                payload: &payload,
+                smp: t.smp,
+                mem_mib: 256,
+                append: t.append,
+                args: &argv,
+                gdb: false,
+            };
             let out = vm.boot(Some(timeout), |_| {})?;
             let problem = if out.timed_out {
                 Some(format!("no exit after {} s", timeout.as_secs()))
             } else if out.guest_exit != Some(t.exit) {
-                Some(format!("exit status {:?}, expected {}", out.guest_exit, t.exit))
+                Some(format!(
+                    "exit status {:?}, expected {}",
+                    out.guest_exit, t.exit
+                ))
             } else if arch == Arch::X86_64 && out.qemu_exit != Some(((t.exit & 0x7f) << 1) | 1) {
                 // isa-debug-exit: QEMU exits with (value << 1) | 1.
-                Some(format!("QEMU exit status {:?} does not carry the guest's {}", out.qemu_exit, t.exit))
+                Some(format!(
+                    "QEMU exit status {:?} does not carry the guest's {}",
+                    out.qemu_exit, t.exit
+                ))
             } else {
                 missing(&out.console, t.expect).map(|want| format!("console lacks {want:?}"))
             };
@@ -266,7 +346,10 @@ pub fn run(o: &Options) -> Result<u8, String> {
                     println!("FAIL  {label}: {why}");
                     let symbols = Symbols::load(&kernel).ok();
                     for line in &out.console {
-                        println!("    | {}", symbols.as_ref().map_or(line.clone(), |s| s.annotate(line)));
+                        println!(
+                            "    | {}",
+                            symbols.as_ref().map_or(line.clone(), |s| s.annotate(line))
+                        );
                     }
                     failed += 1;
                 }

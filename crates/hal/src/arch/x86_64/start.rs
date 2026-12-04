@@ -34,7 +34,8 @@ const EMERGENCY_STACK: usize = 16 * 1024;
 struct EmergencyStack(UnsafeCell<[u8; EMERGENCY_STACK]>);
 // SAFETY: each stack is used by one CPU, on faults that cannot use its own.
 unsafe impl Sync for EmergencyStack {}
-static EMERGENCY: [EmergencyStack; MAX_CPUS] = [const { EmergencyStack(UnsafeCell::new([0; EMERGENCY_STACK])) }; MAX_CPUS];
+static EMERGENCY: [EmergencyStack; MAX_CPUS] =
+    [const { EmergencyStack(UnsafeCell::new([0; EMERGENCY_STACK])) }; MAX_CPUS];
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -52,7 +53,15 @@ struct Idt(UnsafeCell<[IdtEntry; 256]>);
 // SAFETY: written once by the boot CPU before any other CPU loads it.
 unsafe impl Sync for Idt {}
 static IDT: Idt = Idt(UnsafeCell::new(
-    [IdtEntry { offset_low: 0, selector: 0, ist: 0, flags: 0, offset_mid: 0, offset_high: 0, reserved: 0 }; 256],
+    [IdtEntry {
+        offset_low: 0,
+        selector: 0,
+        ist: 0,
+        flags: 0,
+        offset_mid: 0,
+        offset_high: 0,
+        reserved: 0,
+    }; 256],
 ));
 
 #[repr(C, packed)]
@@ -114,8 +123,14 @@ fn init_cpu(id: usize) {
             103 | ((tss_addr & 0xff_ffff) << 16) | (0x89 << 40) | (((tss_addr >> 24) & 0xff) << 56),
             tss_addr >> 32,
         ];
-        let gdt_ptr = TablePointer { limit: 7 * 8 - 1, base: gdt.as_ptr() as u64 };
-        let idt_ptr = TablePointer { limit: 256 * 16 - 1, base: IDT.0.get() as u64 };
+        let gdt_ptr = TablePointer {
+            limit: 7 * 8 - 1,
+            base: gdt.as_ptr() as u64,
+        };
+        let idt_ptr = TablePointer {
+            limit: 256 * 16 - 1,
+            base: IDT.0.get() as u64,
+        };
         asm!(
             "lgdt [{gdt}]",
             "lidt [{idt}]",
@@ -163,7 +178,10 @@ fn init_cpu(id: usize) {
         if f.xsave {
             asm!("xsetbv", in("ecx") 0u32, in("eax") f.xcr0 as u32, in("edx") (f.xcr0 >> 32) as u32, options(nomem, nostack, preserves_flags));
             let size = super::cpuid(0xd, 0)[1] as usize;
-            assert!(size <= super::FP_AREA, "extended state of {size} bytes does not fit the save area");
+            assert!(
+                size <= super::FP_AREA,
+                "extended state of {size} bytes does not fit the save area"
+            );
         }
         asm!("fninit", options(nomem, nostack, preserves_flags));
 
@@ -213,10 +231,18 @@ fn acpi_table(pa: u64) -> Option<&'static [u8]> {
 /// address; QEMU's PVH loader leaves it at zero. Returns 0 if there is none.
 fn scan_for_rsdp() -> u64 {
     // SAFETY: the BIOS area below 1 MiB is mapped and never allocated.
-    let Some(area) = (unsafe { phys_bytes(0xe_0000, 0x2_0000) }) else { return 0 };
+    let Some(area) = (unsafe { phys_bytes(0xe_0000, 0x2_0000) }) else {
+        return 0;
+    };
     area.chunks_exact(16)
         .position(|c| &c[..8] == b"RSD PTR ")
-        .filter(|&i| area[i * 16..].len() >= 20 && area[i * 16..i * 16 + 20].iter().fold(0u8, |a, &b| a.wrapping_add(b)) == 0)
+        .filter(|&i| {
+            area[i * 16..].len() >= 20
+                && area[i * 16..i * 16 + 20]
+                    .iter()
+                    .fold(0u8, |a, &b| a.wrapping_add(b))
+                    == 0
+        })
         .map_or(0, |i| 0xe_0000 + i as u64 * 16)
 }
 
@@ -237,11 +263,19 @@ fn find_cpus(rsdp: u64, boot_apic_id: u32) -> usize {
         if &r[..8] != b"RSD PTR " {
             return None;
         }
-        let (root, wide) = if r[15] >= 2 && le64(r, 24) != 0 { (le64(r, 24), true) } else { (u64::from(le32(r, 16)), false) };
+        let (root, wide) = if r[15] >= 2 && le64(r, 24) != 0 {
+            (le64(r, 24), true)
+        } else {
+            (u64::from(le32(r, 16)), false)
+        };
         let root = acpi_table(root)?;
         let width = if wide { 8 } else { 4 };
         root[36..].chunks_exact(width).find_map(|c| {
-            let table = acpi_table(if wide { le64(c, 0) } else { u64::from(le32(c, 0)) })?;
+            let table = acpi_table(if wide {
+                le64(c, 0)
+            } else {
+                u64::from(le32(c, 0))
+            })?;
             (&table[..4] == b"APIC").then_some(table)
         })
     })();
@@ -281,13 +315,17 @@ extern "C" fn jk_hal_start(start_info: u64) -> ! {
 
     let mut ram = Regions::new();
     // SAFETY: as above.
-    let map = unsafe { phys_bytes(memmap, entries.min(128) * 24) }.expect("PVH memory map out of reach");
+    let map =
+        unsafe { phys_bytes(memmap, entries.min(128) * 24) }.expect("PVH memory map out of reach");
     for e in map.chunks_exact(24) {
         if le32(e, 16) == 1 {
             ram.add(le64(e, 0), le64(e, 0).saturating_add(le64(e, 8)));
         }
     }
-    assert!(!ram.as_slice().is_empty(), "PVH memory map describes no RAM");
+    assert!(
+        !ram.as_slice().is_empty(),
+        "PVH memory map describes no RAM"
+    );
     RAM.call_once(|| ram);
 
     let cmdline = *CMDLINE.call_once(|| {
@@ -335,7 +373,14 @@ extern "C" fn jk_hal_start(start_info: u64) -> ! {
 
     // Neither a seed nor a clock comes with the machine: the CPU gives
     // random numbers and the control channel gives the time.
-    upcall::jk_main(BOOT_INFO.call_once(|| BootInfo { ram, cmdline, payload, cpus, seed: boot::Seed::from_bytes(&[]), wall_clock: None }))
+    upcall::jk_main(BOOT_INFO.call_once(|| BootInfo {
+        ram,
+        cmdline,
+        payload,
+        cpus,
+        seed: boot::Seed::from_bytes(&[]),
+        wall_clock: None,
+    }))
 }
 
 /// Replaces the boot tables: all memory up to the end of RAM in the direct
@@ -359,11 +404,35 @@ fn build_page_tables(ram: &Regions) {
     direct.add(0, top);
     direct.remove(image_phys(text), image_phys(rodata_end));
     for r in direct.as_slice() {
-        paging::kernel_map(PHYS_OFFSET + r.start as usize, r.start, r.len() as usize, Prot::READ | Prot::WRITE, true);
+        paging::kernel_map(
+            PHYS_OFFSET + r.start as usize,
+            r.start,
+            r.len() as usize,
+            Prot::READ | Prot::WRITE,
+            true,
+        );
     }
-    paging::kernel_map(text, image_phys(text), text_end - text, Prot::READ | Prot::EXEC, false);
-    paging::kernel_map(rodata, image_phys(rodata), rodata_end - rodata, Prot::READ, false);
-    paging::kernel_map(data, image_phys(data), end - data, Prot::READ | Prot::WRITE, false);
+    paging::kernel_map(
+        text,
+        image_phys(text),
+        text_end - text,
+        Prot::READ | Prot::EXEC,
+        false,
+    );
+    paging::kernel_map(
+        rodata,
+        image_phys(rodata),
+        rodata_end - rodata,
+        Prot::READ,
+        false,
+    );
+    paging::kernel_map(
+        data,
+        image_phys(data),
+        end - data,
+        Prot::READ | Prot::WRITE,
+        false,
+    );
     // Every address space copies the kernel half of this root when it is
     // created, so the entries of the areas that grow later must exist now.
     paging::kernel_reserve_root_entry(KSTACK_BASE);
@@ -404,11 +473,17 @@ pub(crate) fn start_secondaries() {
     // SAFETY: the first megabyte is kept out of the allocator for this; the
     // source is the kernel image; both are in the direct map.
     unsafe {
-        core::ptr::copy_nonoverlapping(PhysAddr(start).as_ptr::<u8>(), PhysAddr(AP_BASE).as_ptr::<u8>(), (end - start) as usize);
+        core::ptr::copy_nonoverlapping(
+            PhysAddr(start).as_ptr::<u8>(),
+            PhysAddr(AP_BASE).as_ptr::<u8>(),
+            (end - start) as usize,
+        );
     }
     let slot = |sym: u64| PhysAddr(AP_BASE + (sym - start)).as_ptr::<u64>();
     for id in 1..cpus {
-        let Some(stack_top) = thread::alloc_boot_stack() else { break };
+        let Some(stack_top) = thread::alloc_boot_stack() else {
+            break;
+        };
         let record = Box::leak(Box::new(SecondaryBoot { id }));
         // SAFETY: writing the copy's parameter slots; the CPU that reads
         // them has not been started yet.

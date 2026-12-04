@@ -27,7 +27,11 @@ fn main() {
     for i in 0..10_000u64 {
         map.insert(i, format!("value {i}"));
     }
-    println!("heap: {} pages touched, checksum {sum}, {} entries", big.len() / 4096, map.len());
+    println!(
+        "heap: {} pages touched, checksum {sum}, {} entries",
+        big.len() / 4096,
+        map.len()
+    );
 
     // Floating point state must survive system calls.
     let x: f64 = (1..=100).map(f64::from).map(f64::sqrt).sum();

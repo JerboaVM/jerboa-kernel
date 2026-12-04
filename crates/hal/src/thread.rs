@@ -40,7 +40,13 @@ impl KernelStack {
                 // reused: a leak of at most one stack under memory exhaustion.
                 return None;
             };
-            paging::kernel_map(base + page * PAGE_SIZE, pa, PAGE_SIZE, Prot::READ | Prot::WRITE, false);
+            paging::kernel_map(
+                base + page * PAGE_SIZE,
+                pa,
+                PAGE_SIZE,
+                Prot::READ | Prot::WRITE,
+                false,
+            );
         }
         Some(Self { slot })
     }
@@ -104,7 +110,12 @@ impl Context {
     /// The context of the code that is running now, on the stack it already
     /// has: how a CPU's boot path becomes its idle thread.
     pub fn current() -> Self {
-        Self { sp: UnsafeCell::new(0), state: AtomicU8::new(RUNNING), stack: None, user: None }
+        Self {
+            sp: UnsafeCell::new(0),
+            state: AtomicU8::new(RUNNING),
+            stack: None,
+            user: None,
+        }
     }
 
     /// Sets the user thread pointer the context starts with (`CLONE_SETTLS`).
@@ -133,7 +144,10 @@ impl Context {
 
 impl Drop for Context {
     fn drop(&mut self) {
-        assert!(self.state.load(Ordering::Acquire) == SUSPENDED || self.stack.is_none(), "dropping a context that is running");
+        assert!(
+            self.state.load(Ordering::Acquire) == SUSPENDED || self.stack.is_none(),
+            "dropping a context that is running"
+        );
     }
 }
 
@@ -149,7 +163,11 @@ pub fn switch(prev: Arc<Context>, next: Arc<Context>) {
     // `next` may still be on its way out of another CPU: wait for that CPU
     // to save it. Anything else found RUNNING here is a kernel bug, and
     // spinning (visibly) is safer than running one stack on two CPUs.
-    while next.state.compare_exchange_weak(SUSPENDED, RUNNING, Ordering::Acquire, Ordering::Relaxed).is_err() {
+    while next
+        .state
+        .compare_exchange_weak(SUSPENDED, RUNNING, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
         core::hint::spin_loop();
     }
     let this = cpu::this();

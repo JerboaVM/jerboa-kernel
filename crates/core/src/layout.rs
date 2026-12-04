@@ -41,7 +41,13 @@ pub struct Layout {
 impl Layout {
     /// The same addresses at every boot, for debugging (`aslr=off`).
     pub const fn fixed(user_end: usize) -> Self {
-        Self { pie_base: PIE_BASE, brk_gap: 0, map_top: MAP_TOP, stack_top: user_end, stack_skew: 0 }
+        Self {
+            pie_base: PIE_BASE,
+            brk_gap: 0,
+            map_top: MAP_TOP,
+            stack_top: user_end,
+            stack_skew: 0,
+        }
     }
 
     /// Addresses drawn from 128 random bits. `user_end` is the first
@@ -80,7 +86,10 @@ mod tests {
         assert!(l.stack_skew < PAGE);
         // Image and heap, then the mmap area, then the stack, with room
         // between them and nothing above the user range.
-        assert!(l.pie_base + IMAGE_ROOM + l.brk_gap < l.map_top - (1 << 40), "{l:x?}");
+        assert!(
+            l.pie_base + IMAGE_ROOM + l.brk_gap < l.map_top - (1 << 40),
+            "{l:x?}"
+        );
         assert!(l.map_top <= l.stack_top - STACK_SIZE, "{l:x?}");
         assert!(l.stack_top <= USER_END);
     }
@@ -88,10 +97,19 @@ mod tests {
     #[test]
     fn every_extreme_gives_a_valid_layout() {
         valid(&Layout::fixed(USER_END));
-        for r in [[0, 0], [u64::MAX, u64::MAX], [u64::MAX, 0], [0, u64::MAX], [0x5555_5555_5555_5555, 0xaaaa_aaaa_aaaa_aaaa]] {
+        for r in [
+            [0, 0],
+            [u64::MAX, u64::MAX],
+            [u64::MAX, 0],
+            [0, u64::MAX],
+            [0x5555_5555_5555_5555, 0xaaaa_aaaa_aaaa_aaaa],
+        ] {
             valid(&Layout::randomized(USER_END, r));
         }
-        assert_eq!(Layout::randomized(USER_END, [0, 0]), Layout::fixed(USER_END));
+        assert_eq!(
+            Layout::randomized(USER_END, [0, 0]),
+            Layout::fixed(USER_END)
+        );
     }
 
     #[test]
@@ -123,6 +141,14 @@ mod tests {
         let base = Layout::randomized(USER_END, [0, 0]);
         let pie_only = Layout::randomized(USER_END, [(1 << MAP_BITS) - 1, 0]);
         assert_ne!(pie_only.pie_base, base.pie_base);
-        assert_eq!((pie_only.brk_gap, pie_only.map_top, pie_only.stack_top, pie_only.stack_skew), (0, MAP_TOP, USER_END, 0));
+        assert_eq!(
+            (
+                pie_only.brk_gap,
+                pie_only.map_top,
+                pie_only.stack_top,
+                pie_only.stack_skew
+            ),
+            (0, MAP_TOP, USER_END, 0)
+        );
     }
 }

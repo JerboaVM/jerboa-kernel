@@ -11,7 +11,9 @@ pub fn dump_state() {
     println!("---- kernel state ----");
     let (total, used) = frames::usage();
     let (small, large) = jk_hal::heap::usage();
-    println!("memory: {used} of {total} frames in use; heap {small} frames in size classes, {large} in large blocks");
+    println!(
+        "memory: {used} of {total} frames in use; heap {small} frames in size classes, {large} in large blocks"
+    );
     sched::dump();
     log::dump(32);
     println!("----------------------");

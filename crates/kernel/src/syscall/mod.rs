@@ -42,12 +42,20 @@ pub fn dispatch(frame: &mut TrapFrame) {
         frame.set_return(Errno::ENOSYS.to_return());
         return;
     };
-    let caller = Caller { thread: &thread, process: &process, sp: frame.sp() };
+    let caller = Caller {
+        thread: &thread,
+        process: &process,
+        sp: frame.sp(),
+    };
     let result = match syscalls::lookup(arch::ARCH, nr) {
         // These two work on the registers themselves.
         Some(info) if info.sys == Sys::RtSigreturn => {
             if signal::sigreturn(frame).is_err() {
-                klog!("{} (pid {}): bad signal frame on return from a handler", process.name, process.pid);
+                klog!(
+                    "{} (pid {}): bad signal frame on return from a handler",
+                    process.name,
+                    process.pid
+                );
                 process.begin_exit(128 + i32::from(SIGSEGV));
             }
             trace!(Syscall, "rt_sigreturn() -> pc {:#x}", frame.pc());
@@ -55,12 +63,18 @@ pub fn dispatch(frame: &mut TrapFrame) {
         }
         Some(info) if info.sys == Sys::Clone => {
             let result = task::clone(&caller, frame, args);
-            trace!(Syscall, "clone({:#x}, {:#x}) = {:x?}", args[0], args[1], result);
+            trace!(
+                Syscall,
+                "clone({:#x}, {:#x}) = {:x?}", args[0], args[1], result
+            );
             result
         }
         Some(info) => {
             let result = call(info.sys, args, &caller);
-            trace!(Syscall, "{}({:#x}, {:#x}, {:#x}) = {:x?}", info.name, args[0], args[1], args[2], result);
+            trace!(
+                Syscall,
+                "{}({:#x}, {:#x}, {:#x}) = {:x?}", info.name, args[0], args[1], args[2], result
+            );
             result
         }
         None => {
@@ -69,9 +83,16 @@ pub fn dispatch(frame: &mut TrapFrame) {
             // retries one in a loop must not drown the console.
             static REPORTED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
             let bit = 1u64 << (nr % 64);
-            let seen = REPORTED.get(nr / 64).is_none_or(|word| word.fetch_or(bit, Ordering::Relaxed) & bit != 0);
+            let seen = REPORTED
+                .get(nr / 64)
+                .is_none_or(|word| word.fetch_or(bit, Ordering::Relaxed) & bit != 0);
             if !seen {
-                klog!("unimplemented system call {nr} (args {:#x} {:#x} {:#x})", args[0], args[1], args[2]);
+                klog!(
+                    "unimplemented system call {nr} (args {:#x} {:#x} {:#x})",
+                    args[0],
+                    args[1],
+                    args[2]
+                );
             }
             Err(Errno::ENOSYS)
         }
@@ -81,7 +102,9 @@ pub fn dispatch(frame: &mut TrapFrame) {
         // Interrupted before it did anything: whether it runs again or
         // fails with EINTR is decided when the signal is acted on.
         Err(e) if e == Errno::ERESTARTSYS || e == Errno::ERESTARTNOHAND => {
-            thread.user.set_restart(nr, args[0], e == Errno::ERESTARTNOHAND);
+            thread
+                .user
+                .set_restart(nr, args[0], e == Errno::ERESTARTNOHAND);
             Errno::EINTR.to_return()
         }
         Err(errno) => errno.to_return(),
@@ -124,12 +147,43 @@ fn call(sys: Sys, a: [usize; 6], c: &Caller) -> SysResult {
         Sys::Ppoll => poll::ppoll(a[0], a[1], a[2], a[3], a[4]),
         Sys::Select => poll::select(a[0], a[1], a[2], a[3], a[4]),
         Sys::Pselect6 => poll::pselect(a[0], a[1], a[2], a[3], a[4], a[5]),
-        Sys::EpollCreate => poll::epoll_create(c, if a[0] as i32 > 0 { Ok(0) } else { Err(Errno::EINVAL) }),
+        Sys::EpollCreate => poll::epoll_create(
+            c,
+            if a[0] as i32 > 0 {
+                Ok(0)
+            } else {
+                Err(Errno::EINVAL)
+            },
+        ),
         Sys::EpollCreate1 => poll::epoll_create(c, Ok(a[0])),
         Sys::EpollCtl => poll::epoll_ctl(c, a[0], a[1], a[2], a[3]),
-        Sys::EpollWait => poll::epoll_wait(c, a[0], a[1], a[2], poll::Timeout::Millis(a[3] as i32), 0, 0),
-        Sys::EpollPwait => poll::epoll_wait(c, a[0], a[1], a[2], poll::Timeout::Millis(a[3] as i32), a[4], a[5]),
-        Sys::EpollPwait2 => poll::epoll_wait(c, a[0], a[1], a[2], poll::Timeout::Timespec(a[3]), a[4], a[5]),
+        Sys::EpollWait => poll::epoll_wait(
+            c,
+            a[0],
+            a[1],
+            a[2],
+            poll::Timeout::Millis(a[3] as i32),
+            0,
+            0,
+        ),
+        Sys::EpollPwait => poll::epoll_wait(
+            c,
+            a[0],
+            a[1],
+            a[2],
+            poll::Timeout::Millis(a[3] as i32),
+            a[4],
+            a[5],
+        ),
+        Sys::EpollPwait2 => poll::epoll_wait(
+            c,
+            a[0],
+            a[1],
+            a[2],
+            poll::Timeout::Timespec(a[3]),
+            a[4],
+            a[5],
+        ),
         Sys::TimerfdCreate => poll::timerfd_create(c, a[0], a[1]),
         Sys::TimerfdSettime => poll::timerfd_settime(c, a[0], a[1], a[2], a[3]),
         Sys::TimerfdGettime => poll::timerfd_gettime(c, a[0], a[1]),

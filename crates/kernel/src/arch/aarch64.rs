@@ -51,14 +51,19 @@ pub mod signal {
     ) -> Result<(), Errno> {
         let regs = frame.export();
         let sp = regs[SP] as usize;
-        let top = if action.flags & SA_ONSTACK != 0 && !altstack.disabled && !altstack.contains(sp) {
+        let top = if action.flags & SA_ONSTACK != 0 && !altstack.disabled && !altstack.contains(sp)
+        {
             altstack.sp + altstack.size
         } else {
             sp
         };
         let record = top.checked_sub(16).ok_or(Errno::EFAULT)? & !15;
         let frame_addr = record.checked_sub(FRAME).ok_or(Errno::EFAULT)?;
-        let restorer = if action.flags & SA_RESTORER != 0 { action.restorer } else { trampoline };
+        let restorer = if action.flags & SA_RESTORER != 0 {
+            action.restorer
+        } else {
+            trampoline
+        };
         if restorer == 0 {
             return Err(Errno::EFAULT);
         }
@@ -72,7 +77,11 @@ pub mod signal {
         put_u64(&mut out, UC_STACK + 16, altstack.size as u64);
         put_u64(&mut out, UC_MASK, mask);
         let faulting = matches!(info.signo, crate::signal::SIGSEGV | crate::signal::SIGBUS);
-        put_u64(&mut out, FAULT_ADDRESS, if faulting { info.fields[0] } else { 0 });
+        put_u64(
+            &mut out,
+            FAULT_ADDRESS,
+            if faulting { info.fields[0] } else { 0 },
+        );
         for (i, reg) in regs.iter().enumerate() {
             put_u64(&mut out, REGS + i * 8, *reg);
         }
@@ -115,7 +124,9 @@ pub mod signal {
                 break;
             }
             if magic == FPSIMD_MAGIC && size >= FPSIMD_SIZE {
-                FpState::from_bytes(&saved[at + 8..at + FPSIMD_SIZE]).ok_or(Errno::EFAULT)?.install();
+                FpState::from_bytes(&saved[at + 8..at + FPSIMD_SIZE])
+                    .ok_or(Errno::EFAULT)?
+                    .install();
             }
             at += size;
         }

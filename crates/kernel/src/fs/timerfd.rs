@@ -27,13 +27,20 @@ pub struct TimerFd {
 
 impl TimerFd {
     pub fn new(realtime: bool) -> Self {
-        let shared = Arc::new(Shared { expirations: AtomicU64::new(0), hub: PollHub::new() });
+        let shared = Arc::new(Shared {
+            expirations: AtomicU64::new(0),
+            hub: PollHub::new(),
+        });
         let on_fire = shared.clone();
         let timer = Periodic::new(move |periods| {
             on_fire.expirations.fetch_add(periods, Ordering::AcqRel);
             on_fire.hub.notify();
         });
-        Self { shared, timer, realtime }
+        Self {
+            shared,
+            timer,
+            realtime,
+        }
     }
 
     /// Arms the timer to fire at `deadline` (since boot) and then every
@@ -64,12 +71,18 @@ impl File for TimerFd {
             if nonblock {
                 return Err(Errno::EAGAIN);
             }
-            wait_result(self.shared.hub.wait(None, || self.shared.expirations.load(Ordering::Acquire) != 0))?;
+            wait_result(self.shared.hub.wait(None, || {
+                self.shared.expirations.load(Ordering::Acquire) != 0
+            }))?;
         }
     }
 
     fn poll(&self) -> Events {
-        if self.shared.expirations.load(Ordering::Acquire) != 0 { POLLIN } else { 0 }
+        if self.shared.expirations.load(Ordering::Acquire) != 0 {
+            POLLIN
+        } else {
+            0
+        }
     }
 
     fn hub(&self) -> Option<&PollHub> {
@@ -77,7 +90,12 @@ impl File for TimerFd {
     }
 
     fn stat(&self) -> Stat {
-        Stat { mode: 0o600, nlink: 1, blksize: 4096, ..Stat::default() }
+        Stat {
+            mode: 0o600,
+            nlink: 1,
+            blksize: 4096,
+            ..Stat::default()
+        }
     }
 
     fn as_any(&self) -> &dyn Any {

@@ -19,7 +19,11 @@ pub struct EventFd {
 
 impl EventFd {
     pub fn new(initial: u64, semaphore: bool) -> Self {
-        Self { count: SpinLock::new(initial), semaphore, hub: PollHub::new() }
+        Self {
+            count: SpinLock::new(initial),
+            semaphore,
+            hub: PollHub::new(),
+        }
     }
 }
 
@@ -77,7 +81,12 @@ impl File for EventFd {
             if nonblock {
                 return Err(Errno::EAGAIN);
             }
-            wait_result(self.hub.wait(None, || self.count.lock().checked_add(add).is_some_and(|s| s != u64::MAX)))?;
+            wait_result(self.hub.wait(None, || {
+                self.count
+                    .lock()
+                    .checked_add(add)
+                    .is_some_and(|s| s != u64::MAX)
+            }))?;
         }
     }
 
@@ -98,7 +107,12 @@ impl File for EventFd {
     }
 
     fn stat(&self) -> Stat {
-        Stat { mode: 0o600, nlink: 1, blksize: 4096, ..Stat::default() }
+        Stat {
+            mode: 0o600,
+            nlink: 1,
+            blksize: 4096,
+            ..Stat::default()
+        }
     }
 
     fn as_any(&self) -> &dyn Any {

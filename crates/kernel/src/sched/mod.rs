@@ -153,12 +153,20 @@ pub fn init_cpu() {
 
 /// The thread running on this CPU.
 pub fn current() -> Arc<Thread> {
-    CPUS[cpu::id()].current.lock().clone().expect("scheduler used before init_cpu")
+    CPUS[cpu::id()]
+        .current
+        .lock()
+        .clone()
+        .expect("scheduler used before init_cpu")
 }
 
 /// The process of the running thread, if it is a user thread.
 pub fn current_process() -> Option<Arc<Process>> {
-    CPUS[cpu::id()].current.lock().as_ref().and_then(|t| t.process.clone())
+    CPUS[cpu::id()]
+        .current
+        .lock()
+        .as_ref()
+        .and_then(|t| t.process.clone())
 }
 
 /// What kind of thread to create.
@@ -251,7 +259,11 @@ fn enqueue(thread: Arc<Thread>) {
     // Prefer the CPU the thread last ran on, unless it is busy and another
     // one has nothing to do.
     let load = |c: usize| CPUS[c].queued.load(Ordering::Relaxed) + usize::from(!is_idle(c));
-    let target = if last < online && load(last) == 0 { last } else { (0..online).min_by_key(|&c| load(c)).unwrap_or(0) };
+    let target = if last < online && load(last) == 0 {
+        last
+    } else {
+        (0..online).min_by_key(|&c| load(c)).unwrap_or(0)
+    };
     let cpu = &CPUS[target];
     {
         // The count changes with the queue locked, so that it never
@@ -274,7 +286,10 @@ fn enqueue(thread: Arc<Thread>) {
 fn is_idle(cpu: usize) -> bool {
     // A racy read: the worst outcome is one interrupt too many or a wake-up
     // that waits for the next slice.
-    CPUS[cpu].current.try_lock().is_none_or(|c| c.as_ref().is_none_or(|t| t.idle))
+    CPUS[cpu]
+        .current
+        .try_lock()
+        .is_none_or(|c| c.as_ref().is_none_or(|t| t.idle))
 }
 
 /// Takes the next thread for this CPU: its own queue first, then another's.
@@ -303,7 +318,11 @@ pub fn schedule() {
     cpu::take_resched();
     let this = cpu::id();
     let cpu = &CPUS[this];
-    let prev = cpu.current.lock().clone().expect("scheduler used before init_cpu");
+    let prev = cpu
+        .current
+        .lock()
+        .clone()
+        .expect("scheduler used before init_cpu");
     let staying = prev.state.load(Ordering::Acquire) == RUNNING;
     let next = match pick_next(this) {
         Some(next) => next,
@@ -322,19 +341,28 @@ pub fn schedule() {
     }
     next.state.store(RUNNING, Ordering::Release);
     next.last_cpu.store(this, Ordering::Relaxed);
-    trace!(Sched, "switch {} ({}) -> {} ({})", prev.tid, prev.name, next.tid, next.name);
+    trace!(
+        Sched,
+        "switch {} ({}) -> {} ({})", prev.tid, prev.name, next.tid, next.name
+    );
     // Load the next thread's address space. A kernel thread keeps whatever
     // is loaded: it never touches user memory.
     if let Some(process) = &next.process {
         let mut space = cpu.space.lock();
-        if !space.as_ref().is_some_and(|s| Arc::ptr_eq(s, &process.space)) {
+        if !space
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(s, &process.space))
+        {
             process.space.activate();
             *space = Some(process.space.clone());
         }
     }
     cpu.switches.fetch_add(1, Ordering::Relaxed);
     let now = arm_timer(this, !next.idle);
-    prev.cpu_ns.fetch_add(now.saturating_sub(prev.since.load(Ordering::Relaxed)), Ordering::Relaxed);
+    prev.cpu_ns.fetch_add(
+        now.saturating_sub(prev.since.load(Ordering::Relaxed)),
+        Ordering::Relaxed,
+    );
     next.since.store(now, Ordering::Relaxed);
     // Nothing that owns a reference may stay on this stack across the
     // switch: the stack of a dead thread is never unwound. The threads move
@@ -351,13 +379,19 @@ pub fn schedule() {
 /// thread's stack, right after every switch.
 fn finish_switch() {
     let cpu = &CPUS[cpu::id()];
-    let Some(prev) = cpu.previous.lock().take() else { return };
+    let Some(prev) = cpu.previous.lock().take() else {
+        return;
+    };
     if prev.idle {
         return;
     }
     match prev.state.load(Ordering::Acquire) {
         DEAD => {}
-        BLOCKING if prev.state.compare_exchange(BLOCKING, BLOCKED, Ordering::AcqRel, Ordering::Acquire).is_ok() => {}
+        BLOCKING
+            if prev
+                .state
+                .compare_exchange(BLOCKING, BLOCKED, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok() => {}
         // Preempted, yielding, or woken before it had finished going to
         // sleep: it wants a CPU again.
         _ => {
@@ -378,7 +412,9 @@ pub fn prepare_to_block() {
 /// Undoes [`prepare_to_block`] when the thread finds it need not sleep.
 pub fn cancel_block() {
     let me = current();
-    let _ = me.state.compare_exchange(BLOCKING, RUNNING, Ordering::AcqRel, Ordering::Acquire);
+    let _ = me
+        .state
+        .compare_exchange(BLOCKING, RUNNING, Ordering::AcqRel, Ordering::Acquire);
 }
 
 /// Makes a sleeping thread runnable. Returns whether it was asleep.
@@ -386,13 +422,21 @@ pub fn wake(thread: &Arc<Thread>) -> bool {
     loop {
         match thread.state.load(Ordering::Acquire) {
             BLOCKED => {
-                if thread.state.compare_exchange(BLOCKED, RUNNABLE, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                if thread
+                    .state
+                    .compare_exchange(BLOCKED, RUNNABLE, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
                     enqueue(thread.clone());
                     return true;
                 }
             }
             BLOCKING => {
-                if thread.state.compare_exchange(BLOCKING, RUNNING, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                if thread
+                    .state
+                    .compare_exchange(BLOCKING, RUNNING, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
                     return true;
                 }
             }
@@ -450,7 +494,10 @@ pub fn timer_tick() {
 pub fn timer_added() {
     let irq = cpu::irq_save();
     let this = cpu::id();
-    let deadline = CPUS[this].slice_end.load(Ordering::Relaxed).min(crate::time::next_deadline());
+    let deadline = CPUS[this]
+        .slice_end
+        .load(Ordering::Relaxed)
+        .min(crate::time::next_deadline());
     time::set_timer((deadline != u64::MAX).then_some(deadline));
     cpu::irq_restore(irq);
 }
@@ -475,7 +522,10 @@ pub fn idle_loop() -> ! {
 pub fn dump() {
     for c in 0..cpu::online() {
         let cpu = &CPUS[c];
-        let current = cpu.current.try_lock().and_then(|c| c.as_ref().map(|t| (t.tid, t.name.clone())));
+        let current = cpu
+            .current
+            .try_lock()
+            .and_then(|c| c.as_ref().map(|t| (t.tid, t.name.clone())));
         println!(
             "cpu{c}: running {:?}, {} queued, {} switches",
             current,

@@ -78,11 +78,17 @@ pub(crate) fn init_cpu() {
         if typer >> 32 == affinity {
             break;
         }
-        assert!(typer & (1 << 4) == 0, "no GIC redistributor for CPU {me:#x}");
+        assert!(
+            typer & (1 << 4) == 0,
+            "no GIC redistributor for CPU {me:#x}"
+        );
         frame += GICR_FRAME;
     }
     // Wake the redistributor and wait until it says it is awake.
-    r.write::<u32>(frame + GICR_WAKER, r.read::<u32>(frame + GICR_WAKER) & !(1 << 1));
+    r.write::<u32>(
+        frame + GICR_WAKER,
+        r.read::<u32>(frame + GICR_WAKER) & !(1 << 1),
+    );
     while r.read::<u32>(frame + GICR_WAKER) & (1 << 2) != 0 {
         core::hint::spin_loop();
     }
@@ -113,7 +119,14 @@ pub(crate) fn enable_spi(intid: u32, edge: bool) {
     let cfg = GICD_ICFGR + (intid / 16) * 4;
     let shift = (intid % 16) * 2 + 1;
     let value = d.read::<u32>(cfg);
-    d.write::<u32>(cfg, if edge { value | (1 << shift) } else { value & !(1 << shift) });
+    d.write::<u32>(
+        cfg,
+        if edge {
+            value | (1 << shift)
+        } else {
+            value & !(1 << shift)
+        },
+    );
     d.write::<u32>(GICD_ISENABLER + (intid / 32) * 4, 1 << (intid % 32));
 }
 
@@ -121,7 +134,9 @@ pub(crate) fn enable_spi(intid: u32, edge: bool) {
 pub(crate) fn acknowledge() -> Option<u32> {
     let iar: u64;
     // SAFETY: reading ICC_IAR1_EL1 acknowledges an interrupt for this CPU.
-    unsafe { asm!("mrs {}, S3_0_C12_C12_0", out(reg) iar, options(nomem, nostack, preserves_flags)) };
+    unsafe {
+        asm!("mrs {}, S3_0_C12_C12_0", out(reg) iar, options(nomem, nostack, preserves_flags))
+    };
     let intid = (iar & 0xff_ffff) as u32;
     (intid < 1020).then_some(intid)
 }
@@ -137,7 +152,10 @@ pub(crate) fn send_sgi(mpidr: u64, sgi: u32) {
     let aff2 = (mpidr >> 16) & 0xff;
     let aff1 = (mpidr >> 8) & 0xff;
     let aff0 = mpidr & 0xf;
-    sysreg_write!("S3_0_C12_C11_5", (aff3 << 48) | (aff2 << 32) | (u64::from(sgi) << 24) | (aff1 << 16) | (1 << aff0));
+    sysreg_write!(
+        "S3_0_C12_C11_5",
+        (aff3 << 48) | (aff2 << 32) | (u64::from(sgi) << 24) | (aff1 << 16) | (1 << aff0)
+    );
 }
 
 /// Sends software interrupt `sgi` to every CPU but this one.

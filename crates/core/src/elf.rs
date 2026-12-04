@@ -102,7 +102,12 @@ impl Elf {
             return Err(ElfError::BadMagic);
         }
         // 64-bit, little-endian, version 1, headers of the sizes this reads.
-        if h[4] != 2 || h[5] != 1 || h[6] != 1 || u32_at(h, 20) != 1 || u16_at(h, 54) as usize != PHDR_SIZE {
+        if h[4] != 2
+            || h[5] != 1
+            || h[6] != 1
+            || u32_at(h, 20) != 1
+            || u16_at(h, 54) as usize != PHDR_SIZE
+        {
             return Err(ElfError::BadFormat);
         }
         if u16_at(h, 18) != machine.id() {
@@ -117,7 +122,12 @@ impl Elf {
         if phnum == 0 || phnum > MAX_PHDRS {
             return Err(ElfError::BadSegment);
         }
-        Ok(Self { pie, entry: u64_at(h, 24), phoff: u64_at(h, 32), phnum })
+        Ok(Self {
+            pie,
+            entry: u64_at(h, 24),
+            phoff: u64_at(h, 32),
+            phnum,
+        })
     }
 
     /// Bytes the program header table takes in the file.
@@ -128,7 +138,11 @@ impl Elf {
     /// Decodes the program headers from `table`, the `phdr_bytes()` bytes at
     /// file offset `phoff`, checking each loadable segment against
     /// `file_len` and against address overflow.
-    pub fn segments<'a>(&self, table: &'a [u8], file_len: u64) -> Result<impl Iterator<Item = Segment> + use<'a>, ElfError> {
+    pub fn segments<'a>(
+        &self,
+        table: &'a [u8],
+        file_len: u64,
+    ) -> Result<impl Iterator<Item = Segment> + use<'a>, ElfError> {
         let table = table.get(..self.phdr_bytes()).ok_or(ElfError::Truncated)?;
         let decode = |p: &[u8]| Segment {
             kind: u32_at(p, 0),
@@ -143,7 +157,10 @@ impl Elf {
             if s.kind != PT_LOAD && s.kind != PT_INTERP && s.kind != PT_TLS {
                 continue;
             }
-            let in_file = s.offset.checked_add(s.file_size).is_some_and(|end| end <= file_len);
+            let in_file = s
+                .offset
+                .checked_add(s.file_size)
+                .is_some_and(|end| end <= file_len);
             let in_memory = s.vaddr.checked_add(s.mem_size).is_some();
             // A loadable segment must keep file offset and address congruent
             // modulo the page size, or it cannot be mapped from the file.
@@ -201,21 +218,39 @@ pub(crate) mod tests {
         assert_eq!(elf.entry, 0x40_1000);
         let segs = segments(&f).unwrap();
         assert_eq!(segs.len(), 1);
-        assert_eq!((segs[0].vaddr, segs[0].file_size, segs[0].mem_size), (0x40_1100, 0x100, 0x300));
+        assert_eq!(
+            (segs[0].vaddr, segs[0].file_size, segs[0].mem_size),
+            (0x40_1100, 0x100, 0x300)
+        );
         assert!(Elf::parse(&sample(62, 3), Machine::X86_64).unwrap().pie);
     }
 
     #[test]
     fn rejects_what_it_cannot_run() {
-        assert_eq!(Elf::parse(&sample(62, 2)[..40], Machine::X86_64).err(), Some(ElfError::Truncated));
-        assert_eq!(Elf::parse(&sample(183, 2), Machine::X86_64).err(), Some(ElfError::WrongMachine));
-        assert_eq!(Elf::parse(&sample(62, 1), Machine::X86_64).err(), Some(ElfError::NotExecutable));
+        assert_eq!(
+            Elf::parse(&sample(62, 2)[..40], Machine::X86_64).err(),
+            Some(ElfError::Truncated)
+        );
+        assert_eq!(
+            Elf::parse(&sample(183, 2), Machine::X86_64).err(),
+            Some(ElfError::WrongMachine)
+        );
+        assert_eq!(
+            Elf::parse(&sample(62, 1), Machine::X86_64).err(),
+            Some(ElfError::NotExecutable)
+        );
         let mut f = sample(62, 2);
         f[0] = 0;
-        assert_eq!(Elf::parse(&f, Machine::X86_64).err(), Some(ElfError::BadMagic));
+        assert_eq!(
+            Elf::parse(&f, Machine::X86_64).err(),
+            Some(ElfError::BadMagic)
+        );
         let mut f = sample(62, 2);
         f[4] = 1;
-        assert_eq!(Elf::parse(&f, Machine::X86_64).err(), Some(ElfError::BadFormat));
+        assert_eq!(
+            Elf::parse(&f, Machine::X86_64).err(),
+            Some(ElfError::BadFormat)
+        );
     }
 
     #[test]

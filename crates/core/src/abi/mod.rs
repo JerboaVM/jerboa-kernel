@@ -5,5 +5,5 @@
 //! needs).
 
 pub mod errno;
-pub mod syscalls;
 pub mod stat;
+pub mod syscalls;

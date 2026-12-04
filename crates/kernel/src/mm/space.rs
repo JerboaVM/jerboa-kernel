@@ -76,9 +76,16 @@ impl Mapping {
     fn tail(&self, skip: usize) -> Mapping {
         let backing = match self.backing {
             Backing::Anonymous => Backing::Anonymous,
-            Backing::Payload { addr, len } => Backing::Payload { addr: PhysAddr(addr.0 + skip as u64), len: len.saturating_sub(skip) },
+            Backing::Payload { addr, len } => Backing::Payload {
+                addr: PhysAddr(addr.0 + skip as u64),
+                len: len.saturating_sub(skip),
+            },
         };
-        Mapping { end: self.end, perm: self.perm, backing }
+        Mapping {
+            end: self.end,
+            perm: self.perm,
+            backing,
+        }
     }
 }
 
@@ -140,7 +147,15 @@ impl AddressSpace {
     pub fn new(layout: Layout) -> Option<Arc<Self>> {
         let table = PageTable::new()?;
         Some(Arc::new(Self {
-            inner: SpinLock::new(Inner { table, mappings: BTreeMap::new(), hidden: BTreeMap::new(), brk_start: 0, brk: 0, layout, shared: false }),
+            inner: SpinLock::new(Inner {
+                table,
+                mappings: BTreeMap::new(),
+                hidden: BTreeMap::new(),
+                brk_start: 0,
+                brk: 0,
+                layout,
+                shared: false,
+            }),
             id: NEXT_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
         }))
     }
@@ -161,12 +176,22 @@ impl AddressSpace {
     }
 
     /// Maps `len` bytes where `place` says. Returns the address.
-    pub fn map(&self, place: Place, len: usize, perm: Perm, backing: Backing) -> Result<usize, Errno> {
+    pub fn map(
+        &self,
+        place: Place,
+        len: usize,
+        perm: Perm,
+        backing: Backing,
+    ) -> Result<usize, Errno> {
         if len == 0 {
             return Err(Errno::EINVAL);
         }
         let len = align_up(len, PAGE_SIZE);
-        let valid = |addr: usize| addr % PAGE_SIZE == 0 && addr >= MAP_MIN && addr.checked_add(len).is_some_and(|end| end <= USER_END);
+        let valid = |addr: usize| {
+            addr % PAGE_SIZE == 0
+                && addr >= MAP_MIN
+                && addr.checked_add(len).is_some_and(|end| end <= USER_END)
+        };
         let mut inner = self.inner.lock();
         let start = match place {
             Place::Fixed(addr) => {
@@ -185,12 +210,25 @@ impl AddressSpace {
                 }
                 addr
             }
-            Place::Hint(addr) if valid(align_down(addr, PAGE_SIZE)) && inner.is_free(align_down(addr, PAGE_SIZE), align_down(addr, PAGE_SIZE) + len) => {
+            Place::Hint(addr)
+                if valid(align_down(addr, PAGE_SIZE))
+                    && inner.is_free(
+                        align_down(addr, PAGE_SIZE),
+                        align_down(addr, PAGE_SIZE) + len,
+                    ) =>
+            {
                 align_down(addr, PAGE_SIZE)
             }
             Place::Hint(_) | Place::Any => inner.find_gap(len).ok_or(Errno::ENOMEM)?,
         };
-        inner.mappings.insert(start, Mapping { end: start + len, perm, backing });
+        inner.mappings.insert(
+            start,
+            Mapping {
+                end: start + len,
+                perm,
+                backing,
+            },
+        );
         inner.merge(start);
         inner.merge(start + len);
         Ok(start)
@@ -201,13 +239,22 @@ impl AddressSpace {
     pub fn discard(&self, addr: usize, len: usize) -> Result<(), Errno> {
         let end = check_range(addr, len)?;
         let mut inner = self.inner.lock();
-        let Inner { table, mappings, hidden, .. } = &mut *inner;
+        let Inner {
+            table,
+            mappings,
+            hidden,
+            ..
+        } = &mut *inner;
         // Only anonymous memory forgets: a page of the program image must
         // come back with the image's contents, which a later fault does
         // by itself, so those pages are dropped as well.
         let mut at = addr;
         while at < end {
-            let Some((start, m)) = mappings.range(..end).rfind(|(s, m)| **s <= at && at < m.end).map(|(s, m)| (*s, *m)) else {
+            let Some((start, m)) = mappings
+                .range(..end)
+                .rfind(|(s, m)| **s <= at && at < m.end)
+                .map(|(s, m)| (*s, *m))
+            else {
                 return Err(Errno::ENOMEM);
             };
             let _ = start;
@@ -223,7 +270,9 @@ impl AddressSpace {
 
     /// Whether all of `addr..addr + len` is mapped.
     pub fn is_mapped(&self, addr: usize, len: usize) -> bool {
-        let Ok(end) = check_range(addr, len) else { return false };
+        let Ok(end) = check_range(addr, len) else {
+            return false;
+        };
         let inner = self.inner.lock();
         let mut at = addr;
         while at < end {
@@ -237,12 +286,22 @@ impl AddressSpace {
 
     /// `mremap`: changes the size of the mapping at `old`, moving it if it
     /// cannot grow in place and `may_move` allows. Returns its address.
-    pub fn remap(&self, old: usize, old_len: usize, new_len: usize, may_move: bool, fixed: Option<usize>) -> Result<usize, Errno> {
+    pub fn remap(
+        &self,
+        old: usize,
+        old_len: usize,
+        new_len: usize,
+        may_move: bool,
+        fixed: Option<usize>,
+    ) -> Result<usize, Errno> {
         if old % PAGE_SIZE != 0 || new_len == 0 {
             return Err(Errno::EINVAL);
         }
         let (old_len, new_len) = (align_up(old_len, PAGE_SIZE), align_up(new_len, PAGE_SIZE));
-        let old_end = old.checked_add(old_len).filter(|e| *e <= USER_END).ok_or(Errno::EINVAL)?;
+        let old_end = old
+            .checked_add(old_len)
+            .filter(|e| *e <= USER_END)
+            .ok_or(Errno::EINVAL)?;
         let mut inner = self.inner.lock();
         // The whole old range must be one piece of anonymous memory.
         let (_, m) = inner.find(old).ok_or(Errno::EFAULT)?;
@@ -251,7 +310,10 @@ impl AddressSpace {
         }
         let perm = m.perm;
         if let Some(target) = fixed {
-            if target % PAGE_SIZE != 0 || target < MAP_MIN || target.checked_add(new_len).is_none_or(|e| e > USER_END) {
+            if target % PAGE_SIZE != 0
+                || target < MAP_MIN
+                || target.checked_add(new_len).is_none_or(|e| e > USER_END)
+            {
                 return Err(Errno::EINVAL);
             }
             // The two ranges must not overlap.
@@ -274,7 +336,14 @@ impl AddressSpace {
         // Growing: in place when what follows is free.
         if old + new_len <= USER_END && inner.is_free(old_end, old + new_len) {
             inner.split(old_end);
-            inner.mappings.insert(old_end, Mapping { end: old + new_len, perm, backing: Backing::Anonymous });
+            inner.mappings.insert(
+                old_end,
+                Mapping {
+                    end: old + new_len,
+                    perm,
+                    backing: Backing::Anonymous,
+                },
+            );
             inner.merge(old_end);
             inner.merge(old + new_len);
             return Ok(old);
@@ -307,7 +376,13 @@ impl AddressSpace {
         }
         inner.split(addr);
         inner.split(end);
-        let Inner { table, mappings, hidden, shared, .. } = &mut *inner;
+        let Inner {
+            table,
+            mappings,
+            hidden,
+            shared,
+            ..
+        } = &mut *inner;
         for (_, m) in mappings.range_mut(addr..end) {
             m.perm = perm;
         }
@@ -360,13 +435,25 @@ impl AddressSpace {
         }
         let (old_end, new_end) = (align_up(old, PAGE_SIZE), align_up(new, PAGE_SIZE));
         if new_end > old_end {
-            if inner.mappings.range(..new_end).next_back().is_some_and(|(_, m)| m.end > old_end) {
+            if inner
+                .mappings
+                .range(..new_end)
+                .next_back()
+                .is_some_and(|(_, m)| m.end > old_end)
+            {
                 return old;
             }
             // The heap is not one mapping: the C library changes the
             // permissions of parts of it, which splits it. The new piece
             // joins what is before it when the two are alike.
-            inner.mappings.insert(old_end, Mapping { end: new_end, perm: Perm::RW, backing: Backing::Anonymous });
+            inner.mappings.insert(
+                old_end,
+                Mapping {
+                    end: new_end,
+                    perm: Perm::RW,
+                    backing: Backing::Anonymous,
+                },
+            );
             inner.merge(old_end);
         } else if new_end < old_end {
             inner.remove(new_end, old_end);
@@ -380,10 +467,16 @@ impl AddressSpace {
     pub fn dump(&self) {
         let inner = self.inner.lock();
         for (start, m) in inner.mappings.iter() {
-            crate::klog!("  {:012x}-{:012x} perm {:03b} {}", start, m.end, m.perm.0, match m.backing {
-                Backing::Anonymous => "anonymous",
-                Backing::Payload { .. } => "image",
-            });
+            crate::klog!(
+                "  {:012x}-{:012x} perm {:03b} {}",
+                start,
+                m.end,
+                m.perm.0,
+                match m.backing {
+                    Backing::Anonymous => "anonymous",
+                    Backing::Payload { .. } => "image",
+                }
+            );
         }
         crate::klog!("  brk {:x}-{:x}", inner.brk_start, inner.brk);
     }
@@ -393,7 +486,13 @@ impl AddressSpace {
     pub fn handle_fault(&self, addr: usize, write: bool, exec: bool) -> Result<(), FaultError> {
         let mut inner = self.inner.lock();
         let (start, mapping) = inner.find(addr).ok_or(FaultError::Unmapped)?;
-        let needed = if exec { Perm::X } else if write { Perm::W } else { Perm::R };
+        let needed = if exec {
+            Perm::X
+        } else if write {
+            Perm::W
+        } else {
+            Perm::R
+        };
         let prot = mapping.perm.prot().ok_or(FaultError::Denied)?;
         if !mapping.perm.allows(needed) && !(needed == Perm::R && mapping.perm.0 != 0) {
             return Err(FaultError::Denied);
@@ -408,7 +507,10 @@ impl AddressSpace {
                 } else {
                     let copy = Frame::alloc().ok_or(FaultError::OutOfMemory)?;
                     jk_hal::frame::copy(copy.addr(), pa);
-                    let old = inner.table.replace(page, copy.into_raw(), prot).expect("page was mapped");
+                    let old = inner
+                        .table
+                        .replace(page, copy.into_raw(), prot)
+                        .expect("page was mapped");
                     drop(Frame::from_raw(old));
                 }
             }
@@ -423,7 +525,12 @@ impl AddressSpace {
                     let off = page - start;
                     if off < len {
                         let n = (len - off).min(PAGE_SIZE);
-                        jk_hal::frame::write_from_phys(frame.addr(), 0, PhysAddr(src.0 + off as u64), n);
+                        jk_hal::frame::write_from_phys(
+                            frame.addr(),
+                            0,
+                            PhysAddr(src.0 + off as u64),
+                            n,
+                        );
                     }
                 }
                 frame
@@ -448,7 +555,8 @@ impl AddressSpace {
             let va = addr + done;
             let page = align_down(va, PAGE_SIZE);
             let n = (PAGE_SIZE - (va - page)).min(data.len() - done);
-            self.handle_fault(va, true, false).map_err(|_| Errno::EFAULT)?;
+            self.handle_fault(va, true, false)
+                .map_err(|_| Errno::EFAULT)?;
             let inner = self.inner.lock();
             let (pa, _) = inner.table.translate(page).ok_or(Errno::EFAULT)?;
             jk_hal::frame::write(pa, va - page, &data[done..done + n]);
@@ -460,7 +568,10 @@ impl AddressSpace {
     /// `(mappings, bytes mapped)`, for the state dump.
     pub fn stats(&self) -> (usize, usize) {
         let inner = self.inner.lock();
-        (inner.mappings.len(), inner.mappings.iter().map(|(s, m)| m.end - s).sum())
+        (
+            inner.mappings.len(),
+            inner.mappings.iter().map(|(s, m)| m.end - s).sum(),
+        )
     }
 }
 
@@ -468,28 +579,56 @@ fn check_range(addr: usize, len: usize) -> Result<usize, Errno> {
     if addr % PAGE_SIZE != 0 || len == 0 {
         return Err(Errno::EINVAL);
     }
-    let end = addr.checked_add(align_up(len, PAGE_SIZE)).ok_or(Errno::EINVAL)?;
-    if end > USER_END { Err(Errno::EINVAL) } else { Ok(end) }
+    let end = addr
+        .checked_add(align_up(len, PAGE_SIZE))
+        .ok_or(Errno::EINVAL)?;
+    if end > USER_END {
+        Err(Errno::EINVAL)
+    } else {
+        Ok(end)
+    }
 }
 
 impl Inner {
     /// Whether nothing is mapped in `start..end`.
     fn is_free(&self, start: usize, end: usize) -> bool {
-        self.mappings.range(..end).next_back().is_none_or(|(_, m)| m.end <= start)
+        self.mappings
+            .range(..end)
+            .next_back()
+            .is_none_or(|(_, m)| m.end <= start)
     }
 
     /// Moves the pages of `old..old + len` to `new` and maps `new_len`
     /// bytes there with `perm`. The target range must be free.
-    fn relocate(&mut self, old: usize, len: usize, new: usize, new_len: usize, perm: Perm) -> Result<(), Errno> {
+    fn relocate(
+        &mut self,
+        old: usize,
+        len: usize,
+        new: usize,
+        new_len: usize,
+        perm: Perm,
+    ) -> Result<(), Errno> {
         self.split(old);
         self.split(old + len);
-        let moved: alloc::vec::Vec<usize> = self.mappings.range(old..old + len).map(|(s, _)| *s).collect();
+        let moved: alloc::vec::Vec<usize> = self
+            .mappings
+            .range(old..old + len)
+            .map(|(s, _)| *s)
+            .collect();
         for s in moved {
             self.mappings.remove(&s);
         }
-        self.mappings.insert(new, Mapping { end: new + new_len, perm, backing: Backing::Anonymous });
+        self.mappings.insert(
+            new,
+            Mapping {
+                end: new + new_len,
+                perm,
+                backing: Backing::Anonymous,
+            },
+        );
         let mut pages = alloc::vec::Vec::new();
-        self.table.unmap(old, old + len, |va, pa| pages.push((va, pa)));
+        self.table
+            .unmap(old, old + len, |va, pa| pages.push((va, pa)));
         let prot = perm.prot();
         for (va, pa) in pages {
             let frame = Frame::from_raw(pa);
@@ -508,7 +647,11 @@ impl Inner {
                 }
             }
         }
-        let hidden: alloc::vec::Vec<usize> = self.hidden.range(old..old + len).map(|(va, _)| *va).collect();
+        let hidden: alloc::vec::Vec<usize> = self
+            .hidden
+            .range(old..old + len)
+            .map(|(va, _)| *va)
+            .collect();
         for va in hidden {
             if let Some(frame) = self.hidden.remove(&va) {
                 self.hidden.insert(new + (va - old), frame);
@@ -521,7 +664,11 @@ impl Inner {
 
     /// The mapping that covers `addr`, with its start.
     fn find(&self, addr: usize) -> Option<(usize, Mapping)> {
-        self.mappings.range(..=addr).next_back().filter(|(_, m)| addr < m.end).map(|(s, m)| (*s, *m))
+        self.mappings
+            .range(..=addr)
+            .next_back()
+            .filter(|(_, m)| addr < m.end)
+            .map(|(s, m)| (*s, *m))
     }
 
     /// Splits the mapping that spans `at`, if any, so that `at` is a boundary.
@@ -530,7 +677,10 @@ impl Inner {
             && start < at
         {
             self.mappings.insert(at, m.tail(at - start));
-            self.mappings.get_mut(&start).expect("mapping found above").end = at;
+            self.mappings
+                .get_mut(&start)
+                .expect("mapping found above")
+                .end = at;
         }
     }
 
@@ -539,11 +689,18 @@ impl Inner {
     /// program that maps or protects page by page does not leave one
     /// mapping per page behind.
     fn merge(&mut self, at: usize) {
-        let Some(&next) = self.mappings.get(&at) else { return };
-        let Some((_, prev)) = self.mappings.range_mut(..at).next_back() else { return };
+        let Some(&next) = self.mappings.get(&at) else {
+            return;
+        };
+        let Some((_, prev)) = self.mappings.range_mut(..at).next_back() else {
+            return;
+        };
         if prev.end == at
             && prev.perm == next.perm
-            && matches!((prev.backing, next.backing), (Backing::Anonymous, Backing::Anonymous))
+            && matches!(
+                (prev.backing, next.backing),
+                (Backing::Anonymous, Backing::Anonymous)
+            )
         {
             prev.end = next.end;
             self.mappings.remove(&at);
@@ -554,15 +711,18 @@ impl Inner {
     fn remove(&mut self, start: usize, end: usize) {
         self.split(start);
         self.split(end);
-        let gone: alloc::vec::Vec<usize> = self.mappings.range(start..end).map(|(s, _)| *s).collect();
+        let gone: alloc::vec::Vec<usize> =
+            self.mappings.range(start..end).map(|(s, _)| *s).collect();
         if gone.is_empty() {
             return;
         }
         for s in gone {
             self.mappings.remove(&s);
         }
-        self.table.unmap(start, end, |_, pa| drop(Frame::from_raw(pa)));
-        let hidden: alloc::vec::Vec<usize> = self.hidden.range(start..end).map(|(va, _)| *va).collect();
+        self.table
+            .unmap(start, end, |_, pa| drop(Frame::from_raw(pa)));
+        let hidden: alloc::vec::Vec<usize> =
+            self.hidden.range(start..end).map(|(va, _)| *va).collect();
         for va in hidden {
             self.hidden.remove(&va);
         }
@@ -587,6 +747,7 @@ impl Drop for Inner {
     fn drop(&mut self) {
         // Give back every frame the page table still references; the table
         // itself frees its own pages when it is dropped after this.
-        self.table.unmap(0, USER_END, |_, pa| drop(Frame::from_raw(pa)));
+        self.table
+            .unmap(0, USER_END, |_, pa| drop(Frame::from_raw(pa)));
     }
 }

@@ -18,7 +18,14 @@ fn render() -> String {
          - **stub**: accepted and answered with a fixed result; the note says which.\n\n",
     );
     let count = |l: Level| TABLE.iter().filter(|i| i.level == l).count();
-    let _ = writeln!(s, "{} calls: {} full, {} partial, {} stubs.\n", TABLE.len(), count(Level::Full), count(Level::Partial), count(Level::Stub));
+    let _ = writeln!(
+        s,
+        "{} calls: {} full, {} partial, {} stubs.\n",
+        TABLE.len(),
+        count(Level::Full),
+        count(Level::Partial),
+        count(Level::Stub)
+    );
     s.push_str("| Call | x86_64 | ARM64 | Level | Note |\n|---|---|---|---|---|\n");
     let number = |n: Option<u16>| n.map_or("n/a".to_string(), |n| n.to_string());
     for i in TABLE {
@@ -27,7 +34,15 @@ fn render() -> String {
             Level::Partial => "partial",
             Level::Stub => "stub",
         };
-        let _ = writeln!(s, "| `{}` | {} | {} | {} | {} |", i.name, number(i.x86_64), number(i.aarch64), level, i.note);
+        let _ = writeln!(
+            s,
+            "| `{}` | {} | {} | {} | {} |",
+            i.name,
+            number(i.x86_64),
+            number(i.aarch64),
+            level,
+            i.note
+        );
     }
     s
 }
@@ -38,11 +53,15 @@ pub fn run(check: bool) -> Result<u8, String> {
     if check {
         let on_disk = std::fs::read_to_string(&path).unwrap_or_default();
         if on_disk != text {
-            return Err(format!("{} is out of date: run `cargo xtask syscalls`", path.display()));
+            return Err(format!(
+                "{} is out of date: run `cargo xtask syscalls`",
+                path.display()
+            ));
         }
         return Ok(0);
     }
-    std::fs::create_dir_all(path.parent().expect("docs/ has a parent")).map_err(|e| format!("docs: {e}"))?;
+    std::fs::create_dir_all(path.parent().expect("docs/ has a parent"))
+        .map_err(|e| format!("docs: {e}"))?;
     std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
     println!("wrote {}", path.display());
     Ok(0)

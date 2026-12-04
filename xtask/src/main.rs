@@ -35,13 +35,19 @@ impl Arch {
             "aarch64" | "arm64" => Ok(vec![Arch::Aarch64]),
             "x86_64" | "amd64" => Ok(vec![Arch::X86_64]),
             "all" => Ok(Arch::ALL.to_vec()),
-            _ => Err(format!("unknown architecture {s:?}: aarch64, x86_64 or all")),
+            _ => Err(format!(
+                "unknown architecture {s:?}: aarch64, x86_64 or all"
+            )),
         }
     }
 
     /// The architecture of the machine running this command.
     pub fn host() -> Arch {
-        if cfg!(target_arch = "x86_64") { Arch::X86_64 } else { Arch::Aarch64 }
+        if cfg!(target_arch = "x86_64") {
+            Arch::X86_64
+        } else {
+            Arch::Aarch64
+        }
     }
 
     /// The target the kernel is built for.
@@ -95,21 +101,33 @@ pub struct Options {
 }
 
 pub fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("xtask is inside the workspace").to_path_buf()
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask is inside the workspace")
+        .to_path_buf()
 }
 
 /// The directory of LLVM tools that comes with the toolchain.
 pub fn llvm_tool(name: &str) -> Result<PathBuf, String> {
-    let out = Command::new("rustc").arg("--print").arg("sysroot").output().map_err(|e| format!("rustc: {e}"))?;
+    let out = Command::new("rustc")
+        .arg("--print")
+        .arg("sysroot")
+        .output()
+        .map_err(|e| format!("rustc: {e}"))?;
     let sysroot = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
     let rustlib = sysroot.join("lib/rustlib");
-    for entry in std::fs::read_dir(&rustlib).map_err(|e| format!("{}: {e}", rustlib.display()))?.flatten() {
+    for entry in std::fs::read_dir(&rustlib)
+        .map_err(|e| format!("{}: {e}", rustlib.display()))?
+        .flatten()
+    {
         let tool = entry.path().join("bin").join(name);
         if tool.exists() {
             return Ok(tool);
         }
     }
-    Err(format!("{name} not found: install it with `rustup component add llvm-tools`"))
+    Err(format!(
+        "{name} not found: install it with `rustup component add llvm-tools`"
+    ))
 }
 
 fn profile(release: bool) -> &'static str {
@@ -117,19 +135,31 @@ fn profile(release: bool) -> &'static str {
 }
 
 pub fn kernel_path(arch: Arch, release: bool) -> PathBuf {
-    root().join("target").join(arch.kernel_target()).join(profile(release)).join("jkernel")
+    root()
+        .join("target")
+        .join(arch.kernel_target())
+        .join(profile(release))
+        .join("jkernel")
 }
 
 fn run(cmd: &mut Command) -> Result<(), String> {
-    let status = cmd.status().map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
-    if status.success() { Ok(()) } else { Err(format!("{:?} failed: {status}", cmd.get_program())) }
+    let status = cmd
+        .status()
+        .map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{:?} failed: {status}", cmd.get_program()))
+    }
 }
 
 fn cargo(dir: &Path) -> Command {
     let mut c = Command::new("cargo");
     // The flags cargo set for building xtask itself must not reach a build
     // for another target.
-    c.current_dir(dir).env_remove("RUSTFLAGS").env_remove("CARGO_ENCODED_RUSTFLAGS");
+    c.current_dir(dir)
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS");
     c
 }
 
@@ -146,30 +176,50 @@ pub fn build_kernel(arch: Arch, release: bool) -> Result<PathBuf, String> {
 /// The C cross compiler for static glibc programs, if it is installed.
 fn glibc_cc(arch: Arch) -> Option<String> {
     let cc = format!("{}-linux-gnu-gcc", arch.name());
-    Command::new(&cc).arg("--version").output().ok().filter(|o| o.status.success()).map(|_| cc)
+    Command::new(&cc)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|_| cc)
 }
 
 /// Builds a test program and returns its path, or `None` when the tool it
 /// needs is not installed.
 pub fn build_program(arch: Arch, name: &str) -> Result<Option<PathBuf>, String> {
     let user = root().join("user");
-    let kind = PROGRAMS.iter().find(|(n, _)| *n == name).map(|(_, k)| *k).ok_or_else(|| {
-        let names: Vec<&str> = PROGRAMS.iter().map(|(n, _)| *n).collect();
-        format!("unknown program {name:?}: one of {}", names.join(", "))
-    })?;
+    let kind = PROGRAMS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, k)| *k)
+        .ok_or_else(|| {
+            let names: Vec<&str> = PROGRAMS.iter().map(|(n, _)| *n).collect();
+            format!("unknown program {name:?}: one of {}", names.join(", "))
+        })?;
     let target = match kind {
         Kind::Raw => arch.kernel_target().to_string(),
         Kind::Musl => format!("{}-unknown-linux-musl", arch.name()),
         Kind::Glibc => {
-            let Some(cc) = glibc_cc(arch) else { return Ok(None) };
-            let dir = user.join("target").join(format!("{}-linux-gnu", arch.name()));
+            let Some(cc) = glibc_cc(arch) else {
+                return Ok(None);
+            };
+            let dir = user
+                .join("target")
+                .join(format!("{}-linux-gnu", arch.name()));
             std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             let out = dir.join(name);
-            run(Command::new(cc).args(["-static", "-O1", "-Wall", "-Werror", "-pthread", "-o"]).arg(&out).arg(user.join("c").join(format!("{name}.c"))))?;
+            run(Command::new(cc)
+                .args(["-static", "-O1", "-Wall", "-Werror", "-pthread", "-o"])
+                .arg(&out)
+                .arg(user.join("c").join(format!("{name}.c"))))?;
             return Ok(Some(out));
         }
         Kind::Go => {
-            if !Command::new("go").arg("version").output().is_ok_and(|o| o.status.success()) {
+            if !Command::new("go")
+                .arg("version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+            {
                 return Ok(None);
             }
             let goarch = match arch {
@@ -179,14 +229,19 @@ pub fn build_program(arch: Arch, name: &str) -> Result<Option<PathBuf>, String> 
             let out = user.join("target").join(format!("go-{goarch}")).join(name);
             let dir = user.join("go").join(name.trim_start_matches("go-"));
             let mut go = Command::new("go");
-            go.current_dir(&dir).env("GOOS", "linux").env("GOARCH", goarch).env("CGO_ENABLED", "0");
+            go.current_dir(&dir)
+                .env("GOOS", "linux")
+                .env("GOARCH", goarch)
+                .env("CGO_ENABLED", "0");
             go.args(["build", "-trimpath", "-o"]).arg(&out).arg(".");
             run(&mut go)?;
             return Ok(Some(out));
         }
     };
     run(cargo(&user).args(["build", "-p", name, "--target", &target]))?;
-    Ok(Some(user.join("target").join(target).join("debug").join(name)))
+    Ok(Some(
+        user.join("target").join(target).join("debug").join(name),
+    ))
 }
 
 fn parse(args: &[String]) -> Result<Options, String> {
@@ -204,7 +259,11 @@ fn parse(args: &[String]) -> Result<Options, String> {
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        let mut value = |name: &str| it.next().cloned().ok_or_else(|| format!("{name} needs a value"));
+        let mut value = |name: &str| {
+            it.next()
+                .cloned()
+                .ok_or_else(|| format!("{name} needs a value"))
+        };
         match a.as_str() {
             "--arch" => o.archs = Arch::parse(&value("--arch")?)?,
             "--release" => o.release = true,
@@ -213,7 +272,11 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--gdb" => o.gdb = true,
             "--append" => o.append = value("--append")?,
             "--filter" => o.filter = Some(value("--filter")?),
-            "--timeout" => o.timeout_secs = value("--timeout")?.parse().map_err(|e| format!("--timeout: {e}"))?,
+            "--timeout" => {
+                o.timeout_secs = value("--timeout")?
+                    .parse()
+                    .map_err(|e| format!("--timeout: {e}"))?
+            }
             "--check" => o.check = true,
             "--" => {
                 o.rest.extend(it.by_ref().cloned());
@@ -256,7 +319,10 @@ fn main() -> ExitCode {
                 build_kernel(arch, o.release)?;
                 for (name, _) in PROGRAMS {
                     if build_program(arch, name)?.is_none() {
-                        eprintln!("{name} ({}): not built, its compiler is not installed", arch.name());
+                        eprintln!(
+                            "{name} ({}): not built, its compiler is not installed",
+                            arch.name()
+                        );
                     }
                 }
             }

@@ -44,7 +44,10 @@ pub static HEAP: Heap = Heap {
 
 /// Frames the heap holds: `(in size classes, in large allocations)`.
 pub fn usage() -> (usize, usize) {
-    (HEAP.small_frames.load(Ordering::Relaxed), HEAP.large_frames.load(Ordering::Relaxed))
+    (
+        HEAP.small_frames.load(Ordering::Relaxed),
+        HEAP.large_frames.load(Ordering::Relaxed),
+    )
 }
 
 fn class_of(layout: Layout) -> Option<usize> {
@@ -75,7 +78,9 @@ unsafe impl GlobalAlloc for Heap {
         };
         let mut list = self.classes[class].lock();
         if list.0.is_null() {
-            let Some(pa) = upcall::jk_frame_alloc(0) else { return ptr::null_mut() };
+            let Some(pa) = upcall::jk_frame_alloc(0) else {
+                return ptr::null_mut();
+            };
             self.small_frames.fetch_add(1, Ordering::Relaxed);
             let size = 1usize << (class + MIN_SHIFT);
             let base = pa.as_ptr::<u8>();

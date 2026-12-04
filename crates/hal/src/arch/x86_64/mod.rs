@@ -32,20 +32,26 @@ pub(crate) fn image_phys(va: usize) -> u64 {
 
 pub(crate) unsafe fn outb(port: u16, value: u8) {
     // SAFETY: the caller owns the device behind the port.
-    unsafe { asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags)) };
+    unsafe {
+        asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags))
+    };
 }
 
 pub(crate) unsafe fn inb(port: u16) -> u8 {
     let v: u8;
     // SAFETY: the caller owns the device behind the port.
-    unsafe { asm!("in al, dx", in("dx") port, out("al") v, options(nomem, nostack, preserves_flags)) };
+    unsafe {
+        asm!("in al, dx", in("dx") port, out("al") v, options(nomem, nostack, preserves_flags))
+    };
     v
 }
 
 pub(crate) unsafe fn rdmsr(msr: u32) -> u64 {
     let (lo, hi): (u32, u32);
     // SAFETY: the caller names an MSR that exists on this CPU.
-    unsafe { asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags)) };
+    unsafe {
+        asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags))
+    };
     (u64::from(hi) << 32) | u64::from(lo)
 }
 
@@ -73,10 +79,14 @@ pub(crate) fn hardware_random() -> Option<u64> {
         if rdseed {
             // SAFETY: CPUID says the instruction exists; it only writes
             // the two registers named.
-            unsafe { asm!("rdseed {v}", "setc {ok}", v = out(reg) value, ok = out(reg_byte) ok, options(nomem, nostack)) };
+            unsafe {
+                asm!("rdseed {v}", "setc {ok}", v = out(reg) value, ok = out(reg_byte) ok, options(nomem, nostack))
+            };
         } else if rdrand {
             // SAFETY: as above.
-            unsafe { asm!("rdrand {v}", "setc {ok}", v = out(reg) value, ok = out(reg_byte) ok, options(nomem, nostack)) };
+            unsafe {
+                asm!("rdrand {v}", "setc {ok}", v = out(reg) value, ok = out(reg_byte) ok, options(nomem, nostack))
+            };
         } else {
             return None;
         }
@@ -105,8 +115,16 @@ static FEATURES: Once<Features> = Once::new();
 pub(crate) fn features() -> &'static Features {
     FEATURES.call_once(|| {
         let l1 = cpuid(1, 0);
-        let l7 = if cpuid(0, 0)[0] >= 7 { cpuid(7, 0) } else { [0; 4] };
-        let ext = if cpuid(0x8000_0000, 0)[0] >= 0x8000_0001 { cpuid(0x8000_0001, 0) } else { [0; 4] };
+        let l7 = if cpuid(0, 0)[0] >= 7 {
+            cpuid(7, 0)
+        } else {
+            [0; 4]
+        };
+        let ext = if cpuid(0x8000_0000, 0)[0] >= 0x8000_0001 {
+            cpuid(0x8000_0001, 0)
+        } else {
+            [0; 4]
+        };
         let xsave = l1[2] & (1 << 26) != 0;
         let mut xcr0 = 0;
         if xsave {
@@ -261,7 +279,10 @@ fn shootdown(addr: usize) {
     flush_local(addr);
     let others = ONLINE_MASK.load(Ordering::Acquire) & !(1 << cpu::id());
     if others != 0 {
-        while SHOOT_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        while SHOOT_LOCK
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             // The CPU that holds the lock may be waiting for this one.
             service_shootdown();
             core::hint::spin_loop();
@@ -290,7 +311,11 @@ pub(crate) fn tlb_flush_all() {
 static RAM: Once<Regions> = Once::new();
 
 pub(crate) fn is_ram(start: u64, end: u64) -> bool {
-    RAM.get().is_some_and(|ram| ram.as_slice().iter().any(|r| start < r.end && r.start < end))
+    RAM.get().is_some_and(|ram| {
+        ram.as_slice()
+            .iter()
+            .any(|r| start < r.end && r.start < end)
+    })
 }
 
 // Device registers on x86 are reached with plain moves, which every
@@ -481,7 +506,10 @@ pub(crate) fn init_time() {
     }
     assert!(khz > 0, "cannot determine the TSC frequency");
     TSC_KHZ.store(khz, Ordering::Relaxed);
-    NS_PER_TICK.store(((1_000_000u128 << 32) / u128::from(khz)) as u64, Ordering::Relaxed);
+    NS_PER_TICK.store(
+        ((1_000_000u128 << 32) / u128::from(khz)) as u64,
+        Ordering::Relaxed,
+    );
     TSC_BASE.store(rdtsc(), Ordering::Relaxed);
 }
 
@@ -534,7 +562,10 @@ pub(crate) struct UserState {
 
 impl UserState {
     pub(crate) fn new() -> Self {
-        let mut s = Self { fp: [0; FP_AREA], tls: 0 };
+        let mut s = Self {
+            fp: [0; FP_AREA],
+            tls: 0,
+        };
         // The reset state: x87 control word and MXCSR with all exceptions
         // masked. XRSTOR loads MXCSR from here whatever the header says.
         s.fp[0..2].copy_from_slice(&0x037fu16.to_le_bytes());
@@ -616,7 +647,13 @@ unsafe fn fp_load_raw(state: &UserState) {
 /// or the 512 bytes of FXSAVE.
 pub(crate) fn fp_image_len() -> usize {
     static LEN: Once<usize> = Once::new();
-    *LEN.call_once(|| if features().xsave { (cpuid(0xd, 0)[1] as usize).clamp(576, FP_AREA) } else { 512 })
+    *LEN.call_once(|| {
+        if features().xsave {
+            (cpuid(0xd, 0)[1] as usize).clamp(576, FP_AREA)
+        } else {
+            512
+        }
+    })
 }
 
 pub(crate) fn fp_capture(state: &mut UserState) {
@@ -652,7 +689,8 @@ pub(crate) fn fp_read(state: &mut UserState, bytes: &[u8]) {
     let mxcsr = u32::from_le_bytes(state.fp[24..28].try_into().expect("four bytes")) & mask;
     state.fp[24..28].copy_from_slice(&mxcsr.to_le_bytes());
     if features().xsave {
-        let bv = u64::from_le_bytes(state.fp[512..520].try_into().expect("eight bytes")) & features().xcr0;
+        let bv = u64::from_le_bytes(state.fp[512..520].try_into().expect("eight bytes"))
+            & features().xcr0;
         state.fp[512..520].copy_from_slice(&bv.to_le_bytes());
         state.fp[520..576].fill(0);
     }

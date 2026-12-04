@@ -96,7 +96,8 @@ unsafe extern "C" {
     fn read(fd: i32, buf: *mut c_void, len: usize) -> isize;
     fn write(fd: i32, buf: *const c_void, len: usize) -> isize;
     fn close(fd: i32) -> i32;
-    fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
+    fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64)
+    -> *mut c_void;
     fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
     fn __errno_location() -> *mut i32;
 }
@@ -122,13 +123,21 @@ fn set_of(signals: &[i32]) -> SigSet {
 }
 
 fn handle(sig: i32, handler: usize, flags: i32) {
-    let act = SigAction { handler, mask: set_of(&[]), flags, restorer: 0 };
+    let act = SigAction {
+        handler,
+        mask: set_of(&[]),
+        flags,
+        restorer: 0,
+    };
     let r = unsafe { sigaction(sig, &act, std::ptr::null_mut()) };
     assert_eq!(r, 0, "sigaction({sig})");
 }
 
 fn timer_ms(ms: i64, interval_ms: i64) {
-    let t = ITimerVal { interval: [0, interval_ms * 1000], value: [0, ms * 1000] };
+    let t = ITimerVal {
+        interval: [0, interval_ms * 1000],
+        value: [0, ms * 1000],
+    };
     let r = unsafe { setitimer(ITIMER_REAL, &t, std::ptr::null_mut()) };
     assert_eq!(r, 0, "setitimer");
 }
@@ -215,21 +224,40 @@ fn main() {
     handle(SIGUSR1, on_info as *const () as usize, SA_SIGINFO);
     let mut x = std::hint::black_box(1.75f64);
     x *= 4.0;
-    check("kill to oneself succeeds", unsafe { kill(pid, SIGUSR1) } == 0);
+    check(
+        "kill to oneself succeeds",
+        unsafe { kill(pid, SIGUSR1) } == 0,
+    );
     x += 0.125;
-    check("the handler ran before kill returned", RUNS.load(Ordering::SeqCst) == 1);
-    check("the handler got the signal number", LAST_SIGNAL.load(Ordering::SeqCst) == SIGUSR1);
-    check("siginfo says who sent it", LAST_CODE.load(Ordering::SeqCst) == 0 && LAST_FIRST.load(Ordering::SeqCst) as u32 == pid as u32);
+    check(
+        "the handler ran before kill returned",
+        RUNS.load(Ordering::SeqCst) == 1,
+    );
+    check(
+        "the handler got the signal number",
+        LAST_SIGNAL.load(Ordering::SeqCst) == SIGUSR1,
+    );
+    check(
+        "siginfo says who sent it",
+        LAST_CODE.load(Ordering::SeqCst) == 0
+            && LAST_FIRST.load(Ordering::SeqCst) as u32 == pid as u32,
+    );
     check("floating point survives a handler", x == 7.125);
 
     // A blocked signal waits.
     reset();
     let mut old = set_of(&[]);
-    check("a signal can be blocked", unsafe { sigprocmask(SIG_BLOCK, &set_of(&[SIGUSR1]), &mut old) } == 0);
+    check(
+        "a signal can be blocked",
+        unsafe { sigprocmask(SIG_BLOCK, &set_of(&[SIGUSR1]), &mut old) } == 0,
+    );
     unsafe { kill(pid, SIGUSR1) };
     let mut pending = set_of(&[]);
     unsafe { sigpending(&mut pending) };
-    check("a blocked signal is pending, not delivered", RUNS.load(Ordering::SeqCst) == 0 && pending.0[0] == set_of(&[SIGUSR1]).0[0]);
+    check(
+        "a blocked signal is pending, not delivered",
+        RUNS.load(Ordering::SeqCst) == 0 && pending.0[0] == set_of(&[SIGUSR1]).0[0],
+    );
     unsafe { sigprocmask(SIG_UNBLOCK, &set_of(&[SIGUSR1]), std::ptr::null_mut()) };
     check("unblocking delivers it", RUNS.load(Ordering::SeqCst) == 1);
     unsafe { sigpending(&mut pending) };
@@ -239,7 +267,10 @@ fn main() {
     reset();
     handle(SIGUSR2, on_info as *const () as usize, SA_SIGINFO);
     unsafe { raise(SIGUSR2) };
-    check("a signal raised in its handler runs after it", RUNS.load(Ordering::SeqCst) == 2 && MAX_DEPTH.load(Ordering::SeqCst) == 1);
+    check(
+        "a signal raised in its handler runs after it",
+        RUNS.load(Ordering::SeqCst) == 2 && MAX_DEPTH.load(Ordering::SeqCst) == 1,
+    );
     let mut now = set_of(&[]);
     unsafe { sigprocmask(SIG_SETMASK, std::ptr::null(), &mut now) };
     check("the mask is restored after the handler", now.0[0] == 0);
@@ -248,35 +279,68 @@ fn main() {
     reset();
     handle(SIGUSR1, SIG_IGN, 0);
     unsafe { kill(pid, SIGUSR1) };
-    check("an ignored signal is dropped", RUNS.load(Ordering::SeqCst) == 0);
+    check(
+        "an ignored signal is dropped",
+        RUNS.load(Ordering::SeqCst) == 0,
+    );
 
     // An alternate stack.
     reset();
     const ALT: usize = 64 * 1024;
     let alt = vec![0u8; ALT].leak();
-    let st = StackT { sp: alt.as_mut_ptr().cast(), flags: 0, size: ALT };
-    check("sigaltstack accepts a stack", unsafe { sigaltstack(&st, std::ptr::null_mut()) } == 0);
-    handle(SIGUSR1, on_info as *const () as usize, SA_SIGINFO | SA_ONSTACK);
+    let st = StackT {
+        sp: alt.as_mut_ptr().cast(),
+        flags: 0,
+        size: ALT,
+    };
+    check(
+        "sigaltstack accepts a stack",
+        unsafe { sigaltstack(&st, std::ptr::null_mut()) } == 0,
+    );
+    handle(
+        SIGUSR1,
+        on_info as *const () as usize,
+        SA_SIGINFO | SA_ONSTACK,
+    );
     unsafe { raise(SIGUSR1) };
     let sp = HANDLER_SP.load(Ordering::SeqCst);
     let base = alt.as_ptr() as usize;
-    check("the handler ran on the alternate stack", RUNS.load(Ordering::SeqCst) == 1 && sp >= base && sp < base + ALT);
+    check(
+        "the handler ran on the alternate stack",
+        RUNS.load(Ordering::SeqCst) == 1 && sp >= base && sp < base + ALT,
+    );
     handle(SIGUSR1, on_info as *const () as usize, SA_SIGINFO);
     unsafe { raise(SIGUSR1) };
     let sp = HANDLER_SP.load(Ordering::SeqCst);
-    check("without SA_ONSTACK it runs on the thread's stack", !(sp >= base && sp < base + ALT));
+    check(
+        "without SA_ONSTACK it runs on the thread's stack",
+        !(sp >= base && sp < base + ALT),
+    );
 
     // A fault the handler repairs.
     reset();
     let page = unsafe { mmap(std::ptr::null_mut(), 4096, 0, 0x22, -1, 0) };
     check("a page without access can be mapped", page as isize != -1);
     FAULT_PAGE.store(page as usize, Ordering::SeqCst);
-    handle(SIGSEGV, on_fault as *const () as usize, SA_SIGINFO | SA_ONSTACK);
+    handle(
+        SIGSEGV,
+        on_fault as *const () as usize,
+        SA_SIGINFO | SA_ONSTACK,
+    );
     let p = (page as usize + 0x123) as *mut u8;
     unsafe { p.write_volatile(0x5a) };
-    check("a fault reaches its handler with the address", RUNS.load(Ordering::SeqCst) == 1 && LAST_FIRST.load(Ordering::SeqCst) == p as usize);
-    check("the fault says the page was protected", LAST_CODE.load(Ordering::SeqCst) == 2);
-    check("the faulting instruction ran again", unsafe { p.read_volatile() } == 0x5a);
+    check(
+        "a fault reaches its handler with the address",
+        RUNS.load(Ordering::SeqCst) == 1 && LAST_FIRST.load(Ordering::SeqCst) == p as usize,
+    );
+    check(
+        "the fault says the page was protected",
+        LAST_CODE.load(Ordering::SeqCst) == 2,
+    );
+    check(
+        "the faulting instruction ran again",
+        unsafe { p.read_volatile() } == 0x5a,
+    );
     handle(SIGSEGV, SIG_DFL, 0);
 
     // An interval timer interrupts a sleep.
@@ -287,9 +351,18 @@ fn main() {
     let mut rem = TimeSpec::default();
     let r = unsafe { nanosleep(&TimeSpec { sec: 5, nsec: 0 }, &mut rem) };
     let took = started.elapsed();
-    check("a timer signal interrupts nanosleep", r == -1 && errno() == EINTR && RUNS.load(Ordering::SeqCst) == 1);
-    check("the sleep ended when the timer fired", took >= Duration::from_millis(20) && took < Duration::from_secs(2));
-    check("nanosleep reports the time left", rem.sec >= 3 && rem.sec <= 4);
+    check(
+        "a timer signal interrupts nanosleep",
+        r == -1 && errno() == EINTR && RUNS.load(Ordering::SeqCst) == 1,
+    );
+    check(
+        "the sleep ended when the timer fired",
+        took >= Duration::from_millis(20) && took < Duration::from_secs(2),
+    );
+    check(
+        "nanosleep reports the time left",
+        rem.sec >= 3 && rem.sec <= 4,
+    );
 
     // A periodic timer.
     reset();
@@ -300,10 +373,16 @@ fn main() {
     }
     timer_ms(0, 0);
     let took = started.elapsed();
-    check("a periodic timer fires again and again", RUNS.load(Ordering::SeqCst) >= 10 && took >= Duration::from_millis(45));
+    check(
+        "a periodic timer fires again and again",
+        RUNS.load(Ordering::SeqCst) >= 10 && took >= Duration::from_millis(45),
+    );
     let after = RUNS.load(Ordering::SeqCst);
     thread::sleep(Duration::from_millis(30));
-    check("a disarmed timer stays quiet", RUNS.load(Ordering::SeqCst) == after);
+    check(
+        "a disarmed timer stays quiet",
+        RUNS.load(Ordering::SeqCst) == after,
+    );
     check("alarm reports no earlier alarm", unsafe { alarm(0) } == 0);
 
     // sigsuspend waits for a signal that is otherwise blocked.
@@ -311,21 +390,36 @@ fn main() {
     unsafe { sigprocmask(SIG_BLOCK, &set_of(&[SIGALRM]), std::ptr::null_mut()) };
     timer_ms(10, 0);
     thread::sleep(Duration::from_millis(30));
-    check("the blocked timer signal waits", RUNS.load(Ordering::SeqCst) == 0);
+    check(
+        "the blocked timer signal waits",
+        RUNS.load(Ordering::SeqCst) == 0,
+    );
     let r = unsafe { sigsuspend(&set_of(&[])) };
-    check("sigsuspend lets it in and returns EINTR", r == -1 && errno() == EINTR && RUNS.load(Ordering::SeqCst) == 1);
+    check(
+        "sigsuspend lets it in and returns EINTR",
+        r == -1 && errno() == EINTR && RUNS.load(Ordering::SeqCst) == 1,
+    );
     unsafe { sigprocmask(SIG_SETMASK, std::ptr::null(), &mut now) };
-    check("sigsuspend restores the mask", now.0[0] == set_of(&[SIGALRM]).0[0]);
+    check(
+        "sigsuspend restores the mask",
+        now.0[0] == set_of(&[SIGALRM]).0[0],
+    );
     unsafe { sigprocmask(SIG_UNBLOCK, &set_of(&[SIGALRM]), std::ptr::null_mut()) };
 
     // sigtimedwait takes a blocked signal without running a handler.
     reset();
     handle(SIGUSR1, on_plain as *const () as usize, 0);
     unsafe { sigprocmask(SIG_BLOCK, &set_of(&[SIGUSR1]), std::ptr::null_mut()) };
-    let short = TimeSpec { sec: 0, nsec: 10_000_000 };
+    let short = TimeSpec {
+        sec: 0,
+        nsec: 10_000_000,
+    };
     let mut info: SigInfo = unsafe { std::mem::zeroed() };
     let r = unsafe { sigtimedwait(&set_of(&[SIGUSR1]), &mut info, &short) };
-    check("sigtimedwait times out with EAGAIN", r == -1 && errno() == EAGAIN);
+    check(
+        "sigtimedwait times out with EAGAIN",
+        r == -1 && errno() == EAGAIN,
+    );
     let sender = thread::spawn(move || {
         // Threads of the test keep the signal blocked, so that it can
         // only go to the one waiting for it.
@@ -335,8 +429,14 @@ fn main() {
     let long = TimeSpec { sec: 5, nsec: 0 };
     let r = unsafe { sigtimedwait(&set_of(&[SIGUSR1]), &mut info, &long) };
     sender.join().unwrap();
-    check("sigtimedwait returns the signal", r == SIGUSR1 && info.signo == SIGUSR1 && info.first as u32 == pid as u32);
-    check("and its handler did not run", RUNS.load(Ordering::SeqCst) == 0);
+    check(
+        "sigtimedwait returns the signal",
+        r == SIGUSR1 && info.signo == SIGUSR1 && info.first as u32 == pid as u32,
+    );
+    check(
+        "and its handler did not run",
+        RUNS.load(Ordering::SeqCst) == 0,
+    );
     unsafe { sigprocmask(SIG_UNBLOCK, &set_of(&[SIGUSR1]), std::ptr::null_mut()) };
     check("nor does it afterwards", RUNS.load(Ordering::SeqCst) == 0);
 
@@ -344,7 +444,11 @@ fn main() {
     // restart, as the handler's flags say.
     for restart in [false, true] {
         reset();
-        handle(SIGUSR1, on_plain as *const () as usize, if restart { SA_RESTART } else { 0 });
+        handle(
+            SIGUSR1,
+            on_plain as *const () as usize,
+            if restart { SA_RESTART } else { 0 },
+        );
         let mut fds = [0i32; 2];
         check("a pipe can be made", unsafe { pipe(fds.as_mut_ptr()) } == 0);
         let (rd, wr) = (fds[0], fds[1]);
@@ -361,17 +465,32 @@ fn main() {
         }
         // Give the reader time to block.
         thread::sleep(Duration::from_millis(30));
-        check("pthread_kill succeeds", unsafe { pthread_kill(target.load(Ordering::SeqCst), SIGUSR1) } == 0);
+        check(
+            "pthread_kill succeeds",
+            unsafe { pthread_kill(target.load(Ordering::SeqCst), SIGUSR1) } == 0,
+        );
         thread::sleep(Duration::from_millis(30));
-        check("the handler ran in the sleeping thread", RUNS.load(Ordering::SeqCst) == 1);
+        check(
+            "the handler ran in the sleeping thread",
+            RUNS.load(Ordering::SeqCst) == 1,
+        );
         if restart {
             check("the reader is still reading", !reader.is_finished());
-            check("a byte can be written", unsafe { write(wr, b"k".as_ptr().cast(), 1) } == 1);
+            check(
+                "a byte can be written",
+                unsafe { write(wr, b"k".as_ptr().cast(), 1) } == 1,
+            );
             let (n, _, byte) = reader.join().unwrap();
-            check("with SA_RESTART the read goes on and gets the byte", n == 1 && byte == b'k');
+            check(
+                "with SA_RESTART the read goes on and gets the byte",
+                n == 1 && byte == b'k',
+            );
         } else {
             let (n, e, _) = reader.join().unwrap();
-            check("without SA_RESTART the read fails with EINTR", n == -1 && e == EINTR);
+            check(
+                "without SA_RESTART the read fails with EINTR",
+                n == -1 && e == EINTR,
+            );
         }
         unsafe {
             close(rd);
@@ -393,7 +512,10 @@ fn main() {
     thread::sleep(Duration::from_millis(20));
     unsafe { kill(pid, SIGUSR2) };
     helper.join().unwrap();
-    check("a process signal finds the thread that accepts it", RUNS.load(Ordering::SeqCst) == 1);
+    check(
+        "a process signal finds the thread that accepts it",
+        RUNS.load(Ordering::SeqCst) == 1,
+    );
     unsafe { pthread_sigmask(SIG_UNBLOCK, &set_of(&[SIGUSR2]), std::ptr::null_mut()) };
 
     println!("signals: ok");

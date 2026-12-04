@@ -45,7 +45,12 @@ fn read(reg: u32) -> u64 {
         // SAFETY: x2APIC mode is on, so the register MSRs exist.
         unsafe { rdmsr(MSR_X2APIC + (reg >> 4)) }
     } else {
-        u64::from(XAPIC.get().expect("APIC not mapped").read::<u32>(reg as usize))
+        u64::from(
+            XAPIC
+                .get()
+                .expect("APIC not mapped")
+                .read::<u32>(reg as usize),
+        )
     }
 }
 
@@ -54,7 +59,10 @@ fn write(reg: u32, value: u64) {
         // SAFETY: as in `read`.
         unsafe { wrmsr(MSR_X2APIC + (reg >> 4), value) }
     } else {
-        XAPIC.get().expect("APIC not mapped").write::<u32>(reg as usize, value as u32);
+        XAPIC
+            .get()
+            .expect("APIC not mapped")
+            .write::<u32>(reg as usize, value as u32);
     }
 }
 
@@ -78,7 +86,11 @@ pub(crate) fn init_cpu() -> u32 {
     write(REG_LVT_TIMER, LVT_MASKED);
     write(REG_SVR, 0x100 | VECTOR_SPURIOUS);
     let id = read(REG_ID);
-    if X2APIC.load(Ordering::Relaxed) { id as u32 } else { (id >> 24) as u32 }
+    if X2APIC.load(Ordering::Relaxed) {
+        id as u32
+    } else {
+        (id >> 24) as u32
+    }
 }
 
 /// Finds out how the timer counts. Boot CPU only, after `init_cpu` and
@@ -120,7 +132,8 @@ pub(crate) fn set_timer(deadline_ns: Option<u64>) {
     match deadline_ns {
         Some(ns) => {
             let delta = ns.saturating_sub(super::now_ns());
-            let ticks = (u128::from(delta) * u128::from(TIMER_KHZ.load(Ordering::Relaxed)) / 1_000_000) as u64;
+            let ticks = (u128::from(delta) * u128::from(TIMER_KHZ.load(Ordering::Relaxed))
+                / 1_000_000) as u64;
             write(REG_TIMER_DIVIDE, 0x3);
             write(REG_LVT_TIMER, VECTOR_TIMER);
             write(REG_TIMER_INITIAL, ticks.clamp(1, 0xffff_ffff));

@@ -37,17 +37,27 @@ pub fn init(boot: &BootInfo) {
     // boundary of the largest block.
     let base = first & !((1 << MAX_ORDER) - 1);
     let frames = last - base;
-    let refs = boot::early_slice(frames, |_| AtomicU32::new(0)).expect("no memory for the frame table");
-    let meta = boot::early_slice(frames, |_| Meta::RESERVED).expect("no memory for the frame table");
+    let refs =
+        boot::early_slice(frames, |_| AtomicU32::new(0)).expect("no memory for the frame table");
+    let meta =
+        boot::early_slice(frames, |_| Meta::RESERVED).expect("no memory for the frame table");
     let free = boot::take_free_memory().expect("free memory already taken");
     let mut buddy = Buddy::new(meta);
     for r in free.as_slice() {
         buddy
-            .add_range(r.start as usize / PAGE_SIZE - base, r.end as usize / PAGE_SIZE - base)
+            .add_range(
+                r.start as usize / PAGE_SIZE - base,
+                r.end as usize / PAGE_SIZE - base,
+            )
             .expect("free memory regions overlap");
     }
     let total = buddy.free_frames();
-    TABLE.call_once(|| FrameTable { base, refs, buddy: SpinLock::new(buddy), total });
+    TABLE.call_once(|| FrameTable {
+        base,
+        refs,
+        buddy: SpinLock::new(buddy),
+        total,
+    });
 }
 
 /// Allocates `2^order` contiguous frames, zeroed.

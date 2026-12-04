@@ -74,7 +74,8 @@ pub mod signal {
         }
         let regs = frame.export();
         let sp = regs[RSP] as usize;
-        let top = if action.flags & SA_ONSTACK != 0 && !altstack.disabled && !altstack.contains(sp) {
+        let top = if action.flags & SA_ONSTACK != 0 && !altstack.disabled && !altstack.contains(sp)
+        {
             altstack.sp + altstack.size
         } else {
             sp.checked_sub(RED_ZONE).ok_or(Errno::EFAULT)?
@@ -115,7 +116,15 @@ pub mod signal {
         put_u64(&mut out, UC_ERR, error);
         put_u64(&mut out, UC_TRAPNO, vector);
         put_u64(&mut out, UC_OLDMASK, mask);
-        put_u64(&mut out, UC_CR2, if info.signo == crate::signal::SIGSEGV { info.fields[0] } else { 0 });
+        put_u64(
+            &mut out,
+            UC_CR2,
+            if info.signo == crate::signal::SIGSEGV {
+                info.fields[0]
+            } else {
+                0
+            },
+        );
         put_u64(&mut out, UC_FPSTATE, fp_addr as u64);
         put_u64(&mut out, UC_MASK, mask);
         out[INFO..].copy_from_slice(&info.to_bytes());

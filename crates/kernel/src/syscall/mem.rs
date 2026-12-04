@@ -43,25 +43,38 @@ pub fn mmap(c: &Caller, a: [usize; 6]) -> SysResult {
     } else {
         Place::Any
     };
-    c.process.space.map(place, len, Perm(prot as u8 & 7), Backing::Anonymous)
+    c.process
+        .space
+        .map(place, len, Perm(prot as u8 & 7), Backing::Anonymous)
 }
 
 pub fn mprotect(c: &Caller, addr: usize, len: usize, prot: usize) -> SysResult {
     if len == 0 {
-        return if addr % PAGE_SIZE == 0 { Ok(0) } else { Err(Errno::EINVAL) };
+        return if addr % PAGE_SIZE == 0 {
+            Ok(0)
+        } else {
+            Err(Errno::EINVAL)
+        };
     }
-    c.process.space.protect(addr, len, Perm(prot as u8 & 7)).map(|()| 0)
+    c.process
+        .space
+        .protect(addr, len, Perm(prot as u8 & 7))
+        .map(|()| 0)
 }
 
 pub fn mremap(c: &Caller, a: [usize; 6]) -> SysResult {
     const MREMAP_MAYMOVE: usize = 1;
     const MREMAP_FIXED: usize = 2;
     let (old, old_len, new_len, flags, new_addr) = (a[0], a[1], a[2], a[3], a[4]);
-    if flags & !(MREMAP_MAYMOVE | MREMAP_FIXED) != 0 || (flags & MREMAP_FIXED != 0 && flags & MREMAP_MAYMOVE == 0) {
+    if flags & !(MREMAP_MAYMOVE | MREMAP_FIXED) != 0
+        || (flags & MREMAP_FIXED != 0 && flags & MREMAP_MAYMOVE == 0)
+    {
         return Err(Errno::EINVAL);
     }
     let fixed = (flags & MREMAP_FIXED != 0).then_some(new_addr);
-    c.process.space.remap(old, old_len, new_len, flags & MREMAP_MAYMOVE != 0, fixed)
+    c.process
+        .space
+        .remap(old, old_len, new_len, flags & MREMAP_MAYMOVE != 0, fixed)
 }
 
 pub fn madvise(c: &Caller, addr: usize, len: usize, advice: usize) -> SysResult {

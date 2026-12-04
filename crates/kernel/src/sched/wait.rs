@@ -27,14 +27,21 @@ pub struct WaitQueue {
 impl WaitQueue {
     /// An empty queue.
     pub const fn new() -> Self {
-        Self { waiters: SpinLock::new(VecDeque::new()) }
+        Self {
+            waiters: SpinLock::new(VecDeque::new()),
+        }
     }
 
     /// Sleeps until `ready` returns true, until `deadline` (nanoseconds
     /// since boot) or, if `interruptible`, until the thread has a signal to
     /// handle. `ready` is evaluated with the queue locked, so a waker that
     /// changes the condition and then calls a `wake` method is never missed.
-    pub fn wait(&self, deadline: Option<u64>, interruptible: bool, mut ready: impl FnMut() -> bool) -> Wake {
+    pub fn wait(
+        &self,
+        deadline: Option<u64>,
+        interruptible: bool,
+        mut ready: impl FnMut() -> bool,
+    ) -> Wake {
         let me = super::current();
         loop {
             {
