@@ -1,0 +1,195 @@
+# Design
+
+The Jerboa kernel runs one Linux application per virtual machine. It is
+written in Rust from an empty directory: it is not a port of the C kernel in
+`jerboa/kernel` (derived from Nanos), which is read only to learn what images
+and volumes look like and what applications came to rely on. This document
+fixes the decisions the rest of the work builds on. A decision that changes
+is changed here first.
+
+## What the kernel is for
+
+- One application per VM, with the Linux system call ABI, on x86_64 and ARM64.
+- No shell and no `exec` of another binary. `fork` without `exec` is a
+  capability an image declares in its signed manifest; it is off by default
+  (phase B6).
+- One virtual hardware target: the VMM contract in `../contract`
+  (`machine.md`, `control.md`). No legacy virtio, no PIC or PIT, no BIOS, no
+  second console. What the kernel needs from the contract is written in
+  `../contract/kernel-requests.md`.
+- Until the Jerboa VMM boots guests, QEMU stands in as the reference
+  hardware, configured as the contract describes. The few places where QEMU
+  differs are listed in `kernel-requests.md` section 2 and marked in the code.
+
+## Crates
+
+```
+crates/core     jk-core     formats and algorithms, no hardware, no unsafe; runs on the host
+crates/hal      jk-hal      the only crate that contains unsafe code
+crates/kernel   jk-kernel   the kernel proper, safe Rust
+crates/image    jk-image    the linked kernel: linker scripts and the upcall glue
+xtask                       build, run under QEMU, test suite, generated docs
+user/                       test programs (a separate workspace: they build for Linux)
+```
+
+| Crate | `unsafe` | Lines today | What belongs there |
+|---|---|---|---|
+| `jk-core` | forbidden | 1,300 | Parsers of bytes someone else produced (device tree, ELF, later the disk and wire formats), allocators' bookkeeping, the system call table. Everything is tested on the host with `cargo test`, and every parser gets a fuzz target. |
+| `jk-hal` | allowed, each block with a `SAFETY` comment | 4,800 | Boot, page tables, context switch, trap entry, the heap, access to frames and to user memory, MMIO, and later DMA and virtqueue rings. |
+| `jk-kernel` | forbidden | 2,000 | Scheduler, address spaces, processes, system calls, and later file systems, network and drivers above the ring. |
+| `jk-image` | `no_mangle` exports only | 100 | The functions the HAL calls up into, forwarded to `jk-kernel`. |
+
+`#![forbid(unsafe_code)]` in `jk-core` and `jk-kernel` makes the rule a
+compile error rather than a convention. The HAL offers safe interfaces
+(`PageTable`, `Frame`, `Context`, `copy_in`/`copy_out`, `Mmio`) whose
+soundness does not depend on how the kernel uses them; where an interface
+cannot be made safe it stays inside the HAL. The roadmap's list of what may
+be unsafe (page tables, context switch, DMA, virtqueues) is the HAL's table
+of contents.
+
+The HAL calls the kernel through a small set of functions declared
+`unsafe extern "Rust" { safe fn jk_main(...) ... }` and defined in `jk-image`
+(`jk_main`, `jk_syscall`, `jk_user_fault`, `jk_timer`, `jk_irq`, the frame
+allocator hooks). The dependency therefore points one way: the kernel
+depends on the HAL, never the reverse.
+
+No external crates. A dependency is added only when it replaces a
+substantial amount of code that is not specific to this kernel, and only
+under a permissive licence (MIT, Apache-2.0, BSD, ISC, Zlib). Nothing under
+the GPL, nothing under the MPL, and no code from Asterinas.
+
+## Build
+
+- Stable Rust, pinned in `rust-toolchain.toml`. No nightly features: the
+  kernel must build with the compiler a contributor already has.
+- Kernel targets `aarch64-unknown-none-softfloat` and `x86_64-unknown-none`.
+  The kernel never touches floating-point or vector registers, so a trap
+  does not have to save them; the application's are saved when a thread is
+  switched out.
+- Frame pointers everywhere: the panic backtrace and the debugger rely on them.
+- `cargo xtask` is the one entry point: `build`, `run`, `test`, `syscalls`,
+  `symbolize`.
+
+## Address space
+
+Both architectures use 48-bit addresses with 4 KiB pages and four levels.
+
+| Range | Use |
+|---|---|
+| `0x0000_0000_0001_0000` – `0x0000_7fff_ffff_f000` | The application |
+| `0xffff_8000_0000_0000` | Direct map of all RAM |
+| `0xffff_c000_0000_0000` | Kernel stacks: 64 KiB slots, upper half mapped, lower half a guard |
+| `0xffff_d000_0000_0000` | Device registers |
+| `0xffff_ffff_8000_0000` | The kernel image |
+
+Kernel stack overflow lands in the guard and is reported as such instead of
+corrupting a neighbour. Stacks are recycled, never unmapped, so no TLB
+shootdown is needed when a thread ends.
+
+## Memory
+
+- Physical frames come from a buddy allocator with a reference count per
+  frame from the first day, as the roadmap requires: copy-on-write, the page
+  cache and shared memory all need it, and retrofitting it is how kernels
+  end up with two kinds of page.
+- An address space is a map of non-overlapping mappings plus a page table.
+  Pages are mapped on first touch. `PROT_NONE` keeps a page's contents
+  without leaving it in the page table. Adjacent anonymous mappings with the
+  same permissions merge, so a program that maps page by page does not grow
+  the map without bound.
+- The kernel heap takes whole frames from the same allocator, with size
+  classes up to 2 KiB.
+
+## Scheduling
+
+Per-CPU run queues with work stealing, 10 ms time slices, tickless when
+idle. Kernel code is not preempted: it runs to a blocking point or back to
+the application, which keeps lock rules simple (a spin lock disables
+interrupts and is never held across a switch). Thread states change by
+compare-and-swap so that a wake-up racing a block is never lost. Timers are
+one ordered map with cancellation.
+
+## Compatibility with what exists today
+
+The rule from the project brief: stay compatible where it costs no
+performance; where it does, break it, and say what breaks, why and how to
+migrate. The detailed designs are written in the phase that implements them;
+these are the decisions that shape earlier phases.
+
+### System calls
+
+The table in `jk-core` (`abi/syscalls.rs`) is the single source for the
+dispatcher, for the published list (`docs/SYSCALLS.md`) and, later, for the
+check `jerboa build` runs against an image. A call is listed only once the
+kernel handles it, with a level (full, partial, stub) and what is missing.
+Parity with the roughly 200 calls of the C kernel is a gate for B8.
+
+### Images and the boot manifest
+
+Today an image is a raw disk with a TFS root that holds the program and a
+manifest written as a Nanos tuple (`program`, `arguments`, `environment`,
+`children`). The new kernel does not read tuples at run time:
+
+- The new image format (B7) is a raw disk with the new file system as root
+  and a fixed, versioned manifest block carrying the same information plus
+  what the tuple cannot express: the kernel the image was built for and its
+  capabilities (`fork`), covered by the image signature.
+- Existing images keep working without a rebuild in two ways. During the
+  transition the daemon chooses the kernel per image (B8), so an image built
+  for the C kernel boots the C kernel. And a host tool converts a TFS image
+  to the new format without the build inputs, so an image can move to the
+  new kernel without its recipe.
+
+### TFS volumes
+
+A volume outlives images and kernels, and during the transition the same
+volume may be attached to a VM of either kernel. The TFS code is therefore a
+library in safe Rust (`jk-core`, written from the on-disk format, tested on
+the host against volumes produced by the current `mkfs`) with two users:
+
+- the kernel, which mounts an existing TFS volume as it is, so that nothing
+  has to be migrated on the day the kernel changes and a volume can go back
+  to an image that still runs the C kernel;
+- the host tools, which convert a volume to the new file system when the
+  user asks for it (`dump` and the converter of B5), keeping the original
+  until the copy is verified.
+
+New volumes are created in the new format. What TFS cannot do well (its
+extent limit, the cost of random writes) is not fixed in the TFS code: the
+answer is to convert. Whether the kernel's TFS mount stays read-write or
+becomes read-only is decided in B5 with measurements, and stated in the
+release notes either way.
+
+### Run-time configuration
+
+Environment, network and mounts arrive today through `fw_cfg` files or boot
+arguments, depending on the backend. The contract replaces all of it with
+one control channel (`control.md`). The kernel implements only the channel;
+the `legacy` VMM profile exists for the C kernel. This is a deliberate
+break, invisible to users: the daemon speaks whichever the image's kernel
+needs.
+
+### Shutdown and exit status
+
+One path: `SHUTDOWN` on the control channel, the signal to the application,
+the grace period, sync, `EXIT` with the full 32-bit status, power off. Until
+the channel exists (B3), the kernel prints `jk: exit N` before it powers
+off, which is what the test suite reads.
+
+## Testing
+
+- `cargo test -p jk-core`: host tests of every format and algorithm.
+- `cargo xtask test`: boots test programs under QEMU on both architectures
+  and judges them by console output and exit status. Failure modes are
+  tests too: a program that faults, a kernel that panics.
+- The crash test bench (B3) is built before the file system: a block device
+  that records writes and replays every prefix and reordering the device
+  could have exposed, run on the host against the file system code in
+  `jk-core`.
+- Every phase ends with measurements against the C kernel, recorded in
+  `docs/`.
+
+## Phases
+
+The order and exit criteria are the roadmap's (`../ROADMAP-vmm-kernel.md`,
+section 6.2). Status is kept in `CHANGELOG.md`.

@@ -1,5 +1,6 @@
 //! System calls.
 
+use core::sync::atomic::{AtomicU64, Ordering};
 use alloc::vec;
 
 use jk_core::abi::errno::Errno;
@@ -28,9 +29,15 @@ pub fn dispatch(frame: &mut TrapFrame) {
             result
         }
         None => {
-            // Report each missing call: it is the list of what an
-            // application needs that the kernel lacks.
-            crate::klog!("unimplemented system call {nr} (args {:#x} {:#x} {:#x})", args[0], args[1], args[2]);
+            // Report each missing call once: it is the list of what an
+            // application needs that the kernel lacks, and a program that
+            // retries one in a loop must not drown the console.
+            static REPORTED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+            let bit = 1u64 << (nr % 64);
+            let seen = REPORTED.get(nr / 64).is_none_or(|word| word.fetch_or(bit, Ordering::Relaxed) & bit != 0);
+            if !seen || nr >= 512 {
+                crate::klog!("unimplemented system call {nr} (args {:#x} {:#x} {:#x})", args[0], args[1], args[2]);
+            }
             Err(Errno::ENOSYS)
         }
     };
