@@ -40,7 +40,7 @@ use journal::{CommitPlan, journal_cost, read_block, ring_next, write_header, wri
 use space::Allocator;
 
 pub use format::{BLOCK, Inode, NAME_MAX, ROOT_INODE};
-pub use ops::{DirEntry, SetAttr, Unlinked};
+pub use ops::{DirEntry, Run, SetAttr, Unlinked};
 pub use tree::Mapping;
 
 /// Why an operation on the file system failed.
@@ -146,6 +146,10 @@ pub struct Fs {
     /// those of the transaction being committed (see `Fs::settle`).
     cut: BTreeSet<u32>,
     cut_committing: BTreeSet<u32>,
+    /// Runs of blocks handed out by `place` and not mapped or given back
+    /// yet. Each keeps one free block from everyone else: the leaf its
+    /// extent may have to split when it is mapped.
+    held: u64,
     /// Committed blocks not yet written in place, with their contents as
     /// committed. Reads go here before the disk.
     pinned: BTreeMap<u64, Arc<[u8]>>,
@@ -172,7 +176,7 @@ const CACHE_LIMIT: usize = 8192;
 /// Blocks the allocator must have free before an operation that may grow
 /// an extent tree, a directory and the inode file starts: with them in
 /// hand the operation cannot run out half way.
-const HEADROOM: u64 = 3 * (DEPTH_MAX as u64 + 2);
+pub(crate) const HEADROOM: u64 = 3 * (DEPTH_MAX as u64 + 2);
 
 impl Fs {
     /// Creates an empty file system on `dev` and flushes it.
@@ -380,6 +384,7 @@ impl Fs {
             txn_freed: Vec::new(),
             cut: BTreeSet::new(),
             cut_committing: BTreeSet::new(),
+            held: 0,
             pinned,
             committing: false,
             next_seq: replayed.next_seq,
@@ -621,7 +626,7 @@ impl Fs {
     /// Checks that an operation which may need metadata blocks can get
     /// them, before it changes anything.
     fn need_headroom(&self) -> Result<(), FsError> {
-        if self.alloc.free() < HEADROOM {
+        if self.alloc.free() < HEADROOM + self.held {
             Err(FsError::NoSpace)
         } else {
             Ok(())
@@ -657,11 +662,12 @@ impl Fs {
     /// [`Fs::unreserve`].
     pub fn reserve(&mut self, goal: Option<u64>, want: u64) -> Result<(u64, u64), FsError> {
         self.writable()?;
-        if self.alloc.free() < HEADROOM + 1 {
+        let kept = HEADROOM + self.held;
+        if self.alloc.free() < kept + 1 {
             return Err(FsError::NoSpace);
         }
         let want = want
-            .min(self.alloc.free() - HEADROOM)
+            .min(self.alloc.free() - kept)
             .min(u64::from(EXTENT_MAX));
         self.alloc.allocate(goal, want).ok_or(FsError::NoSpace)
     }

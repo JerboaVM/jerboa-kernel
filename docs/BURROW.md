@@ -58,6 +58,12 @@ several blocks.
   until the journal no longer holds a copy of it, because replaying an old
   copy would overwrite its new owner. Freed extents of 64 KiB or more are
   discarded on the device once they can be reused.
+- **Room is taken when the application writes.** The kernel's page cache
+  asks where a write will go (`Fs::place`): blocks the file has, or blocks
+  reserved then, each run holding back one more block for the extent that
+  will map it. So a full disk is an error from `write`, not from a
+  writeback nobody is waiting for. Later the cache writes the pages in
+  place and one transaction maps them and sets the size (`Fs::written`).
 - **One writer of metadata.** The engine runs under one lock. A commit is
   prepared under the lock, written without it and completed under it, so
   the application keeps running while the journal is written.

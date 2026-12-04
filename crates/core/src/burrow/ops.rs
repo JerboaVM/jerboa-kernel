@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use super::format::*;
 use super::journal::{read_block, write_blocks};
 use super::tree::Mapping;
-use super::{Fs, FsError};
+use super::{Fs, FsError, HEADROOM};
 
 /// Where a name is in its directory.
 #[derive(Debug, Clone, Copy)]
@@ -54,6 +54,18 @@ pub struct SetAttr {
     pub gid: Option<u32>,
     pub atime: Option<u64>,
     pub mtime: Option<u64>,
+}
+
+/// Where a run of a file's blocks is on the device: see [`Fs::place`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Run {
+    /// The first logical block.
+    pub block: u32,
+    /// The device block it is at.
+    pub physical: u64,
+    pub len: u32,
+    /// Reserved for this caller and not part of the file yet.
+    pub new: bool,
 }
 
 /// The result of removing a name.
@@ -939,6 +951,159 @@ impl Fs {
             inode.ctime = now_ns;
             fs.iput(ino, &inode)
         })
+    }
+
+    /// Says where `count` blocks of file `ino` from logical block `block`
+    /// are to be written: the blocks the file already has there, and, for
+    /// its holes, blocks reserved now (near `goal`, or after the file's
+    /// last block). This is what a cache calls when the application
+    /// writes, so that a full disk is reported then and not later.
+    ///
+    /// Nothing changes on disk. The caller writes the data, in place, and
+    /// then calls [`Fs::written`] with the new runs; a new run it will not
+    /// write goes back with [`Fs::unplace`]. Asking twice for a hole
+    /// reserves twice: the caller remembers what it was given.
+    pub fn place(
+        &mut self,
+        ino: u32,
+        block: u32,
+        count: u32,
+        goal: Option<u64>,
+    ) -> Result<Vec<Run>, FsError> {
+        self.writable()?;
+        let inode = self.iget(ino)?;
+        if inode.kind() != S_IFREG {
+            return Err(FsError::Invalid);
+        }
+        if u64::from(block) + u64::from(count) > FILE_BLOCKS_MAX + 1 {
+            return Err(FsError::TooLarge);
+        }
+        let root = self.extent_root(&inode)?;
+        let mut runs: Vec<Run> = Vec::new();
+        let mut goal = goal;
+        let (mut at, end) = (block, block + count);
+        while at < end {
+            let found = self
+                .tree_lookup(&root, ino, at)
+                .and_then(|mapping| match mapping {
+                    Mapping::Mapped { physical, len } => Ok(Run {
+                        block: at,
+                        physical,
+                        len: len.min(end - at),
+                        new: false,
+                    }),
+                    Mapping::Hole { until } => {
+                        let want = until.map_or(end, |u| u.min(end)) - at;
+                        let goal = match goal {
+                            Some(goal) => Some(goal),
+                            None => self.tree_goal(&root, ino)?,
+                        };
+                        // The run holds back a block for its extent, and
+                        // the reservation must leave that one too.
+                        self.held += 1;
+                        let (physical, got) = match self.reserve(goal, u64::from(want)) {
+                            Ok(reserved) => reserved,
+                            Err(e) => {
+                                self.held -= 1;
+                                return Err(e);
+                            }
+                        };
+                        Ok(Run {
+                            block: at,
+                            physical,
+                            len: got as u32,
+                            new: true,
+                        })
+                    }
+                });
+            match found {
+                Ok(run) => {
+                    at += run.len;
+                    // What follows goes right after, mapped or reserved.
+                    goal = Some(run.physical + u64::from(run.len));
+                    runs.push(run);
+                }
+                Err(e) => {
+                    self.unplace(&runs);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(runs)
+    }
+
+    /// Gives back the reserved blocks of `runs` that were not passed to
+    /// [`Fs::written`].
+    pub fn unplace(&mut self, runs: &[Run]) {
+        for run in runs.iter().filter(|run| run.new) {
+            self.unreserve(run.physical, u64::from(run.len));
+            self.held = self.held.saturating_sub(1);
+        }
+    }
+
+    /// Records that the data of `runs` is on the device: the new ones
+    /// become part of file `ino`, which grows to `size` if that is larger,
+    /// and the file is stamped with the time. All of it or, on an error,
+    /// none: the caller then still owns the reserved blocks.
+    ///
+    /// `NoSpace` is not expected: every run from [`Fs::place`] holds back
+    /// the block its extent may need. It can still happen in a tree deep
+    /// enough to split at several levels at once on a disk with nothing
+    /// else free, and the caller must then report the data as not written.
+    ///
+    /// Growing must not uncover stale bytes: if the old size was inside a
+    /// block that the file has, the caller has written that whole block,
+    /// with zeros (or data) after the old end, and had called
+    /// [`Fs::settle_cut`] before writing it.
+    pub fn written(
+        &mut self,
+        ino: u32,
+        runs: &[Run],
+        size: u64,
+        now_ns: u64,
+    ) -> Result<(), FsError> {
+        let new = runs.iter().filter(|run| run.new).count() as u64;
+        // What these runs held back is theirs to use now, and must be
+        // there before the first of them changes anything.
+        let others = self.held.saturating_sub(new);
+        if self.alloc.free() < HEADROOM + others + new {
+            return Err(FsError::NoSpace);
+        }
+        self.change(|fs| {
+            let mut inode = fs.iget(ino)?;
+            if inode.kind() != S_IFREG || size > FILE_MAX {
+                return Err(FsError::Invalid);
+            }
+            let held = fs.held;
+            fs.held = others;
+            let mut mapped = 0;
+            for run in runs.iter().filter(|run| run.new) {
+                if let Err(e) = fs.map_inode(ino, &mut inode, run.block, run.physical, run.len) {
+                    if mapped > 0 {
+                        // Half made in memory: nothing more is written.
+                        fs.failed = true;
+                    }
+                    fs.held = held;
+                    return Err(e);
+                }
+                mapped += 1;
+            }
+            if size > inode.size {
+                inode.size = size;
+                // The bytes the new size uncovers were written in place.
+                fs.txn_data = true;
+            }
+            inode.mtime = now_ns;
+            inode.ctime = now_ns;
+            fs.iput(ino, &inode)
+        })
+    }
+
+    /// Makes a pending cut of file `ino` durable, so that its last block
+    /// can be written in place: see [`Fs::cut_pending`]. `Busy` while a
+    /// commit is being written.
+    pub fn settle_cut(&mut self, ino: u32) -> Result<(), FsError> {
+        self.settle(ino)
     }
 
     /// Tells the file system that data was written in place which the

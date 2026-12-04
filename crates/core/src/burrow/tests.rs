@@ -15,7 +15,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::format::*;
-use super::{FormatOptions, Fs, FsError, SetAttr, Unlinked};
+use super::{FormatOptions, Fs, FsError, Run, SetAttr, Unlinked};
 use crate::block::crash::{Fault, MemDisk, Policy, Recorder, explore, report};
 use crate::block::{BlockDevice, IoError, SECTOR};
 
@@ -205,6 +205,22 @@ struct Workload {
     /// Whether the last name of a file is followed at once by `release`,
     /// as when nothing has it open.
     release: bool,
+    /// The device, when writes go through a cache as the kernel's do:
+    /// see [`Workload::write_cached`].
+    cached: Option<Arc<dyn BlockDevice>>,
+    /// Files with writes the cache has not written back, by model id.
+    pending: BTreeMap<u32, Pending>,
+}
+
+/// What a page cache holds of one file between a write and its writeback.
+struct Pending {
+    ino: u32,
+    /// The file as the application sees it: the pages come from here.
+    shadow: Vec<u8>,
+    /// Where each dirty page goes: logical block to device block.
+    at: BTreeMap<u32, u64>,
+    /// The runs reserved for this file and not part of it yet.
+    runs: Vec<Run>,
 }
 
 impl Workload {
@@ -215,6 +231,8 @@ impl Workload {
             rng: Rng(seed),
             now: 1000,
             release: true,
+            cached: None,
+            pending: BTreeMap::new(),
         }
     }
 
@@ -254,7 +272,23 @@ impl Workload {
     fn step(&mut self) {
         self.now += 1;
         let now = self.now;
-        match self.rng.below(100) {
+        let roll = self.rng.below(100);
+        if self.cached.is_some() {
+            // While a file has pages to write back, nothing renames,
+            // cuts or removes: what a cache does then is the kernel's
+            // business. One file is written back instead.
+            if roll >= 58 && !self.pending.is_empty() {
+                let at = self.rng.below(self.pending.len());
+                let id = *self.pending.keys().nth(at).unwrap();
+                self.write_back(id);
+                return;
+            }
+            if (30..58).contains(&roll) {
+                self.write_cached();
+                return;
+            }
+        }
+        match roll {
             0..12 => {
                 let path = self.fresh_path();
                 let (dir, name) = split(&path);
@@ -406,6 +440,129 @@ impl Workload {
                 }
             }
             _ => self.rename(),
+        }
+    }
+
+    /// A write as the kernel's cache makes it: the blocks are placed
+    /// now, the data stays in memory, and the file does not change until
+    /// [`Workload::write_back`]. A write refused for lack of room changes
+    /// nothing.
+    fn write_cached(&mut self) -> bool {
+        let files = self.model.files.clone();
+        let Some(path) = self.pick(&files) else {
+            return true;
+        };
+        let id = self.model.files[&path];
+        let ino = resolve(&mut self.fs, &path);
+        let mut pending = self.pending.remove(&id).unwrap_or_else(|| Pending {
+            ino,
+            shadow: self.model.contents[&id].clone(),
+            at: BTreeMap::new(),
+            runs: Vec::new(),
+        });
+        let old = pending.shadow.len();
+        let offset = match self.rng.below(4) {
+            0 => old + self.rng.below(3 * BLOCK),
+            _ => old,
+        };
+        let len = match self.rng.below(5) {
+            0 => 1 + self.rng.below(10),
+            1 => BLOCK * (1 + self.rng.below(3)),
+            2 => 1 + self.rng.below(6 * BLOCK),
+            _ => 1 + self.rng.below(BLOCK + 200),
+        };
+        let data = self.rng.bytes(len);
+        let first = (offset / BLOCK) as u32;
+        let last = ((offset + len - 1) / BLOCK) as u32;
+        let mut placed: Vec<Run> = Vec::new();
+        let mut room = true;
+        // The block the file ended in, if the file has it, is written
+        // whole: what follows the old end in it must be zeros on disk
+        // before the file grows over it.
+        let end_block = (old / BLOCK) as u32;
+        if old % BLOCK != 0 && end_block < first && !pending.at.contains_key(&end_block) {
+            match self.fs.place(ino, end_block, 1, None) {
+                Ok(runs) if runs[0].new => self.fs.unplace(&runs),
+                Ok(runs) => placed.extend(runs),
+                Err(e) => {
+                    assert_eq!(e, FsError::NoSpace);
+                    room = false;
+                }
+            }
+        }
+        // Each stretch of blocks that has no place yet gets one.
+        let mut block = first;
+        while room && block <= last {
+            if pending.at.contains_key(&block) {
+                block += 1;
+                continue;
+            }
+            let mut count = 1;
+            while block + count <= last && !pending.at.contains_key(&(block + count)) {
+                count += 1;
+            }
+            match self.fs.place(ino, block, count, None) {
+                Ok(runs) => placed.extend(runs),
+                Err(e) => {
+                    assert_eq!(e, FsError::NoSpace);
+                    room = false;
+                }
+            }
+            block += count;
+        }
+        if room {
+            for run in placed {
+                for i in 0..run.len {
+                    let before = pending
+                        .at
+                        .insert(run.block + i, run.physical + u64::from(i));
+                    assert_eq!(before, None, "a block was placed twice");
+                }
+                if run.new {
+                    pending.runs.push(run);
+                }
+            }
+            pending.shadow.resize(offset, 0);
+            pending.shadow.extend_from_slice(&data);
+        } else {
+            self.fs.unplace(&placed);
+        }
+        if !pending.at.is_empty() {
+            self.pending.insert(id, pending);
+        }
+        room
+    }
+
+    /// Writes back the pages of one file: the data, in place, and then
+    /// the transaction that makes it the file's.
+    fn write_back(&mut self, id: u32) {
+        let dev = self
+            .cached
+            .clone()
+            .expect("only a cached workload has pages");
+        let pending = self.pending.remove(&id).unwrap();
+        self.fs.settle_cut(pending.ino).unwrap();
+        for (block, physical) in &pending.at {
+            let mut page = vec![0u8; BLOCK];
+            let from = *block as usize * BLOCK;
+            let upto = pending.shadow.len().min(from + BLOCK);
+            page[..upto - from].copy_from_slice(&pending.shadow[from..upto]);
+            dev.write(physical * BLOCK_SECTORS, &page).unwrap();
+        }
+        self.fs
+            .written(
+                pending.ino,
+                &pending.runs,
+                pending.shadow.len() as u64,
+                self.now,
+            )
+            .unwrap();
+        self.model.contents.insert(id, pending.shadow);
+    }
+
+    fn write_back_all(&mut self) {
+        while let Some(id) = self.pending.keys().next().copied() {
+            self.write_back(id);
         }
     }
 
@@ -739,6 +896,8 @@ fn a_random_workload_matches_the_model() {
                     rng,
                     now,
                     release,
+                    cached,
+                    pending,
                 } = work;
                 fs.unmount().unwrap();
                 work = Workload {
@@ -747,6 +906,8 @@ fn a_random_workload_matches_the_model() {
                     rng,
                     now,
                     release,
+                    cached,
+                    pending,
                 };
                 work.agree();
                 work.fs.shrink();
@@ -764,7 +925,13 @@ fn a_random_workload_matches_the_model() {
 /// when a transaction grows large, and before it zeros the cut end of a
 /// file), so what a crash leaves is the model after *some* operation, not
 /// only after one that was followed by a sync.
-fn recorded(seed: u64, blocks: u64, steps: usize, release: bool) -> (Arc<Recorder>, Vec<Dump>) {
+fn recorded(
+    seed: u64,
+    blocks: u64,
+    steps: usize,
+    release: bool,
+    cached: bool,
+) -> (Arc<Recorder>, Vec<Dump>) {
     let formatted = MemDisk::new(blocks * BLOCK_SECTORS);
     Fs::format(
         &formatted,
@@ -776,8 +943,9 @@ fn recorded(seed: u64, blocks: u64, steps: usize, release: bool) -> (Arc<Recorde
     .unwrap();
     let recorder = Arc::new(Recorder::from_bytes(formatted.bytes()));
     let dev: Arc<dyn BlockDevice> = recorder.clone();
-    let mut work = Workload::new(Fs::mount(dev).unwrap(), seed);
+    let mut work = Workload::new(Fs::mount(dev.clone()).unwrap(), seed);
     work.release = release;
+    work.cached = cached.then_some(dev);
     let mut snapshots = vec![Dump::new()];
     for step in 0..steps {
         work.step();
@@ -860,7 +1028,11 @@ fn soak(default: u64) -> u64 {
 }
 
 fn crash_everywhere(seed: u64, steps: usize, release: bool, policy: &Policy) {
-    let (recorder, snapshots) = recorded(seed, 384, steps, release);
+    crash_everywhere_with(seed, steps, release, false, policy)
+}
+
+fn crash_everywhere_with(seed: u64, steps: usize, release: bool, cached: bool, policy: &Policy) {
+    let (recorder, snapshots) = recorded(seed, 384, steps, release, cached);
     let ops = recorder.ops();
     let stats = explore(recorder.base(), &ops, policy, |crash, disk| {
         let (promised, newest) = promise(&ops, crash.marks);
@@ -885,6 +1057,101 @@ fn a_crash_at_any_instant_leaves_a_commit() {
     // passing the transaction's checksum when that was a CRC-32C.
     for seed in 1..=soak(24) {
         crash_everywhere(seed, 160, true, &policy);
+    }
+}
+
+#[test]
+fn a_crash_at_any_instant_of_cached_writes_leaves_a_commit() {
+    // Writes go the way the kernel's page cache sends them: blocks placed
+    // at the write, data written in place later, then the transaction
+    // that maps it. A file changes only when its pages are written back,
+    // so a crash must leave each file as some writeback left it, with
+    // commits and checkpoints falling between the three steps.
+    let policy = Policy {
+        exhaustive: 4,
+        samples: 6,
+        torn: 3,
+        seed: 17,
+    };
+    for seed in 1..=soak(16) {
+        crash_everywhere_with(seed, 200, true, true, &policy);
+    }
+}
+
+#[test]
+fn cached_writes_match_the_model() {
+    for seed in 1..=soak(6) {
+        let dev = mem(2048);
+        let mut work = Workload::new(new_fs(&dev), seed);
+        work.cached = Some(dev.clone());
+        for step in 0..800 {
+            work.step();
+            if step % 37 == 0 {
+                work.fs.sync().unwrap();
+            }
+            if step % 200 == 199 {
+                work.write_back_all();
+                work.agree();
+                work.fs.sync().unwrap();
+                work.fs
+                    .check()
+                    .unwrap_or_else(|e| panic!("seed {seed}, step {step}: {e:?}"));
+            }
+        }
+        work.write_back_all();
+        work.agree();
+        let Workload { fs, model, .. } = work;
+        fs.unmount().unwrap();
+        let mut fs = Fs::mount(dev).unwrap();
+        assert_eq!(dump(&mut fs).unwrap(), model.dump(), "seed {seed}");
+        fs.check().unwrap();
+    }
+}
+
+#[test]
+fn a_write_the_cache_accepted_fits_when_it_is_written_back() {
+    // The disk fills while nothing has been written back. Every write
+    // that was accepted must then reach the disk: a full disk is an
+    // error at the write, never at the writeback.
+    for seed in 1..=soak(8) {
+        let dev = mem(200);
+        let mut work = Workload::new(new_fs(&dev), seed);
+        work.cached = Some(dev.clone());
+        for name in 0..12u8 {
+            let path = vec![b'a' + name];
+            work.fs
+                .create(ROOT_INODE, &path, S_IFREG | 0o644, 0, 0, 0, 1)
+                .unwrap();
+            work.model.files.insert(path, work.model.next);
+            work.model.contents.insert(work.model.next, Vec::new());
+            work.model.next += 1;
+        }
+        let mut refused = 0;
+        let mut accepted = 0;
+        while refused < 40 {
+            if work.write_cached() {
+                accepted += 1;
+            } else {
+                refused += 1;
+            }
+        }
+        assert!(accepted > 20, "seed {seed}: {accepted} writes fitted");
+        // Other changes still find room for their metadata.
+        work.fs
+            .create(ROOT_INODE, b"late", S_IFDIR | 0o755, 0, 0, 0, 2)
+            .unwrap();
+        work.model.dirs.insert(b"late".to_vec(), ());
+        work.write_back_all();
+        work.agree();
+        work.fs.sync().unwrap();
+        work.fs.check().unwrap();
+        // With everything given back or mapped, nothing is held.
+        let free = work.fs.stats().free_blocks;
+        let Workload { fs, model, .. } = work;
+        fs.unmount().unwrap();
+        let mut fs = Fs::mount(dev).unwrap();
+        assert_eq!(fs.stats().free_blocks, free, "seed {seed}");
+        assert_eq!(dump(&mut fs).unwrap(), model.dump(), "seed {seed}");
     }
 }
 
