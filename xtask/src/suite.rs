@@ -137,7 +137,24 @@ const TESTS: &[Test] = &[
     Test { name: "std-events-one-cpu", program: "events", append: "", args: &[], smp: 1, exit: 0, expect: &["events: ok"] },
     // Every system call at its edges: wrong arguments, bad addresses,
     // limits. The program prints each check; one line says how many failed.
-    Test { name: "std-conform", program: "conform", append: "", args: &[], smp: 2, exit: 0, expect: &["checks, 0 failed"] },
+    Test {
+        name: "std-conform",
+        program: "conform",
+        append: "",
+        args: &[],
+        smp: 2,
+        exit: 0,
+        expect: &["ok: layout: the stack and the mappings move from boot to boot", "checks, 0 failed"],
+    },
+    Test {
+        name: "std-conform-fixed-layout",
+        program: "conform",
+        append: "aslr=off",
+        args: &["--fixed-layout"],
+        smp: 2,
+        exit: 0,
+        expect: &["ok: layout: aslr=off puts the stack and the mappings where they always were", "checks, 0 failed"],
+    },
     Test {
         name: "glibc-hello",
         program: "hello-glibc",

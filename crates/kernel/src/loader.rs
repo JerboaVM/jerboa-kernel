@@ -8,16 +8,13 @@ use jk_core::abi::errno::Errno;
 use jk_core::elf::{self, Elf, ElfError, Machine, Segment};
 use jk_hal::addr::{PAGE_SIZE, PhysAddr, align_down, align_up};
 
-use crate::mm::space::{STACK_SIZE, STACK_TOP};
+use crate::mm::space::STACK_SIZE;
 use crate::mm::{AddressSpace, Backing, Perm, Place};
 
 #[cfg(target_arch = "x86_64")]
 const MACHINE: Machine = Machine::X86_64;
 #[cfg(target_arch = "aarch64")]
 const MACHINE: Machine = Machine::Aarch64;
-
-/// Where a position-independent program is placed.
-const PIE_BASE: usize = 0x5555_5555_0000;
 
 /// A program image held in memory by the boot loader.
 #[derive(Clone, Copy)]
@@ -90,7 +87,8 @@ pub fn load(space: &AddressSpace, image: Image, args: &[String], env: &[String],
         return Err(LoadError::NeedsInterpreter);
     }
 
-    let bias = if elf.pie { PIE_BASE } else { 0 };
+    let layout = space.layout();
+    let bias = if elf.pie { layout.pie_base } else { 0 };
     let mut image_end = 0;
     let mut phdr_addr = 0;
     for s in segments.iter().filter(|s| s.kind == elf::PT_LOAD && s.mem_size > 0) {
@@ -124,7 +122,7 @@ pub fn load(space: &AddressSpace, image: Image, args: &[String], env: &[String],
     space.set_brk_start(image_end);
 
     space
-        .map(Place::Fixed(STACK_TOP - STACK_SIZE), STACK_SIZE, Perm::RW, Backing::Anonymous)
+        .map(Place::Fixed(layout.stack_top - STACK_SIZE), STACK_SIZE, Perm::RW, Backing::Anonymous)
         .map_err(LoadError::Map)?;
     let entry = bias + elf.entry as usize;
     let aux = [
@@ -141,7 +139,7 @@ pub fn load(space: &AddressSpace, image: Image, args: &[String], env: &[String],
         (AT_CLKTCK, 100),
         (AT_SECURE, 0),
     ];
-    let sp = build_stack(space, args, env, &aux, random)?;
+    let sp = build_stack(space, layout.stack_top - layout.stack_skew, args, env, &aux, random)?;
 
     // One page of code for signal handlers to return through when the
     // program supplies none of its own (ARM64 C libraries never do).
@@ -154,12 +152,12 @@ pub fn load(space: &AddressSpace, image: Image, args: &[String], env: &[String],
 /// Lays out the stack a program finds at its entry point, from the top
 /// down: the strings, then (16-byte aligned) the auxiliary vector, the
 /// environment pointers, the argument pointers and the argument count.
-fn build_stack(space: &AddressSpace, args: &[String], env: &[String], aux: &[(usize, usize)], random: [u8; 16]) -> Result<usize, LoadError> {
+fn build_stack(space: &AddressSpace, stack_top: usize, args: &[String], env: &[String], aux: &[(usize, usize)], random: [u8; 16]) -> Result<usize, LoadError> {
     let strings: usize = args.iter().chain(env).map(|s| s.len() + 1).sum();
     if strings > MAX_ARG_BYTES {
         return Err(LoadError::TooManyArguments);
     }
-    let mut top = STACK_TOP;
+    let mut top = stack_top;
     let mut blob = Vec::with_capacity(strings + 16);
     let push = |bytes: &[u8], blob: &mut Vec<u8>| {
         blob.extend_from_slice(bytes);

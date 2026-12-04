@@ -11,6 +11,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use jk_core::layout::Layout;
+use jk_hal::addr::USER_END;
 use jk_hal::boot::BootInfo;
 use jk_hal::sync::Once;
 use jk_hal::{TrapFrame, cpu, power, println};
@@ -44,12 +46,15 @@ struct Options {
     /// `time=SECONDS`: the wall-clock time at boot, in seconds since the
     /// Unix epoch, for a machine without a clock.
     time: Option<u64>,
+    /// `aslr=off` clears it: the program's addresses are then the same at
+    /// every boot.
+    aslr: bool,
 }
 
 static OPTIONS: Once<Options> = Once::new();
 
 fn parse_cmdline(cmdline: &str) -> Options {
-    let mut options = Options { args: Vec::new(), env: Vec::new(), dump: false, selftest_panic: false, time: None };
+    let mut options = Options { args: Vec::new(), env: Vec::new(), dump: false, selftest_panic: false, time: None, aslr: true };
     let mut words = cmdline.split_ascii_whitespace();
     for word in words.by_ref() {
         if word == "--" {
@@ -63,6 +68,8 @@ fn parse_cmdline(cmdline: &str) -> Options {
             options.dump = true;
         } else if word == "selftest=panic" {
             options.selftest_panic = true;
+        } else if word == "aslr=off" {
+            options.aslr = false;
         } else if let Some(seconds) = word.strip_prefix("time=") {
             options.time = seconds.parse().ok();
         }
@@ -119,7 +126,17 @@ fn start_program(image: loader::Image, name: String) {
     if args.is_empty() {
         args.push(name.clone());
     }
-    let space = mm::AddressSpace::new().expect("no memory for the program's address space");
+    // Where the image, the heap, the mappings and the stack go: different
+    // at every boot unless `aslr=off` asks for addresses that repeat.
+    let layout = if options.aslr {
+        let mut bits = [0u8; 16];
+        random::fill(&mut bits);
+        let half = |at: usize| u64::from_le_bytes(bits[at..at + 8].try_into().unwrap_or([0; 8]));
+        Layout::randomized(USER_END, [half(0), half(8)])
+    } else {
+        Layout::fixed(USER_END)
+    };
+    let space = mm::AddressSpace::new(layout).expect("no memory for the program's address space");
     let mut seed = [0u8; 16];
     random::fill(&mut seed);
     let start = match loader::load(&space, image, &args, &options.env, seed) {

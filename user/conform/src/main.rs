@@ -546,8 +546,26 @@ fn events() {
     }
 }
 
+/// The stack and the mappings are somewhere else at every boot, unless the
+/// kernel was told not to (`aslr=off`, which the test passes together with
+/// `--fixed-layout`).
+fn layout() {
+    let local = 0u8;
+    let stack = &local as *const u8 as usize >> 24;
+    let mapped = map(PAGE, RW) as usize >> 24;
+    // Where both are without randomization, to 16 MiB. A random layout
+    // lands there once in tens of millions of boots.
+    let fixed = (stack, mapped) == (0x7f_ffff, 0x7e_ffff);
+    if std::env::args().any(|a| a == "--fixed-layout") {
+        check("layout: aslr=off puts the stack and the mappings where they always were", fixed);
+    } else {
+        check("layout: the stack and the mappings move from boot to boot", !fixed);
+    }
+}
+
 fn main() {
     let probe = Probe::new();
+    layout();
     memory(&probe);
     descriptors(&probe);
     time();

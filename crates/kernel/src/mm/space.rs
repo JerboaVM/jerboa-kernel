@@ -11,6 +11,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 
 use jk_core::abi::errno::Errno;
+use jk_core::layout::Layout;
 use jk_hal::addr::{PAGE_SIZE, PhysAddr, USER_END, align_down, align_up};
 use jk_hal::paging::{MapError, PageTable, Prot};
 use jk_hal::sync::SpinLock;
@@ -94,10 +95,6 @@ pub enum FaultError {
 
 /// Lowest address a mapping may have: keeps null pointer dereferences faults.
 pub const MAP_MIN: usize = 0x1_0000;
-/// Where automatic placement starts, growing down.
-pub const MAP_TOP: usize = 0x7f00_0000_0000;
-/// Top of the initial stack.
-pub const STACK_TOP: usize = USER_END;
 /// Most the initial stack may grow to.
 pub const STACK_SIZE: usize = 8 << 20;
 
@@ -110,6 +107,8 @@ struct Inner {
     hidden: BTreeMap<usize, Frame>,
     brk_start: usize,
     brk: usize,
+    /// Where the movable parts are in this address space.
+    layout: Layout,
     /// Whether frames of this address space may be shared with another one.
     shared: bool,
 }
@@ -138,12 +137,17 @@ static NEXT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::n
 
 impl AddressSpace {
     /// An empty address space.
-    pub fn new() -> Option<Arc<Self>> {
+    pub fn new(layout: Layout) -> Option<Arc<Self>> {
         let table = PageTable::new()?;
         Some(Arc::new(Self {
-            inner: SpinLock::new(Inner { table, mappings: BTreeMap::new(), hidden: BTreeMap::new(), brk_start: 0, brk: 0, shared: false }),
+            inner: SpinLock::new(Inner { table, mappings: BTreeMap::new(), hidden: BTreeMap::new(), brk_start: 0, brk: 0, layout, shared: false }),
             id: NEXT_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
         }))
+    }
+
+    /// Where the movable parts are.
+    pub fn layout(&self) -> Layout {
+        self.inner.lock().layout
     }
 
     /// A number no other address space of this boot has.
@@ -338,10 +342,11 @@ impl AddressSpace {
         Ok(())
     }
 
-    /// Sets where the heap starts (the end of the program image).
+    /// Sets where the heap starts: after the end of the program image at
+    /// `addr`, past the gap the layout asks for.
     pub fn set_brk_start(&self, addr: usize) {
         let mut inner = self.inner.lock();
-        inner.brk_start = align_up(addr, PAGE_SIZE);
+        inner.brk_start = align_up(addr, PAGE_SIZE) + inner.layout.brk_gap;
         inner.brk = inner.brk_start;
     }
 
@@ -350,7 +355,7 @@ impl AddressSpace {
     pub fn brk(&self, new: usize) -> usize {
         let mut inner = self.inner.lock();
         let (start, old) = (inner.brk_start, inner.brk);
-        if new < start || new > MAP_TOP {
+        if new < start || new > inner.layout.map_top {
             return old;
         }
         let (old_end, new_end) = (align_up(old, PAGE_SIZE), align_up(new, PAGE_SIZE));
@@ -563,10 +568,11 @@ impl Inner {
         }
     }
 
-    /// The highest free range of `len` bytes below `MAP_TOP`.
+    /// The highest free range of `len` bytes below the top of the area
+    /// automatic placement uses.
     fn find_gap(&self, len: usize) -> Option<usize> {
-        let mut top = MAP_TOP;
-        for (&start, m) in self.mappings.range(..MAP_TOP).rev() {
+        let mut top = self.layout.map_top;
+        for (&start, m) in self.mappings.range(..top).rev() {
             if m.end <= top && top - m.end >= len {
                 break;
             }

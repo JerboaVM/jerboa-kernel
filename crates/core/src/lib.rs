@@ -15,3 +15,4 @@ pub mod buddy;
 pub mod chacha;
 pub mod elf;
 pub mod fdt;
+pub mod layout;
