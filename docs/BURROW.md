@@ -1,0 +1,171 @@
+# Burrow: the file system
+
+Burrow is the file system of images and volumes for the Jerboa kernel. The
+code is `crates/core/src/burrow`; it is safe Rust without hardware, so the
+kernel, the host tools and the tests run the same implementation.
+
+It replaces TFS, the file system of the C kernel. Existing TFS volumes are
+read or converted (phase B5); nothing here reads or writes TFS.
+
+## What it promises
+
+These are the guarantees an application can rely on. Each one is checked by
+the crash bench (`crates/core/src/block/crash.rs`), which rebuilds every
+disk a power cut could leave during a workload and mounts it.
+
+1. **After a crash the file system is consistent.** Mounting replays the
+   journal and finishes interrupted removals; what is left passes the full
+   check (`Fs::check`) as if nothing had happened. No `fsck` is needed and
+   none runs at boot.
+2. **Namespace operations are atomic.** `create`, `mkdir`, `link`,
+   `symlink`, `unlink`, `rmdir`, `rename` and `truncate` each happen
+   entirely or not at all. After a crash the tree is as it was after some
+   operation: never between two steps of one.
+3. **What `fsync`, `fdatasync` and `sync` returned is on the disk**: the
+   data and the names that lead to it.
+4. **A file never shows data the application did not write.** A file that
+   grew holds the bytes written, or it did not grow. A hole reads as zeros.
+5. **An overwrite in place is not atomic.** Bytes written over existing
+   bytes of a file are, after a crash and until an `fsync` returned, the
+   old ones or the new ones sector by sector (512 bytes). This is what
+   Linux file systems give, and what databases are written for.
+6. **A disk that fails stops the file system.** After a failed write or
+   flush nothing more is written and every later `fsync` fails: the
+   application is never told that data is safe when it may not be.
+
+What it does not promise: order between different files without `fsync`
+(operations reach the disk in the order they were made, in groups, but a
+crash may lose the most recent ones), and atomicity of a `write` that spans
+several blocks.
+
+## Design
+
+- **Data in place, found through extents.** Each file has a B+tree of
+  extents keyed by logical block; the root (nine extents) is in the inode.
+  A file written in order is one extent. A random overwrite is one write to
+  the device and no metadata.
+- **Metadata through a journal.** Changes to inodes, directories, extent
+  nodes and the block bitmap are grouped in transactions. A transaction is
+  written to a ring of blocks with a keyed hash and is valid only whole.
+  Blocks are copied to their places later, by a checkpoint.
+- **Data before the metadata that points at it.** A transaction that maps
+  new blocks, or grows a file over bytes written in place, is written only
+  after the device has been flushed. So a transaction found after a crash
+  never points at data that was lost. A transaction that carries neither
+  (an overwrite plus a time stamp) needs one flush, not two.
+- **Freed blocks wait.** A block freed by a transaction is not handed out
+  again until that transaction is durable; a freed metadata block waits
+  until the journal no longer holds a copy of it, because replaying an old
+  copy would overwrite its new owner. Freed extents of 64 KiB or more are
+  discarded on the device once they can be reused.
+- **One writer of metadata.** The engine runs under one lock. A commit is
+  prepared under the lock, written without it and completed under it, so
+  the application keeps running while the journal is written.
+
+## Format, version 1
+
+Little-endian. Blocks of 4 KiB. Block numbers are 64 bits; a file's logical
+block numbers are 32 bits (files up to 16 TiB).
+
+| Blocks | Contents |
+|---|---|
+| 0, 1 | Superblock, two copies, each in the first 512 bytes |
+| 2 | Root block |
+| 3 … | Block bitmap, one bit per block |
+| then | Journal: header block and ring |
+| rest | Inodes, directories, extent nodes and data |
+
+### Superblock (512 bytes, written by `format` only)
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | `BURROWFS` |
+| 8 | 4 | version (1) |
+| 12 | 4 | block size (4096) |
+| 16 | 8 | blocks in the file system |
+| 24 | 8 | bitmap blocks |
+| 32 | 8 | first journal block |
+| 40 | 8 | journal blocks |
+| 48 | 16 | UUID |
+| 64 | 32 | label, zero padded |
+| 96 | 8 | creation time, ns |
+| 104 | 4 | features a reader must know to mount |
+| 108 | 4 | features a reader must know to write |
+| 508 | 4 | CRC-32C of bytes 0–507 |
+
+### Root block (journaled)
+
+`BROT`, CRC-32C at bytes 4–7 (computed with the field as zero, as in every
+metadata block below), then: inodes in the inode file (`u32`), inodes in
+use, head of the free-inode list, head of the orphan list, next
+generation. The inode of the inode file is at byte 256.
+
+### Inodes
+
+256 bytes, sixteen per block of the inode file. Inode 0 does not exist, 1
+is the inode file, 2 is the root directory.
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 2 | mode (type and permissions; 0 = free) |
+| 2 | 2 | flags (bit 0: the body is a symlink target) |
+| 4 | 4 | link count |
+| 8, 12 | 4, 4 | uid, gid |
+| 16 | 8 | size in bytes |
+| 24 | 8 | blocks allocated |
+| 32–63 | 4 × 8 | access, modification, change and creation times, ns |
+| 64 | 4 | generation |
+| 68 | 4 | next inode of the free or orphan list |
+| 72 | 4 | parent directory (directories) |
+| 76 | 4 | device numbers (device nodes) |
+| 80 | 1 | on the orphan list |
+| 96 | 152 | extent root, or symlink target up to 152 bytes |
+| 252 | 4 | CRC-32C of the inode number and bytes 0–251 |
+
+### Extents
+
+An entry is 16 bytes: logical block (`u32`), length (`u32`, 0 in an index
+entry, at most 2^30), physical block (`u64`). The root in the inode is a
+depth (`u16`), a count (`u16`) and up to nine entries from byte 8. A node
+block is `BEXT`, CRC, depth, count, owner inode, and up to 255 entries from
+byte 16. Depth 0 is a leaf. Trees are at most six levels deep.
+
+### Directories
+
+A directory is a file of whole blocks. A block is `BDIR`, CRC, and records
+that fill it: inode (`u32`, 0 = free space), record size (`u16`, multiple
+of 8), name length (`u8`), type (`u8`, the `DT_*` value), name. `.` and
+`..` are not stored. The kernel keeps the names of a directory it has
+searched in memory, so lookups do not scan.
+
+### Journal
+
+The first block of the journal holds the header in its first 512 bytes:
+`BJNL`, sequence number and ring position of the oldest transaction that
+still matters, CRC-32C at 508. The other blocks are a ring.
+
+A transaction is one or more chunks (a descriptor block `BTXD` with
+sequence number, count, a "more follows" flag and up to 508 target block
+numbers; then the blocks) and a commit block `BTXC` with the sequence
+number, the block count and, at byte 24, the SipHash-2-4 of every
+descriptor and block of the transaction, keyed with the UUID and creation
+time.
+
+The hash is not a CRC on purpose: an inode ends in its own CRC-32C, which
+makes a CRC-32C over a block of inodes independent of what they contain. A
+block of inodes torn by a crash would have gone unnoticed.
+
+## Limits of version 1
+
+- No hole punching and no preallocation without writing (`fallocate` with
+  `PUNCH_HOLE` or `KEEP_SIZE`). The extent format reserves the bit.
+- No extended attributes, no access control lists, no quotas.
+- A directory's blocks are returned only when the directory is removed.
+- The block bitmap is read whole at mount: 32 KiB per GiB.
+- A checkpoint runs under the file system's lock.
+
+## Testing
+
+`cargo test -p jk-core burrow`. The randomized tests take a seed count from
+`BURROW_SOAK` for longer runs. Bugs the bench has found are listed next to
+the test that found them (`tests.rs`), and their seeds stay in the suite.

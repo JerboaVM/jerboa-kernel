@@ -14,6 +14,7 @@ extern crate std;
 pub mod abi;
 pub mod block;
 pub mod buddy;
+pub mod burrow;
 pub mod chacha;
 pub mod elf;
 pub mod fdt;

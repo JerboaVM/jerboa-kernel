@@ -34,7 +34,7 @@ user/                       test programs (a separate workspace: they build for 
 
 | Crate | `unsafe` | Lines today | What belongs there |
 |---|---|---|---|
-| `jk-core` | forbidden | 2,800 | Parsers of bytes someone else produced (device tree, ELF, later the disk and wire formats), allocators' bookkeeping, the system call table. Everything is tested on the host with `cargo test`, and every parser gets a fuzz target. |
+| `jk-core` | forbidden | 9,600 | Parsers of bytes someone else produced (device tree, ELF, later the disk and wire formats), allocators' bookkeeping, the system call table. Everything is tested on the host with `cargo test`, and every parser gets a fuzz target. |
 | `jk-hal` | allowed, each block with a `SAFETY` comment | 6,100 | Boot, page tables, context switch, trap entry, the heap, access to frames and to user memory, MMIO, and later DMA and virtqueue rings. |
 | `jk-kernel` | forbidden | 7,700 | Scheduler, address spaces, processes, system calls, and later file systems, network and drivers above the ring. |
 | `jk-image` | `no_mangle` exports only | 100 | The functions the HAL calls up into, forwarded to `jk-kernel`. |

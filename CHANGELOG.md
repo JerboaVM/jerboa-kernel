@@ -86,3 +86,27 @@ Known limits, to be lifted in the phase named:
   device or file system (B3).
 - No control channel: the exit status is printed as `jk: exit N` (B3).
 - No sockets (B4), no files beyond the devices above (B3), no `fork` (B6).
+
+### B3. Storage (in progress)
+
+Exit criterion: boot from disk and a file system that passes the crash
+bench and beats the current kernel in sequential and random writes. Not met
+yet: what follows is the part that exists.
+
+- A crash test bench (`jk-core`, `block::crash`): a disk that records every
+  write, flush and discard, rebuilds each state a power cut could leave
+  (unflushed writes lost in any combination, torn at 512-byte sectors) and
+  injects read, write and flush errors.
+- Burrow, the file system of images and volumes (`docs/BURROW.md`): data in
+  place through extents, metadata through a journal, atomic namespace
+  operations, `fsync` that means it, and a full consistency check. It is a
+  library without hardware: nothing in the kernel mounts it yet.
+
+Verified: `cargo test -p jk-core` (71 passed), and the randomized crash
+tests with 700 seeds (`BURROW_SOAK=700 cargo test -p jk-core burrow`,
+29 passed in 388 s). Soaks of 150 and 400 seeds each found a bug that the
+default run did not; both are fixed and described in `burrow/tests.rs`.
+
+Not done: the virtio-blk driver, the kernel's file layer and page cache,
+boot from disk, the tool that builds a Burrow image, fuzz targets for the
+format, and every measurement against the C kernel.
