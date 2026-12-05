@@ -721,6 +721,10 @@ fn time() {
         "clock_gettime: CPU time advances while the thread computes",
         p1 - p0 >= 15_000_000 && t1 - t0 >= 15_000_000 && t1 - t0 <= 40_000_000,
     );
+    // Read again, after the line above is written: on a host where each
+    // byte of the console is slow to give (nested virtualization, 5 ms for
+    // that line), writing it is time on the CPU and none of the sleep's.
+    let t1 = now(3).unwrap_or(0);
     let started = now(1).unwrap_or(0);
     unsafe {
         nanosleep(

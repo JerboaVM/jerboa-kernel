@@ -276,10 +276,12 @@ pub fn shutdown(code: i32) -> ! {
     // What the program wrote and never synced is written now: an orderly
     // end loses nothing.
     fs::disk::settle();
-    control::exit(code);
     // The line the host reads the exit status from where the machine has no
-    // way to carry it (ARM64 without the control channel).
+    // way to carry it (ARM64 without the control channel). Before `EXIT`:
+    // a host may end the machine the moment it has that, and the line
+    // would never be seen.
     println!("jk: exit {code}");
+    control::exit(code);
     cpu::irq_disable();
     power::stop_other_cpus();
     power::exit(code)

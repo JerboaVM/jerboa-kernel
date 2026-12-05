@@ -326,10 +326,28 @@ the program started, less two and a half megabytes. A cache that does
 not write dirty pages for an allocation that failed, which no test
 noticed before, now fails it on both architectures.
 
-Not verified: `SIGNAL` against Spark (it has no way to be asked for one
-from outside), `LOG` (not sent), x86_64 on Spark and with hardware
-virtualization (KVM, WHP: the development machine has neither, and the
-container's Linux has no `/dev/kvm`), and a device that returns errors
+The suite was then run on Spark under KVM by its own project, on x86_64
+(an Intel host) and on ARM64 (nested in a Mac), confined and not
+(`contract/vmm-answers.md`). Two things came of it:
+
+- Fixed: the kernel sent `EXIT` and then printed `jk: exit N`. On x86_64
+  the host ends the machine when it has `EXIT`, and the line was never
+  seen: 31 of 34 tests on Spark reported no exit status. The line is
+  printed first. With that change in a copy, the suite there was 34
+  passed, 8 skipped (the ones that need QEMU); not run again there with
+  this commit, and no test here fails with the old order.
+- `conform` failed "CPU time stands still while it sleeps" on ARM64 under
+  nested KVM. The kernel was right: the check measured from before it
+  wrote a line to the console, which costs 5 ms there. It reads the clock
+  again after writing. Reproduced and run here under nested KVM (1, 2, 4
+  and 8 CPUs, 64 and 256 MiB: 147 checks, 0 failed); a kernel that
+  charges the sleep to the thread still fails it.
+
+There too: `SIGNAL` and `SHUTDOWN` against Spark on both architectures,
+the disk tests, `fbench`, and 1 to 8 CPUs with 64 and 256 MiB.
+
+Not verified: `LOG` (not sent), WHP, ARM64 under KVM on bare metal, AMD
+hosts, a power cut on Spark's disk (it cannot record or cut), and a device that returns errors
 or breaks the queue's rules against the real driver (the queue's part is
 tested on the host).
 
