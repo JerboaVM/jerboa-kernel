@@ -2,7 +2,7 @@
 //!
 //! The input is a list of patches to the metadata of a small image with a
 //! bit of everything in it: directories, files of one and of many
-//! extents, symbolic links, a removed file, a transaction in the journal.
+//! extents, symbolic links, a removed file, transactions of both kinds in the journal.
 //! The patched image is mounted and used. Under the fuzzer every checksum
 //! is taken as good (`format::sum_matches`), so the patches reach the
 //! code that reads the structures and not only the code that rejects
@@ -64,6 +64,11 @@ fn base() -> &'static (Vec<u8>, usize, usize) {
         fs.create(ROOT_INODE, b"journaled", S_IFDIR | 0o755, 0, 0, 0, 8)
             .unwrap();
         fs.rename(dir, b"file-05", ROOT_INODE, b"moved", 8).unwrap();
+        fs.sync().unwrap();
+        // And two of the small kind, which are a sector each.
+        fs.write(sparse, 5, &[8; 20], 8).unwrap();
+        fs.sync().unwrap();
+        fs.unlink(dir, b"file-09", false, 8).unwrap();
         fs.sync().unwrap();
         let sb = fs.superblock().clone();
         drop(fs);

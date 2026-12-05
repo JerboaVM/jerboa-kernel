@@ -160,8 +160,13 @@ yet: what follows is the part that exists.
   configuration space, the virtqueue against a hostile device and a
   damaged Burrow image.
 - Fixed, found by the fuzzer: removing a directory whose parent's link
-  count is zero on disk overflowed a subtraction and stopped the kernel.
+  count is zero on disk, and freeing an inode when the root block says
+  none is in use, overflowed a subtraction and stopped the kernel.
   Counters read from the disk are no longer trusted to leave room.
+- A transaction that changes a few bytes of a few blocks is written to
+  the journal as one sector, the bytes and where they go, instead of the
+  blocks whole between two more. An append made durable with `fsync`
+  went from 191.8 µs to 108.5 µs (the C kernel: 84.0 µs).
 - `user/fbench`, a file benchmark that runs on both kernels, and its
   results (`docs/benchmarks/b3-storage.md`).
 - A read or write whose buffer ends part of the way transfers what fits
@@ -202,9 +207,11 @@ leaving out either the block's or the inode's checksum at commit fails
 twelve tests. The file benchmark ran fifteen times on each kernel on the
 same QEMU: the new kernel is faster in nine of twelve workloads, among
 them every write that ends in one `fsync` (+12% and +86% sequential, 22%
-random) and the write with `fdatasync` each (4%); it is 2.3 times slower
+random) and the write with `fdatasync` each (4%); it was 2.3 times slower
 appending with `fsync` each, 27% slower in `stat` and 2.8 times slower
-removing files (`docs/benchmarks/b3-storage.md`).
+removing files. Run again after the journal's small transactions: 29%
+slower appending, 25% in `stat`, 2.9 times removing
+(`docs/benchmarks/b3-storage.md`).
 
 Not verified: x86_64 on
 Spark and with hardware virtualization, and a device that returns errors
@@ -213,7 +220,8 @@ tested on the host).
 
 Known limits: an append made durable with `fsync` costs two flushes of the
 device where the C kernel makes one, because the data is flushed before
-the transaction that grows the file; a write on a full disk that has to
+the transaction that grows the file (24 µs of its 108 on the development
+machine); a write on a full disk that has to
 write the file's own pages back to make room unlocks the file meanwhile,
 so another thread's append can land between two parts of it; and memory
 the cache holds is given back by the cache's own threads,

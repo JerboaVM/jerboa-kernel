@@ -162,6 +162,11 @@ pub struct Fs {
     cache_limit: usize,
     /// Blocks changed by the running transaction.
     txn: BTreeSet<u64>,
+    /// What each of them held when it joined the transaction, which is
+    /// what the transaction before left: a small transaction is written
+    /// as its difference from this. `None` for a block whose old contents
+    /// are not known, such as one just allocated.
+    base: BTreeMap<u64, Option<Arc<[u8]>>>,
     /// Whether the running transaction maps data written since the last
     /// flush.
     txn_data: bool,
@@ -186,6 +191,10 @@ pub struct Fs {
     tail_seq: u64,
     /// Ring position the next transaction is written at.
     head: u64,
+    /// Sectors of the block at `head` that hold one-sector transactions.
+    /// The next of those goes after them; anything else starts at the
+    /// next block.
+    head_minis: u8,
 
     alloc: Allocator,
     /// Blocks freed by committed transactions that stay busy until the
@@ -404,6 +413,7 @@ impl Fs {
             clock: 0,
             cache_limit: CACHE_LIMIT,
             txn: BTreeSet::new(),
+            base: BTreeMap::new(),
             txn_data: false,
             txn_freed: Vec::new(),
             cut: BTreeSet::new(),
@@ -415,6 +425,7 @@ impl Fs {
             tail,
             tail_seq,
             head: replayed.head,
+            head_minis: 0,
             limbo: Vec::new(),
             dirs: BTreeMap::new(),
         };
@@ -483,8 +494,7 @@ impl Fs {
                     .inodes
                     .saturating_sub(self.root.live_inodes)
                     .saturating_sub(2),
-            ) + self.alloc.free()
-                + self.alloc.free(),
+            ) + self.alloc.free(),
         }
     }
 
@@ -582,7 +592,14 @@ impl Fs {
     fn modify(&mut self, block: u64) -> Result<&mut [u8], FsError> {
         self.writable()?;
         self.load(block)?;
-        self.txn.insert(block);
+        if self.txn.insert(block) && !self.base.contains_key(&block) {
+            // Outside a transaction a buffer holds what was committed.
+            let committed = match self.pinned.get(&block) {
+                Some(committed) => committed.clone(),
+                None => Arc::from(&self.cache[&block].data[..]),
+            };
+            self.base.insert(block, Some(committed));
+        }
         Ok(&mut self
             .cache
             .get_mut(&block)
@@ -597,6 +614,7 @@ impl Fs {
         self.check_block(block)?;
         self.clock += 1;
         self.txn.insert(block);
+        self.base.insert(block, None);
         let buf = self.cache.entry(block).or_insert_with(|| Buf {
             data: vec![0u8; BLOCK],
             used: 0,
@@ -790,6 +808,7 @@ impl Fs {
             // matter, and writing them later could overwrite a new owner.
             for block in start..start + len {
                 self.txn.remove(&block);
+                self.base.remove(&block);
                 self.cache.remove(&block);
             }
         }
@@ -828,7 +847,18 @@ impl Fs {
     /// Journal blocks in use, and the journal's capacity.
     pub fn journal_usage(&self) -> (u64, u64) {
         let ring = self.sb.journal_blocks - 1;
-        ((self.head + ring - self.tail) % ring, ring)
+        (
+            (self.head + ring - self.tail) % ring + u64::from(self.head_minis > 0),
+            ring,
+        )
+    }
+
+    /// Moves the head past a block that holds one-sector transactions.
+    fn leave_minis(&mut self) {
+        if self.head_minis > 0 {
+            self.head = ring_next(self.head, 1, self.sb.journal_blocks);
+            self.head_minis = 0;
+        }
     }
 
     /// Closes the running transaction and returns what must be written to
@@ -862,18 +892,30 @@ impl Fs {
             .map(|block| (block, Arc::from(&self.cache[&block].data[..])))
             .collect();
         let seq = self.next_seq;
-        let encoded =
-            journal::encode_transaction(&journal::journal_key(&self.sb), seq, &blocks, now_ns);
-        let mut pos = self.head;
-        let journal = encoded
-            .into_iter()
-            .map(|data| {
-                let at = pos;
-                pos = ring_next(pos, 1, self.sb.journal_blocks);
-                (at, data)
-            })
-            .collect();
-        self.head = pos;
+        let key = journal::journal_key(&self.sb);
+        let base = core::mem::take(&mut self.base);
+        let mut journal = Vec::new();
+        let mini = match journal::encode_mini(&key, seq, &blocks, &base, now_ns) {
+            Some(record) => {
+                let sector = (self.sb.journal_start + self.head) * BLOCK_SECTORS
+                    + u64::from(self.head_minis);
+                self.head_minis += 1;
+                if self.head_minis == journal::MINI_PER_BLOCK {
+                    self.leave_minis();
+                }
+                Some((sector, record))
+            }
+            None => {
+                self.leave_minis();
+                let mut pos = self.head;
+                for data in journal::encode_transaction(&key, seq, &blocks, now_ns) {
+                    journal.push((pos, data));
+                    pos = ring_next(pos, 1, self.sb.journal_blocks);
+                }
+                self.head = pos;
+                None
+            }
+        };
         self.next_seq += 1;
         self.committing = true;
         self.cut_committing = core::mem::take(&mut self.cut);
@@ -882,6 +924,7 @@ impl Fs {
             seq,
             preflush: core::mem::take(&mut self.txn_data),
             journal,
+            mini,
             blocks,
             freed_data: freed
                 .iter()
@@ -967,9 +1010,10 @@ impl Fs {
         if self.committing {
             return Err(FsError::Busy);
         }
-        if self.pinned.is_empty() && self.tail == self.head {
+        if self.pinned.is_empty() && self.tail == self.head && self.head_minis == 0 {
             return Ok(());
         }
+        self.leave_minis();
         let blocks: Vec<(u64, Arc<[u8]>)> =
             self.pinned.iter().map(|(b, d)| (*b, d.clone())).collect();
         let result = (|| {

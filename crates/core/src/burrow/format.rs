@@ -32,6 +32,7 @@ pub const DIR_MAGIC: u32 = 0x5249_4442; // "BDIR"
 pub const JOURNAL_MAGIC: u32 = 0x4c4e_4a42; // "BJNL"
 pub const DESC_MAGIC: u32 = 0x4458_5442; // "BTXD"
 pub const COMMIT_MAGIC: u32 = 0x4358_5442; // "BTXC"
+pub const MINI_MAGIC: u32 = 0x4d58_5442; // "BTXM"
 
 /// Bytes of an inode on disk.
 pub const INODE_SIZE: usize = 256;

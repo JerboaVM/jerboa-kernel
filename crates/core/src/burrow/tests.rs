@@ -2129,3 +2129,208 @@ fn the_blocks_of_a_removed_file_are_discarded_once_the_removal_is_durable() {
     let ops = recorder.ops();
     assert!(matches!(ops[found[0].0 - 1], Op::Flush));
 }
+
+/// The writes of `ops` that land in the journal, as `(sector, bytes)`.
+fn journal_writes(fs: &Fs, ops: &[crate::block::crash::Op]) -> Vec<(u64, usize)> {
+    let sb = fs.superblock();
+    let journal = sb.journal_start * BLOCK_SECTORS..sb.data_start() * BLOCK_SECTORS;
+    ops.iter()
+        .filter_map(|op| match op {
+            crate::block::crash::Op::Write { sector, data } if journal.contains(sector) => {
+                Some((*sector, data.len()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A change of a few bytes, such as the size and the time of a file that
+/// grew, costs the journal one sector, and eight of them share a block.
+#[test]
+fn a_small_transaction_is_one_sector_of_the_journal() {
+    let recorder = Arc::new(Recorder::new(4096 * 8));
+    let dev: Arc<dyn BlockDevice> = recorder.clone();
+    let mut fs = new_fs(&dev);
+    let ino = fs
+        .create(ROOT_INODE, b"log", S_IFREG | 0o644, 0, 0, 0, 2)
+        .unwrap();
+    fs.write(ino, 0, &[1; 100], 2).unwrap();
+    fs.sync().unwrap();
+    let mut sectors = Vec::new();
+    for n in 1..=10u64 {
+        let before = recorder.position();
+        fs.write(ino, n * 100, &[n as u8; 100], 2 + n).unwrap();
+        fs.sync().unwrap();
+        let writes = journal_writes(&fs, &recorder.ops()[before..]);
+        assert_eq!(writes.len(), 1, "append {n}: {writes:?}");
+        assert_eq!(writes[0].1, 512, "append {n}");
+        sectors.push(writes[0].0);
+    }
+    // One after the other, and never the same one twice.
+    for pair in sectors.windows(2) {
+        assert_eq!(pair[1], pair[0] + 1, "{sectors:?}");
+    }
+    // The power goes; the journal is all there is of those appends.
+    drop(fs);
+    let mut fs = Fs::mount(Arc::new(recorder.current())).unwrap();
+    fs.check().unwrap();
+    let mut data = vec![0; 2000];
+    assert_eq!(fs.read(ino, 0, &mut data).unwrap(), 1100);
+    for n in 0..=10usize {
+        let want = if n == 0 { 1 } else { n as u8 };
+        assert!(data[n * 100..(n + 1) * 100].iter().all(|b| *b == want));
+    }
+}
+
+/// Small transactions and large ones follow each other in the journal in
+/// any order, and a mount after a crash finds them all.
+#[test]
+fn small_and_large_transactions_replay_in_order() {
+    let recorder = Arc::new(Recorder::new(4096 * 8));
+    let dev: Arc<dyn BlockDevice> = recorder.clone();
+    let mut fs = new_fs(&dev);
+    let ino = fs
+        .create(ROOT_INODE, b"log", S_IFREG | 0o644, 0, 0, 0, 2)
+        .unwrap();
+    fs.sync().unwrap();
+    let mut len = 0u64;
+    let (mut small, mut large) = (0, 0);
+    for round in 0..40u64 {
+        let before = recorder.position();
+        if round % 7 == 3 {
+            // A directory takes a block of its own: nothing to compare
+            // it with, so the blocks travel whole.
+            let name = format!("dir-{round}");
+            let dir = fs
+                .create(ROOT_INODE, name.as_bytes(), S_IFDIR | 0o755, 0, 0, 0, round)
+                .unwrap();
+            fs.create(dir, b"inside", S_IFREG | 0o600, 0, 0, 0, round)
+                .unwrap();
+        } else {
+            fs.write(ino, len, &[round as u8; 300], round).unwrap();
+            len += 300;
+        }
+        fs.sync().unwrap();
+        match journal_writes(&fs, &recorder.ops()[before..])[..] {
+            [(_, 512)] => small += 1,
+            _ => large += 1,
+        }
+    }
+    assert!(small >= 20 && large >= 5, "{small} small, {large} large");
+    drop(fs);
+    let disk = Arc::new(recorder.current());
+    let mut fs = Fs::mount(disk.clone()).unwrap();
+    fs.check().unwrap();
+    assert_eq!(fs.getattr(ino).unwrap().size, len);
+    for round in (0..40u64).filter(|r| r % 7 == 3) {
+        let name = format!("dir-{round}");
+        let (dir, _) = fs.lookup(ROOT_INODE, name.as_bytes()).unwrap().unwrap();
+        assert!(fs.lookup(dir, b"inside").unwrap().is_some(), "{name}");
+    }
+    // And it goes on from there.
+    fs.write(ino, len, &[9; 10], 99).unwrap();
+    fs.sync().unwrap();
+    drop(fs);
+    let mut fs = Fs::mount(Arc::new(MemDisk::from_bytes(disk.bytes()))).unwrap();
+    fs.check().unwrap();
+    assert_eq!(fs.getattr(ino).unwrap().size, len + 10);
+}
+
+/// A one-sector transaction that names a place its bytes may not go (the
+/// superblock, the journal, past the end of the disk or of a block) is
+/// not a transaction, whatever its hash says; nor is one whose hash does
+/// not match, because a byte changed or because another file system
+/// wrote it.
+#[test]
+fn a_small_transaction_that_is_damaged_or_foreign_is_ignored() {
+    let recorder = Arc::new(Recorder::new(4096 * 8));
+    let dev: Arc<dyn BlockDevice> = recorder.clone();
+    let mut fs = new_fs(&dev);
+    let ino = fs
+        .create(ROOT_INODE, b"log", S_IFREG | 0o644, 0, 0, 0, 2)
+        .unwrap();
+    fs.write(ino, 0, &[1; 100], 2).unwrap();
+    fs.sync().unwrap();
+    let before = recorder.position();
+    fs.write(ino, 100, &[2; 100], 3).unwrap();
+    fs.sync().unwrap();
+    let (last, _) = journal_writes(&fs, &recorder.ops()[before..])[0];
+    let sb = fs.superblock().clone();
+    let (key, seq) = (super::journal::journal_key(&sb), fs.next_seq);
+    drop(fs);
+    let image = recorder.current().bytes();
+
+    let record = |target: u64, at: usize| {
+        let old: Arc<[u8]> = Arc::from(vec![0u8; BLOCK]);
+        let mut new = vec![0u8; BLOCK];
+        new[at..at + 4].fill(0xee);
+        let blocks = [(target, Arc::from(new))];
+        let base = BTreeMap::from([(target, Some(old))]);
+        super::journal::encode_mini(&key, seq, &blocks, &base, 0).unwrap()
+    };
+    let try_with = |sector: [u8; 512]| {
+        let mut bad = image.clone();
+        let at = (last as usize + 1) * 512;
+        bad[at..at + 512].copy_from_slice(&sector);
+        let mut fs = Fs::mount(Arc::new(MemDisk::from_bytes(bad))).unwrap();
+        fs.check().unwrap();
+        (fs.next_seq, fs.getattr(ino).unwrap().size)
+    };
+    for target in [
+        0,
+        1,
+        sb.journal_start,
+        sb.data_start() - 1,
+        sb.blocks,
+        u64::MAX,
+    ] {
+        assert_eq!(try_with(record(target, 8)), (seq, 200), "block {target}");
+    }
+    // Lengths that leave the block or the record.
+    let good = record(sb.data_start() + 40, 4000);
+    for (field, value) in [
+        (42usize, 4093u16),
+        (42, 0xffff),
+        (40, 4095),
+        (6, 44),
+        (6, 600),
+        (4, 60),
+    ] {
+        let mut sector = good;
+        put_u16(&mut sector, field, value);
+        // The hash is made to match: only the bounds can refuse it.
+        put_u64(&mut sector, 24, 0);
+        let used = (get_u16(&sector, 6) as usize).min(512);
+        let mut hash = SipHash::new(&key);
+        hash.write(&sector[..used]);
+        put_u64(&mut sector, 24, hash.finish());
+        assert_eq!(try_with(sector), (seq, 200), "field {field} = {value}");
+    }
+    // A byte that changed on the way, anywhere in the record.
+    let used = get_u16(&good, 6) as usize;
+    for at in [0, 5, 9, 17, 25, 33, 41, 43, used - 1] {
+        let mut sector = good;
+        sector[at] ^= 0x10;
+        assert_eq!(try_with(sector), (seq, 200), "byte {at}");
+    }
+    // One that an earlier file system on this device left exactly here,
+    // with the sequence number this one expects: its key was another.
+    let mut other = key;
+    other[3] ^= 1;
+    let old: Arc<[u8]> = Arc::from(vec![0u8; BLOCK]);
+    let mut new = vec![0u8; BLOCK];
+    new[4000..4004].fill(0xee);
+    let target = sb.data_start() + 40;
+    let stale = super::journal::encode_mini(
+        &other,
+        seq,
+        &[(target, Arc::from(new))],
+        &BTreeMap::from([(target, Some(old))]),
+        0,
+    )
+    .unwrap();
+    assert_eq!(try_with(stale), (seq, 200));
+    // The same record untouched is a transaction: the test would pass
+    // for the wrong reason if nothing were ever accepted there.
+    assert_eq!(try_with(good).0, seq + 1);
+}

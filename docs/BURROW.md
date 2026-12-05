@@ -48,6 +48,16 @@ several blocks.
   nodes and the block bitmap are grouped in transactions. A transaction is
   written to a ring of blocks with a keyed hash and is valid only whole.
   Blocks are copied to their places later, by a checkpoint.
+- **A small transaction is one sector.** Most transactions change a few
+  bytes of a few blocks: a size and two times in an inode, a bit of the
+  bitmap, a name in a directory. Those are written as the bytes that
+  changed and where they go, in 512 bytes, instead of the blocks whole
+  with a block before and a block after. A sector is written whole or not
+  at all, so the record needs no commit block. An append made durable
+  with `fsync` went from 12 KiB of journal to 512 bytes. It matters most
+  on a host where a write to a part of the image it has not touched yet is
+  slow: on macOS, 80 to 200 µs for 12 KiB at a new place against 2 µs at
+  one written before, and the journal moves to a new place every time.
 - **Data before the metadata that points at it.** A transaction that maps
   new blocks, or grows a file over bytes written in place, is written only
   after the device has been flushed. So a transaction found after a crash
@@ -163,6 +173,20 @@ numbers; then the blocks) and a commit block `BTXC` with the sequence
 number, the block count and, at byte 24, the SipHash-2-4 of every
 descriptor and block of the transaction, keyed with the UUID and creation
 time.
+
+A transaction of at most eight blocks whose changes fit is one sector
+instead (`BTXM`): the number of runs (`u16` at 4), the bytes of the record
+in use (`u16` at 6), the sequence number, the time, the SipHash-2-4 of the
+bytes in use at 24 (computed with the field as zero, same key); then per
+run the block (`u64`), the offset in it and the length (`u16` each); then
+the bytes of every run, in order. A run replaces those bytes of the block
+as the transactions before left it. A block whose earlier contents are not
+in the journal or in its place, such as one just allocated, cannot be
+written this way, and its transaction is written whole.
+
+Up to eight such sectors follow each other in one block of the ring, with
+consecutive sequence numbers. What comes after them, of either kind,
+starts at the next block; so does the tail when a checkpoint moves it.
 
 The hash is not a CRC on purpose: an inode ends in its own CRC-32C, which
 makes a CRC-32C over a block of inodes independent of what they contain. A

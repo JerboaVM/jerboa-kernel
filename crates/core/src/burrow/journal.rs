@@ -8,6 +8,14 @@
 //! as a whole. The blocks are written to their real places later (a
 //! checkpoint); until then the journal is the only durable copy.
 //!
+//! A transaction that changes few bytes of few blocks, which is what a
+//! write that is synced or a new name comes to, is written as one sector
+//! instead: the bytes that changed and where they go, with the same keyed
+//! hash. A sector is written whole or not at all, and up to eight of
+//! these follow each other in one block of the ring. Writing 512 bytes
+//! rather than three blocks is what makes a small `fsync` cheap, on a
+//! host whose cache works in pages larger than a block most of all.
+//!
 //! The journal is a ring. Block 0 holds the header, which says where the
 //! oldest transaction that still matters starts and its sequence number.
 //! Sequence numbers only grow, so a block left over from an earlier lap of
@@ -124,6 +132,176 @@ pub fn encode_transaction(
     out
 }
 
+/// Bytes of a transaction written as one sector.
+pub const MINI_LEN: usize = 512;
+/// Such transactions that fit one block of the ring.
+pub const MINI_PER_BLOCK: u8 = (BLOCK / MINI_LEN) as u8;
+const MINI_HEAD: usize = 32;
+/// Bytes that say where a run of changed bytes goes.
+const MINI_RANGE: usize = 12;
+/// A transaction of more blocks than this is not worth comparing.
+const MINI_BLOCKS: usize = 8;
+
+/// The transaction as one sector, if it fits: for each block the bytes
+/// that differ from `base`, its contents as of the transaction before.
+/// A block without a known base, such as one just allocated, takes the
+/// transaction out of this form.
+///
+/// Layout: magic, the number of runs (`u16` at 4), the bytes in use
+/// (`u16` at 6), the sequence number, the time, the keyed hash of the
+/// bytes in use at 24 (computed with the field as zero); then per run the
+/// block (`u64`), the offset in it and the length (`u16` each); then the
+/// bytes of every run, in order.
+pub fn encode_mini(
+    key: &[u8; 16],
+    seq: u64,
+    blocks: &[(u64, Arc<[u8]>)],
+    base: &BTreeMap<u64, Option<Arc<[u8]>>>,
+    time_ns: u64,
+) -> Option<[u8; MINI_LEN]> {
+    if blocks.len() > MINI_BLOCKS {
+        return None;
+    }
+    let mut runs: Vec<(u64, usize, usize)> = Vec::new();
+    let mut need = MINI_HEAD;
+    for (block, new) in blocks {
+        let old = base.get(block)?.as_ref()?;
+        let mut at = 0;
+        while at < BLOCK {
+            if at % 8 == 0 && at + 8 <= BLOCK && old[at..at + 8] == new[at..at + 8] {
+                at += 8;
+                continue;
+            }
+            if old[at] == new[at] {
+                at += 1;
+                continue;
+            }
+            // The run goes on over bytes that did not change while
+            // starting another run would cost more than carrying them.
+            let mut end = at + 1;
+            let mut i = end;
+            while i < BLOCK && i - end < MINI_RANGE {
+                if old[i] != new[i] {
+                    end = i + 1;
+                }
+                i += 1;
+            }
+            need += MINI_RANGE + (end - at);
+            if need > MINI_LEN {
+                return None;
+            }
+            runs.push((*block, at, end - at));
+            at = end;
+        }
+    }
+    let mut out = [0u8; MINI_LEN];
+    put_u32(&mut out, 0, MINI_MAGIC);
+    put_u16(&mut out, 4, runs.len() as u16);
+    put_u16(&mut out, 6, need as u16);
+    put_u64(&mut out, 8, seq);
+    put_u64(&mut out, 16, time_ns);
+    let mut data = MINI_HEAD + runs.len() * MINI_RANGE;
+    for (n, (block, at, len)) in runs.iter().enumerate() {
+        let head = MINI_HEAD + n * MINI_RANGE;
+        put_u64(&mut out, head, *block);
+        put_u16(&mut out, head + 8, *at as u16);
+        put_u16(&mut out, head + 10, *len as u16);
+        let new = &blocks
+            .iter()
+            .find(|(b, _)| b == block)
+            .expect("the run came from this block")
+            .1;
+        out[data..data + len].copy_from_slice(&new[*at..at + len]);
+        data += len;
+    }
+    let mut hash = SipHash::new(key);
+    hash.write(&out[..need]);
+    put_u64(&mut out, 24, hash.finish());
+    Some(out)
+}
+
+/// The runs of the one-sector transaction in `sector`, as `(block,
+/// offset, bytes)`, if it is one, is whole and has sequence number `seq`.
+fn decode_mini<'a>(
+    sb: &Superblock,
+    sector: &'a [u8],
+    seq: u64,
+) -> Option<Vec<(u64, usize, &'a [u8])>> {
+    if get_u32(sector, 0) != MINI_MAGIC || get_u64(sector, 8) != seq {
+        return None;
+    }
+    let (count, used) = (get_u16(sector, 4) as usize, get_u16(sector, 6) as usize);
+    let mut data = MINI_HEAD + count * MINI_RANGE;
+    if used > MINI_LEN || data > used {
+        return None;
+    }
+    let stored = get_u64(sector, 24);
+    let matches = sum_matches(stored, || {
+        let mut copy = [0u8; MINI_LEN];
+        copy[..used].copy_from_slice(&sector[..used]);
+        put_u64(&mut copy, 24, 0);
+        let mut hash = SipHash::new(&journal_key(sb));
+        hash.write(&copy[..used]);
+        hash.finish()
+    });
+    if !matches {
+        return None;
+    }
+    let mut runs = Vec::with_capacity(count);
+    for n in 0..count {
+        let head = MINI_HEAD + n * MINI_RANGE;
+        let block = get_u64(sector, head);
+        let at = get_u16(sector, head + 8) as usize;
+        let len = get_u16(sector, head + 10) as usize;
+        // As for a whole block: never the superblock or the journal, and
+        // never outside the block or the record.
+        if block < ROOT_BLOCK
+            || block >= sb.blocks
+            || (sb.journal_start..sb.data_start()).contains(&block)
+            || at + len > BLOCK
+            || data + len > used
+        {
+            return None;
+        }
+        runs.push((block, at, &sector[data..data + len]));
+        data += len;
+    }
+    Some(runs)
+}
+
+/// Applies the one-sector transactions of the ring block at `pos`, the
+/// first of which must have sequence number `seq`, to `blocks`. Returns
+/// how many there were.
+fn read_minis(
+    dev: &dyn BlockDevice,
+    sb: &Superblock,
+    pos: u64,
+    seq: u64,
+    blocks: &mut BTreeMap<u64, Arc<[u8]>>,
+) -> Result<u64, FsError> {
+    let mut ring_block = vec![0u8; BLOCK];
+    read_block(dev, sb.journal_start + pos, &mut ring_block)?;
+    let mut found = 0;
+    for sector in ring_block.chunks_exact(MINI_LEN) {
+        let Some(runs) = decode_mini(sb, sector, seq + found) else {
+            break;
+        };
+        for (block, at, bytes) in runs {
+            // The bytes go over the block as the transactions before
+            // this one left it.
+            let mut data = vec![0u8; BLOCK];
+            match blocks.get(&block) {
+                Some(known) => data.copy_from_slice(known),
+                None => read_block(dev, block, &mut data)?,
+            }
+            data[at..at + bytes.len()].copy_from_slice(bytes);
+            blocks.insert(block, data.into());
+        }
+        found += 1;
+    }
+    Ok(found)
+}
+
 /// What the journal holds after a crash.
 pub struct Replay {
     /// The newest committed contents of every block the journal has.
@@ -205,9 +383,18 @@ pub fn replay(dev: &dyn BlockDevice, sb: &Superblock) -> Result<Replay, FsError>
         next_seq: header.tail_seq,
         head: header.tail_block,
     };
-    // Each transaction takes at least three blocks, which bounds the walk
-    // whatever the journal contains.
-    while out.transactions < sb.journal_blocks {
+    // A block of the ring holds at most eight transactions, which bounds
+    // the walk whatever the journal contains.
+    while out.transactions < sb.journal_blocks * u64::from(MINI_PER_BLOCK) {
+        let minis = read_minis(dev, sb, out.head, out.next_seq, &mut out.blocks)?;
+        if minis > 0 {
+            // Whatever follows starts at the next block: a block is not
+            // returned to once a transaction was written elsewhere.
+            out.transactions += minis;
+            out.next_seq += minis;
+            out.head = ring_next(out.head, 1, sb.journal_blocks);
+            continue;
+        }
         match read_transaction(dev, sb, out.head, out.next_seq)? {
             Some((blocks, end)) => {
                 for (target, data) in blocks {
@@ -244,6 +431,9 @@ pub struct CommitPlan {
     pub(super) preflush: bool,
     /// The journal blocks, each with the ring position it goes to.
     pub(super) journal: Vec<(u64, Arc<[u8]>)>,
+    /// Instead of them, for a transaction that fits one: the sector of
+    /// the device and what goes there.
+    pub(super) mini: Option<(u64, [u8; MINI_LEN])>,
     /// The metadata blocks, for the checkpoint to come.
     pub(super) blocks: Vec<(u64, Arc<[u8]>)>,
     /// Data extents the transaction freed, to discard once it is durable.
@@ -279,6 +469,9 @@ impl CommitPlan {
     pub fn run(&self, dev: &dyn BlockDevice) -> Result<(), IoError> {
         if self.preflush {
             dev.flush()?;
+        }
+        if let Some((sector, record)) = &self.mini {
+            dev.write(*sector, record)?;
         }
         let absolute: Vec<(u64, Arc<[u8]>)> = self
             .journal
