@@ -1,0 +1,53 @@
+[package]
+name = "jk-fuzz"
+description = "Fuzz targets for what the Jerboa kernel reads that someone else wrote."
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Not part of the kernel's workspace: it needs a nightly compiler and the
+# fuzzer's runtime, which nothing that ships depends on.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+jk-core = { path = "../crates/core", features = ["std"] }
+
+[[bin]]
+name = "elf"
+path = "fuzz_targets/elf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fdt"
+path = "fuzz_targets/fdt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pci"
+path = "fuzz_targets/pci.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "virtq"
+path = "fuzz_targets/virtq.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "burrow"
+path = "fuzz_targets/burrow.rs"
+test = false
+doc = false
+bench = false

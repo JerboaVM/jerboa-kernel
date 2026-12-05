@@ -275,6 +275,16 @@ off, which is what the test suite reads.
   that records writes and replays every prefix and reordering the device
   could have exposed, run on the host against the file system code in
   `jk-core`.
+- `fuzz/`: a target per parser of bytes the kernel did not write, run
+  with `cargo +nightly fuzz run TARGET corpus/TARGET seeds/TARGET`. `elf`
+  (program headers), `fdt` (the device tree), `pci` (a configuration
+  space and its capabilities), `virtq` (the driver's side of a queue
+  whose memory a hostile device writes between the driver's steps) and
+  `burrow` (patches to the metadata of an image that is then mounted,
+  walked and changed). Under the fuzzer every checksum is taken as good
+  (`cfg(fuzzing)`, `format::sum_matches`), so the damage reaches the code
+  that reads structures. An input that found a bug is kept in `seeds/`
+  and as a test in `jk-core`.
 - Every phase ends with measurements against the C kernel, recorded in
   `docs/`.
 

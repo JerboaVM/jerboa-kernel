@@ -187,7 +187,7 @@ fn read_transaction(
     if !sealed(&block, COMMIT_MAGIC)
         || get_u64(&block, 8) != seq
         || get_u32(&block, 16) as usize != found.len()
-        || get_u64(&block, 24) != hash.finish()
+        || !sum_matches(get_u64(&block, 24), || hash.finish())
     {
         return Ok(None);
     }

@@ -266,7 +266,17 @@ pub fn seal(block: &mut [u8]) {
 
 /// Whether a metadata block has the magic and the checksum it should.
 pub fn sealed(block: &[u8], magic: u32) -> bool {
-    get_u32(block, 0) == magic && get_u32(block, 4) == block_crc(block)
+    get_u32(block, 0) == magic
+        && sum_matches(u64::from(get_u32(block, 4)), || u64::from(block_crc(block)))
+}
+
+/// Whether a checksum read from the disk is the one computed. Under a
+/// fuzzer every checksum matches: it cannot guess one, and the code that
+/// runs after a checksum matched is what it is there to reach. A disk
+/// whose blocks carry valid checksums over wrong contents is what a bug
+/// in a writer leaves.
+pub fn sum_matches(stored: u64, computed: impl FnOnce() -> u64) -> bool {
+    cfg!(fuzzing) || stored == computed()
 }
 
 /// The superblock: the geometry of the file system. Written by `format`
@@ -314,7 +324,9 @@ impl Superblock {
         if b.len() < 512 || b[..8] != SUPER_MAGIC {
             return Err("not a Burrow file system");
         }
-        if get_u32(b, 508) != crc32c(0, &b[..508]) {
+        if !sum_matches(u64::from(get_u32(b, 508)), || {
+            u64::from(crc32c(0, &b[..508]))
+        }) {
             return Err("the superblock's checksum is wrong");
         }
         if get_u32(b, 8) != VERSION || get_u32(b, 12) != BLOCK as u32 {
@@ -741,7 +753,9 @@ impl Inode {
     }
 
     pub fn decode(ino: u32, b: &[u8]) -> Result<Self, &'static str> {
-        if get_u32(b, 252) != crc32c(crc32c(0, &ino.to_le_bytes()), &b[..252]) {
+        if !sum_matches(u64::from(get_u32(b, 252)), || {
+            u64::from(crc32c(crc32c(0, &ino.to_le_bytes()), &b[..252]))
+        }) {
             return Err("an inode's checksum is wrong");
         }
         Self::parse(b)
@@ -976,7 +990,11 @@ impl JournalHeader {
     }
 
     pub fn decode(b: &[u8], journal_blocks: u64) -> Result<Self, &'static str> {
-        if get_u32(b, 0) != JOURNAL_MAGIC || get_u32(b, 508) != crc32c(0, &b[..508]) {
+        if get_u32(b, 0) != JOURNAL_MAGIC
+            || !sum_matches(u64::from(get_u32(b, 508)), || {
+                u64::from(crc32c(0, &b[..508]))
+            })
+        {
             return Err("the journal's header is damaged");
         }
         let header = Self {

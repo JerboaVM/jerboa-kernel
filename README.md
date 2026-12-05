@@ -28,6 +28,7 @@ cargo xtask run hello-std one two      # boot a test program on the host's archi
 cargo xtask run --arch x86_64 ./a-static-linux-binary -- arguments
 cargo xtask run --gdb hello-std        # wait for a debugger (docs/DEBUGGING.md)
 cargo xtask syscalls                   # regenerate docs/SYSCALLS.md
+(cd fuzz && cargo +nightly fuzz run burrow corpus/burrow seeds/burrow -- -max_total_time=60)
 ```
 
 `cargo xtask run` exits with the program's exit status.
@@ -46,6 +47,7 @@ slower.
 | `crates/image` | The linked kernel image |
 | `xtask` | Build, run and test driver |
 | `user` | Test programs |
+| `fuzz` | Fuzz targets for what the kernel reads that someone else wrote (`cargo-fuzz`, nightly) |
 | `docs` | Design, debugging, the list of system calls |
 
 ## Licence

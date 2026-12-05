@@ -148,6 +148,12 @@ yet: what follows is the part that exists.
   was full of the page cache's own requests. `disk.queue=N` on the command
   line narrows the queue for tests.
 - An orderly stop prints how many reads, writes and flushes the disk got.
+- Fuzz targets (`fuzz/`) for the ELF headers, the device tree, a PCI
+  configuration space, the virtqueue against a hostile device and a
+  damaged Burrow image.
+- Fixed, found by the fuzzer: removing a directory whose parent's link
+  count is zero on disk overflowed a subtraction and stopped the kernel.
+  Counters read from the disk are no longer trusted to leave room.
 - `user/fbench`, a file benchmark that runs on both kernels, and its
   results (`docs/benchmarks/b3-storage.md`).
 - A read or write whose buffer ends part of the way transfers what fits
@@ -208,6 +214,6 @@ half of memory faster than the flusher runs can be refused it.
 
 Not done: mapping files from the cache (a mapping is still a copy made at
 `mmap`, and a shared one that can be written is refused), demand paging of
-a program from disk, the control channel, fuzz targets for the formats, and
-a test that cuts the power under the real kernel. Measured against the C
+a program from disk, the control channel, and a test that cuts the power
+under the real kernel. Measured against the C
 kernel on one machine and one monitor only: ARM64 on QEMU with HVF.
