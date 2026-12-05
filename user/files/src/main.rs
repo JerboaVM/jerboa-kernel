@@ -21,8 +21,41 @@ const ENOTEMPTY: i32 = 39;
 const ELOOP: i32 = 40;
 
 unsafe extern "C" {
-    fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
+    fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64)
+    -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> i32;
+    fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+    fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
+}
+
+const EFAULT: i32 = 14;
+const PROT_READ: i32 = 1;
+const PROT_WRITE: i32 = 2;
+const MAP_SHARED: i32 = 1;
+const MAP_PRIVATE: i32 = 2;
+const MADV_DONTNEED: i32 = 4;
+const PAGE: usize = 4096;
+
+/// Maps `len` bytes of `f` from `offset`.
+fn map(f: &File, len: usize, prot: i32, flags: i32, offset: usize) -> &'static mut [u8] {
+    // SAFETY: a new mapping at an address the kernel chooses; it lives
+    // until the program unmaps it or ends.
+    unsafe {
+        let p = mmap(
+            std::ptr::null_mut(),
+            len,
+            prot,
+            flags,
+            std::os::fd::AsRawFd::as_raw_fd(f),
+            offset as i64,
+        );
+        assert!(
+            p as isize != -1,
+            "mmap: {}",
+            std::io::Error::last_os_error()
+        );
+        std::slice::from_raw_parts_mut(p.cast::<u8>(), len)
+    }
 }
 
 fn check(what: &str, ok: bool) {
@@ -53,25 +86,47 @@ fn os_error<T>(result: std::io::Result<T>) -> Option<i32> {
 fn contents(root: &Path) {
     let path = root.join("a.txt");
     fs::write(&path, b"hello, disk\n").unwrap();
-    check("a file holds what was written", fs::read(&path).unwrap() == b"hello, disk\n");
-    check("its size is the bytes written", fs::metadata(&path).unwrap().len() == 12);
+    check(
+        "a file holds what was written",
+        fs::read(&path).unwrap() == b"hello, disk\n",
+    );
+    check(
+        "its size is the bytes written",
+        fs::metadata(&path).unwrap().len() == 12,
+    );
 
     let mut f = OpenOptions::new().append(true).open(&path).unwrap();
     f.write_all(b"more\n").unwrap();
     drop(f);
-    check("an append goes to the end", fs::read(&path).unwrap() == b"hello, disk\nmore\n");
+    check(
+        "an append goes to the end",
+        fs::read(&path).unwrap() == b"hello, disk\nmore\n",
+    );
 
-    let mut f = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+    let mut f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
     f.seek(SeekFrom::Start(7)).unwrap();
     f.write_all(b"DISK").unwrap();
-    check("a seek reports the position", f.stream_position().unwrap() == 11);
-    check("a seek from the end counts back", f.seek(SeekFrom::End(-5)).unwrap() == 12);
+    check(
+        "a seek reports the position",
+        f.stream_position().unwrap() == 11,
+    );
+    check(
+        "a seek from the end counts back",
+        f.seek(SeekFrom::End(-5)).unwrap() == 12,
+    );
     let mut rest = String::new();
     f.read_to_string(&mut rest).unwrap();
     check("a read continues from the position", rest == "more\n");
     let mut four = [0u8; 4];
     f.read_exact_at(&mut four, 7).unwrap();
-    check("a positioned read leaves the position alone", &four == b"DISK" && f.stream_position().unwrap() == 17);
+    check(
+        "a positioned read leaves the position alone",
+        &four == b"DISK" && f.stream_position().unwrap() == 17,
+    );
     f.write_all_at(b"!", 40).unwrap();
     let all = fs::read(&path).unwrap();
     check(
@@ -83,8 +138,14 @@ fn contents(root: &Path) {
     check("a file is cut", fs::read(&path).unwrap() == b"hello");
     f.set_len(5000).unwrap();
     let all = fs::read(&path).unwrap();
-    check("a file grown by its length reads zeros", all.len() == 5000 && all[5..].iter().all(|b| *b == 0));
-    check("a read at the end returns nothing", f.read_at(&mut four, 5000).unwrap() == 0);
+    check(
+        "a file grown by its length reads zeros",
+        all.len() == 5000 && all[5..].iter().all(|b| *b == 0),
+    );
+    check(
+        "a read at the end returns nothing",
+        f.read_at(&mut four, 5000).unwrap() == 0,
+    );
 }
 
 fn big(root: &Path) {
@@ -115,7 +176,11 @@ fn big(root: &Path) {
     check("eight megabytes come back as written", back == data);
 
     // Overwrites in the middle, across block edges.
-    let f = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
     let patch = pattern(10_000, 8);
     f.write_all_at(&patch, 4096 * 300 - 17).unwrap();
     let mut got = vec![0u8; 10_040];
@@ -132,25 +197,196 @@ fn big(root: &Path) {
     let f = File::create(&sparse).unwrap();
     f.write_all_at(b"end", 3 << 20).unwrap();
     let meta = fs::metadata(&sparse).unwrap();
-    check("a hole takes no space", meta.len() == (3 << 20) + 3 && meta.blocks() < 64);
+    check(
+        "a hole takes no space",
+        meta.len() == (3 << 20) + 3 && meta.blocks() < 64,
+    );
     let all = fs::read(&sparse).unwrap();
-    check("a hole reads as zeros", all[..3 << 20].iter().all(|b| *b == 0) && &all[3 << 20..] == b"end");
+    check(
+        "a hole reads as zeros",
+        all[..3 << 20].iter().all(|b| *b == 0) && &all[3 << 20..] == b"end",
+    );
 
     // SAFETY: a private read-only mapping of a file this program wrote.
     unsafe {
         let f = File::open(&path).unwrap();
         let len = 64 * 1024;
-        let map = mmap(std::ptr::null_mut(), len, 1, 2, std::os::fd::AsRawFd::as_raw_fd(&f), 4096);
-        let ok = map as isize != -1 && std::slice::from_raw_parts(map.cast::<u8>(), len) == &data[4096..4096 + len];
+        let map = mmap(
+            std::ptr::null_mut(),
+            len,
+            1,
+            2,
+            std::os::fd::AsRawFd::as_raw_fd(&f),
+            4096,
+        );
+        let ok = map as isize != -1
+            && std::slice::from_raw_parts(map.cast::<u8>(), len) == &data[4096..4096 + len];
         check("a mapped file shows the file's bytes", ok);
         munmap(map, len);
     }
 }
 
+/// A file mapped in memory: pages that come from the file when they are
+/// touched, and not before.
+fn mapped(root: &Path) {
+    let path = root.join("mapped");
+    let len = 3 << 20;
+    let data = pattern(len, 21);
+    fs::write(&path, &data).unwrap();
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+
+    // A private mapping that is written: the file must not change.
+    let m = map(&f, len, PROT_READ | PROT_WRITE, MAP_PRIVATE, 0);
+    check(
+        "a mapping shows the file from end to end",
+        m[..] == data[..],
+    );
+    m[5 * PAGE + 7] ^= 0xff;
+    m[len - 1] ^= 0xff;
+    let mut back = vec![0u8; len];
+    f.read_exact_at(&mut back, 0).unwrap();
+    check(
+        "a write to a private mapping stays in the mapping",
+        back == data
+            && m[5 * PAGE + 7] == data[5 * PAGE + 7] ^ 0xff
+            && m[len - 1] == data[len - 1] ^ 0xff,
+    );
+    // SAFETY: gives up the changed page of a mapping this program made.
+    let gone = unsafe { madvise(m.as_mut_ptr().add(5 * PAGE).cast(), PAGE, MADV_DONTNEED) };
+    check(
+        "a private page given up comes back from the file",
+        gone == 0 && m[5 * PAGE + 7] == data[5 * PAGE + 7],
+    );
+    // SAFETY: the mapping made above, not used again.
+    unsafe { munmap(m.as_mut_ptr().cast(), len) };
+
+    // The application's buffer is a mapping nobody has touched, of the
+    // very file that is read: the kernel has to bring the page of the
+    // buffer while it reads the file.
+    let m = map(&f, len, PROT_READ | PROT_WRITE, MAP_PRIVATE, 0);
+    let n = f
+        .read_at(&mut m[PAGE..PAGE + 300_000], 2 * PAGE as u64 + 5)
+        .unwrap();
+    check(
+        "a read into a mapping of the file read from",
+        n == 300_000
+            && m[PAGE..PAGE + n] == data[2 * PAGE + 5..2 * PAGE + 5 + n]
+            && m[..PAGE] == data[..PAGE],
+    );
+    // SAFETY: as above.
+    unsafe { munmap(m.as_mut_ptr().cast(), len) };
+
+    // The other way: what is written is a mapping nobody has touched.
+    let m = map(&f, len, PROT_READ, MAP_PRIVATE, 0);
+    let copy = root.join("mapped-copy");
+    let mut out = File::create(&copy).unwrap();
+    out.write_all(&m[123..len - 456]).unwrap();
+    drop(out);
+    check(
+        "a write from a mapping of a file",
+        fs::read(&copy).unwrap() == data[123..len - 456],
+    );
+    // Onto itself, further on: source and target are the same pages.
+    f.write_all_at(&m[..2 * PAGE + 100], PAGE as u64 + 50)
+        .unwrap();
+    f.read_exact_at(&mut back, 0).unwrap();
+    // The bytes that overlap may be the old ones or the new ones; the
+    // rest of the file is certain.
+    check(
+        "a write from a mapping onto the file it maps",
+        back[..PAGE + 50] == data[..PAGE + 50] && back[3 * PAGE + 150..] == data[3 * PAGE + 150..],
+    );
+    let buf_err = {
+        // A read-only mapping is not a buffer to read into.
+        // SAFETY: the kernel refuses to write there; nothing is changed.
+        let target =
+            unsafe { std::slice::from_raw_parts_mut(m.as_ptr().add(64 * PAGE).cast_mut(), PAGE) };
+        os_error(f.read_at(target, 0))
+    };
+    check(
+        "a read into a read-only mapping is EFAULT",
+        buf_err == Some(EFAULT),
+    );
+    // SAFETY: as above.
+    unsafe { munmap(m.as_ptr().cast_mut().cast(), len) };
+    fs::write(&path, &data).unwrap();
+
+    // A shared mapping sees what is written to the file afterwards, in
+    // pages it had read and in pages it had not.
+    let m = map(&f, len, PROT_READ, MAP_SHARED, 0);
+    let seen = m[0] == data[0] && m[2 * PAGE] == data[2 * PAGE];
+    f.write_all_at(b"changed", 10).unwrap();
+    f.write_all_at(&[0x5a; PAGE], 2 * PAGE as u64).unwrap();
+    f.write_all_at(b"later", 9 * PAGE as u64 + 1).unwrap();
+    check(
+        "a shared mapping follows the file",
+        seen && &m[10..17] == b"changed"
+            && m[2 * PAGE..3 * PAGE].iter().all(|b| *b == 0x5a)
+            && &m[9 * PAGE + 1..9 * PAGE + 6] == b"later"
+            && m[9 * PAGE + 6..10 * PAGE] == data[9 * PAGE + 6..10 * PAGE],
+    );
+    // SAFETY: as above.
+    unsafe { munmap(m.as_ptr().cast_mut().cast(), len) };
+    fs::write(&path, &data).unwrap();
+
+    // A mapping made read-only and opened for writing later.
+    let m = map(&f, len, PROT_READ, MAP_PRIVATE, 0);
+    let first = m[7 * PAGE];
+    // SAFETY: changes the protection of a mapping this program made.
+    let opened = unsafe { mprotect(m.as_mut_ptr().cast(), len, PROT_READ | PROT_WRITE) };
+    m[7 * PAGE] = !first;
+    m[8 * PAGE] = !data[8 * PAGE];
+    f.read_exact_at(&mut back, 0).unwrap();
+    check(
+        "a private mapping opened for writing still spares the file",
+        opened == 0 && back == data && m[7 * PAGE] == !first && m[8 * PAGE] == !data[8 * PAGE],
+    );
+    // SAFETY: as above.
+    unsafe { munmap(m.as_mut_ptr().cast(), len) };
+
+    // A file that ends in the middle of a page: zeros to the end of it.
+    let short = root.join("mapped-short");
+    fs::write(&short, &data[..PAGE + 904]).unwrap();
+    let g = File::open(&short).unwrap();
+    let m = map(&g, 2 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE, 0);
+    check(
+        "past the end of the file a mapped page is zeros",
+        m[..PAGE + 904] == data[..PAGE + 904] && m[PAGE + 904..].iter().all(|b| *b == 0),
+    );
+    // SAFETY: as above.
+    unsafe { munmap(m.as_mut_ptr().cast(), 2 * PAGE) };
+
+    // The same pages wanted by several threads at once.
+    let sum: u64 = data.iter().map(|b| u64::from(*b)).sum();
+    let m: &'static [u8] = map(&f, len, PROT_READ, MAP_PRIVATE, 0);
+    let sums: Vec<u64> = (0..4)
+        .map(|_| std::thread::spawn(move || m.iter().map(|b| u64::from(*b)).sum::<u64>()))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|t| t.join().unwrap())
+        .collect();
+    check(
+        "four threads read one mapping",
+        sums.iter().all(|s| *s == sum),
+    );
+    // SAFETY: as above; the threads that read it have ended.
+    unsafe { munmap(m.as_ptr().cast_mut().cast(), len) };
+    fs::remove_file(&copy).unwrap();
+    fs::remove_file(&short).unwrap();
+    fs::remove_file(&path).unwrap();
+}
+
 fn names(root: &Path) {
     let dir = root.join("d/e/f");
     fs::create_dir_all(&dir).unwrap();
-    check("directories nest", dir.is_dir() && fs::metadata(root.join("d")).unwrap().nlink() == 3);
+    check(
+        "directories nest",
+        dir.is_dir() && fs::metadata(root.join("d")).unwrap().nlink() == 3,
+    );
     for name in ["one", "two", "three"] {
         fs::write(dir.join(name), name).unwrap();
     }
@@ -159,11 +395,19 @@ fn names(root: &Path) {
         .unwrap()
         .map(|e| {
             let e = e.unwrap();
-            (e.file_name().into_string().unwrap(), e.file_type().unwrap().is_dir())
+            (
+                e.file_name().into_string().unwrap(),
+                e.file_type().unwrap().is_dir(),
+            )
         })
         .collect();
     seen.sort();
-    let want = [("one", false), ("sub", true), ("three", false), ("two", false)];
+    let want = [
+        ("one", false),
+        ("sub", true),
+        ("three", false),
+        ("two", false),
+    ];
     check(
         "a directory lists its entries with their types",
         seen.iter().map(|(n, d)| (n.as_str(), *d)).eq(want),
@@ -173,26 +417,43 @@ fn names(root: &Path) {
     let many = root.join("many");
     fs::create_dir(&many).unwrap();
     for i in 0..600 {
-        fs::write(many.join(format!("file-with-a-longer-name-{i:04}")), [i as u8]).unwrap();
+        fs::write(
+            many.join(format!("file-with-a-longer-name-{i:04}")),
+            [i as u8],
+        )
+        .unwrap();
     }
-    check("six hundred entries are all listed", fs::read_dir(&many).unwrap().count() == 600);
+    check(
+        "six hundred entries are all listed",
+        fs::read_dir(&many).unwrap().count() == 600,
+    );
     for i in (0..600).filter(|i| i % 3 != 0) {
         fs::remove_file(many.join(format!("file-with-a-longer-name-{i:04}"))).unwrap();
     }
-    let left: Vec<_> = fs::read_dir(&many).unwrap().map(|e| e.unwrap().file_name()).collect();
+    let left: Vec<_> = fs::read_dir(&many)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
     check(
         "after removing two thirds the rest are there",
         left.len() == 200 && fs::read(many.join("file-with-a-longer-name-0300")).unwrap() == [44],
     );
 
     fs::rename(dir.join("one"), dir.join("uno")).unwrap();
-    check("a renamed file answers to the new name only", !dir.join("one").exists() && fs::read(dir.join("uno")).unwrap() == b"one");
+    check(
+        "a renamed file answers to the new name only",
+        !dir.join("one").exists() && fs::read(dir.join("uno")).unwrap() == b"one",
+    );
     fs::rename(dir.join("two"), dir.join("uno")).unwrap();
-    check("a rename replaces what had the name", fs::read(dir.join("uno")).unwrap() == b"two" && !dir.join("two").exists());
+    check(
+        "a rename replaces what had the name",
+        fs::read(dir.join("uno")).unwrap() == b"two" && !dir.join("two").exists(),
+    );
     fs::rename(root.join("d/e"), root.join("moved")).unwrap();
     check(
         "a renamed directory takes its contents along",
-        fs::read(root.join("moved/f/three")).unwrap() == b"three" && fs::metadata(root.join("d")).unwrap().nlink() == 2,
+        fs::read(root.join("moved/f/three")).unwrap() == b"three"
+            && fs::metadata(root.join("d")).unwrap().nlink() == 2,
     );
     check(
         "a directory cannot move into itself",
@@ -202,27 +463,50 @@ fn names(root: &Path) {
     let target = root.join("moved/f/three");
     fs::hard_link(&target, root.join("hard")).unwrap();
     let meta = fs::metadata(root.join("hard")).unwrap();
-    check("a hard link is the same file", meta.nlink() == 2 && meta.ino() == fs::metadata(&target).unwrap().ino());
+    check(
+        "a hard link is the same file",
+        meta.nlink() == 2 && meta.ino() == fs::metadata(&target).unwrap().ino(),
+    );
     std::os::unix::fs::symlink("moved/f/three", root.join("soft")).unwrap();
     check(
         "a symbolic link leads to its target",
-        fs::read(root.join("soft")).unwrap() == b"three" && fs::read_link(root.join("soft")).unwrap() == Path::new("moved/f/three"),
+        fs::read(root.join("soft")).unwrap() == b"three"
+            && fs::read_link(root.join("soft")).unwrap() == Path::new("moved/f/three"),
     );
-    check("the link itself is a link", fs::symlink_metadata(root.join("soft")).unwrap().file_type().is_symlink());
+    check(
+        "the link itself is a link",
+        fs::symlink_metadata(root.join("soft"))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+    );
     std::os::unix::fs::symlink("nowhere", root.join("dangling")).unwrap();
     check(
         "a link to nothing is not found, but is there",
-        fs::read(root.join("dangling")).unwrap_err().kind() == ErrorKind::NotFound && fs::symlink_metadata(root.join("dangling")).is_ok(),
+        fs::read(root.join("dangling")).unwrap_err().kind() == ErrorKind::NotFound
+            && fs::symlink_metadata(root.join("dangling")).is_ok(),
     );
     std::os::unix::fs::symlink("loop", root.join("loop")).unwrap();
-    check("a link to itself is a loop", os_error(fs::read(root.join("loop"))) == Some(ELOOP));
+    check(
+        "a link to itself is a loop",
+        os_error(fs::read(root.join("loop"))) == Some(ELOOP),
+    );
     std::os::unix::fs::symlink("moved", root.join("dirlink")).unwrap();
-    check("a link to a directory is walked through", fs::read(root.join("dirlink/f/uno")).unwrap() == b"two");
+    check(
+        "a link to a directory is walked through",
+        fs::read(root.join("dirlink/f/uno")).unwrap() == b"two",
+    );
 }
 
 fn removal(root: &Path) {
     let path = root.join("doomed");
-    let mut f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+    let mut f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .unwrap();
     f.write_all(&pattern(100_000, 3)).unwrap();
     fs::remove_file(&path).unwrap();
     check("a removed file has no name", !path.exists());
@@ -232,55 +516,127 @@ fn removal(root: &Path) {
     f.read_to_end(&mut back).unwrap();
     check(
         "an open file outlives its name",
-        back.len() == 100_010 && back[..100_000] == pattern(100_000, 3)[..] && f.metadata().unwrap().nlink() == 0,
+        back.len() == 100_010
+            && back[..100_000] == pattern(100_000, 3)[..]
+            && f.metadata().unwrap().nlink() == 0,
     );
     drop(f);
 
-    check("a directory with entries is not removed", os_error(fs::remove_dir(root.join("moved"))) == Some(ENOTEMPTY));
-    check("a file is not a directory to remove", os_error(fs::remove_dir(root.join("hard"))) == Some(ENOTDIR));
+    check(
+        "a directory with entries is not removed",
+        os_error(fs::remove_dir(root.join("moved"))) == Some(ENOTEMPTY),
+    );
+    check(
+        "a file is not a directory to remove",
+        os_error(fs::remove_dir(root.join("hard"))) == Some(ENOTDIR),
+    );
     // Linux says EISDIR; POSIX allows EPERM.
     check(
         "a directory is not a file to remove",
-        matches!(os_error(fs::remove_file(root.join("moved"))), Some(EISDIR | 1)),
+        matches!(
+            os_error(fs::remove_file(root.join("moved"))),
+            Some(EISDIR | 1)
+        ),
     );
     fs::remove_dir_all(root.join("moved")).unwrap();
-    check("a tree is removed", !root.join("moved").exists() && fs::metadata(root.join("hard")).unwrap().nlink() == 1);
+    check(
+        "a tree is removed",
+        !root.join("moved").exists() && fs::metadata(root.join("hard")).unwrap().nlink() == 1,
+    );
 }
 
 fn errors(root: &Path) {
-    check("a missing file is not found", fs::read(root.join("missing")).unwrap_err().kind() == ErrorKind::NotFound);
-    check("a missing directory on the way is not found", File::create(root.join("missing/x")).unwrap_err().kind() == ErrorKind::NotFound);
+    check(
+        "a missing file is not found",
+        fs::read(root.join("missing")).unwrap_err().kind() == ErrorKind::NotFound,
+    );
+    check(
+        "a missing directory on the way is not found",
+        File::create(root.join("missing/x")).unwrap_err().kind() == ErrorKind::NotFound,
+    );
     check(
         "create_new refuses a name in use",
-        OpenOptions::new().write(true).create_new(true).open(root.join("a.txt")).unwrap_err().kind() == ErrorKind::AlreadyExists,
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(root.join("a.txt"))
+            .unwrap_err()
+            .kind()
+            == ErrorKind::AlreadyExists,
     );
-    check("mkdir refuses a name in use", fs::create_dir(root.join("a.txt")).unwrap_err().kind() == ErrorKind::AlreadyExists);
-    check("a directory is not opened for writing", os_error(OpenOptions::new().write(true).open(root)) == Some(EISDIR));
-    check("a file is not a directory on the way", os_error(fs::read(root.join("a.txt/x"))) == Some(ENOTDIR));
-    check("a name of 256 bytes is too long", os_error(File::create(root.join("n".repeat(256)))) == Some(ENAMETOOLONG));
-    check("a name of 255 bytes is not", File::create(root.join("n".repeat(255))).is_ok());
-    check("reading a directory as a file fails", os_error(fs::read(root)) == Some(EISDIR));
-    let read_only = OpenOptions::new().read(true).custom_flags(0).open(root.join("a.txt")).unwrap();
-    check("a file opened for reading is not written", (&read_only).write(b"x").is_err());
+    check(
+        "mkdir refuses a name in use",
+        fs::create_dir(root.join("a.txt")).unwrap_err().kind() == ErrorKind::AlreadyExists,
+    );
+    check(
+        "a directory is not opened for writing",
+        os_error(OpenOptions::new().write(true).open(root)) == Some(EISDIR),
+    );
+    check(
+        "a file is not a directory on the way",
+        os_error(fs::read(root.join("a.txt/x"))) == Some(ENOTDIR),
+    );
+    check(
+        "a name of 256 bytes is too long",
+        os_error(File::create(root.join("n".repeat(256)))) == Some(ENAMETOOLONG),
+    );
+    check(
+        "a name of 255 bytes is not",
+        File::create(root.join("n".repeat(255))).is_ok(),
+    );
+    check(
+        "reading a directory as a file fails",
+        os_error(fs::read(root)) == Some(EISDIR),
+    );
+    let read_only = OpenOptions::new()
+        .read(true)
+        .custom_flags(0)
+        .open(root.join("a.txt"))
+        .unwrap();
+    check(
+        "a file opened for reading is not written",
+        (&read_only).write(b"x").is_err(),
+    );
 }
 
 fn attributes(root: &Path) {
     let path = root.join("a.txt");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-    check("chmod changes the permission bits", fs::metadata(&path).unwrap().permissions().mode() & 0o7777 == 0o640);
+    check(
+        "chmod changes the permission bits",
+        fs::metadata(&path).unwrap().permissions().mode() & 0o7777 == 0o640,
+    );
     let when = SystemTime::UNIX_EPOCH + Duration::new(1_600_000_000, 123_000_000);
-    File::options().write(true).open(&path).unwrap().set_modified(when).unwrap();
-    check("a modification time can be set", fs::metadata(&path).unwrap().modified().unwrap() == when);
+    File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(when)
+        .unwrap();
+    check(
+        "a modification time can be set",
+        fs::metadata(&path).unwrap().modified().unwrap() == when,
+    );
     let before = SystemTime::now();
     fs::write(&path, b"again").unwrap();
     let modified = fs::metadata(&path).unwrap().modified().unwrap();
-    check("a write stamps the file with the time", modified >= before - Duration::from_secs(2) && modified <= SystemTime::now() + Duration::from_secs(2));
+    check(
+        "a write stamps the file with the time",
+        modified >= before - Duration::from_secs(2)
+            && modified <= SystemTime::now() + Duration::from_secs(2),
+    );
 
     let old = std::env::current_dir().unwrap();
     std::env::set_current_dir(root.join("d")).unwrap();
     fs::write("relative", b"here").unwrap();
-    check("a relative name starts at the working directory", fs::read(root.join("d/relative")).unwrap() == b"here");
-    check("the working directory has a path", std::env::current_dir().unwrap() == root.join("d").canonicalize().unwrap());
+    check(
+        "a relative name starts at the working directory",
+        fs::read(root.join("d/relative")).unwrap() == b"here",
+    );
+    check(
+        "the working directory has a path",
+        std::env::current_dir().unwrap() == root.join("d").canonicalize().unwrap(),
+    );
     check("`..` leads up", fs::read("../a.txt").unwrap() == b"again");
     std::env::set_current_dir(old).unwrap();
 }
@@ -298,26 +654,37 @@ fn threads(root: &Path) {
                 for i in 0..150 {
                     let path = dir.join(format!("f{i}"));
                     fs::write(&path, pattern(1000 + i * 37, (t * 1000 + i) as u64)).unwrap();
-                    log.write_all(format!("thread {t} wrote file {i:03}\n").as_bytes()).unwrap();
+                    log.write_all(format!("thread {t} wrote file {i:03}\n").as_bytes())
+                        .unwrap();
                     if i % 3 == 0 {
                         fs::rename(&path, dir.join(format!("g{i}"))).unwrap();
                     }
                 }
                 (0..150).all(|i| {
-                    let name = if i % 3 == 0 { format!("g{i}") } else { format!("f{i}") };
-                    fs::read(dir.join(name)).unwrap() == pattern(1000 + i * 37, (t * 1000 + i) as u64)
+                    let name = if i % 3 == 0 {
+                        format!("g{i}")
+                    } else {
+                        format!("f{i}")
+                    };
+                    fs::read(dir.join(name)).unwrap()
+                        == pattern(1000 + i * 37, (t * 1000 + i) as u64)
                 })
             })
         })
         .collect();
-    check("four threads each keep their own files", workers.into_iter().all(|w| w.join().unwrap()));
+    check(
+        "four threads each keep their own files",
+        workers.into_iter().all(|w| w.join().unwrap()),
+    );
     let log = fs::read_to_string(&shared).unwrap();
     let mut lines: Vec<&str> = log.lines().collect();
     lines.sort();
     lines.dedup();
     check(
         "appends from four threads never overlap",
-        log.len() == 600 * 24 && lines.len() == 600 && lines.iter().all(|l| l.starts_with("thread ")),
+        log.len() == 600 * 24
+            && lines.len() == 600
+            && lines.iter().all(|l| l.starts_with("thread ")),
     );
 }
 
@@ -326,19 +693,30 @@ fn main() {
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     if let Ok(fixture) = fs::read("/fixture/hello.txt") {
-        check("a file put in the image by the host is read", fixture == b"hello from the host\n");
+        check(
+            "a file put in the image by the host is read",
+            fixture == b"hello from the host\n",
+        );
         let big = fs::read("/fixture/pattern.bin").unwrap();
         check("so is a larger one", big == pattern(1 << 20 | 5, 99));
-        check("and a link among them", fs::read_link("/fixture/link").unwrap() == Path::new("hello.txt"));
+        check(
+            "and a link among them",
+            fs::read_link("/fixture/link").unwrap() == Path::new("hello.txt"),
+        );
     }
     contents(&root);
     big(&root);
+    mapped(&root);
     names(&root);
     removal(&root);
     errors(&root);
     attributes(&root);
     threads(&root);
     // For whoever reads the disk after the VM is gone.
-    fs::write(root.join("persist.txt"), "written by the guest\n".repeat(1000)).unwrap();
+    fs::write(
+        root.join("persist.txt"),
+        "written by the guest\n".repeat(1000),
+    )
+    .unwrap();
     println!("files: ok");
 }

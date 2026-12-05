@@ -29,9 +29,9 @@ pub fn mmap(c: &Caller, a: [usize; 6]) -> SysResult {
         if !file.readable() {
             return Err(Errno::EACCES);
         }
-        // Without a page cache a mapping is a copy made now. That is what
-        // a private mapping is anyway until the file changes; a shared one
-        // that can be written would have to reach the file, and cannot.
+        // A mapping shares the page cache's pages for as long as it only
+        // reads them. A shared one that can be written would have to
+        // reach the file, which is not done.
         if flags & MAP_SHARED != 0 && prot & 2 != 0 {
             return Err(Errno::ENODEV);
         }
@@ -63,33 +63,21 @@ pub fn mmap(c: &Caller, a: [usize; 6]) -> SysResult {
     let Some(node) = file else {
         return c.process.space.map(place, len, perm, Backing::Anonymous);
     };
-    let space = &c.process.space;
-    let addr = space.map(place, len, Perm::RW, Backing::Anonymous)?;
-    let filled = (|| {
-        let mut buf = alloc::vec![0u8; len.min(256 * 1024)];
-        let mut done = 0;
-        while done < len {
-            let want = (len - done).min(buf.len());
-            let n = node.read((a[5] + done) as u64, &mut buf[..want])?;
-            if n == 0 {
-                // Past the end of the file the pages stay zero.
-                break;
-            }
-            space.write(addr + done, &buf[..n])?;
-            done += n;
-        }
-        if perm.0 != Perm::RW.0 {
-            space.protect(addr, len.next_multiple_of(PAGE_SIZE), perm)?;
-        }
-        Ok(())
-    })();
-    match filled {
-        Ok(()) => Ok(addr),
-        Err(e) => {
-            let _ = space.unmap(addr, len);
-            Err(e)
-        }
+    let len = len.next_multiple_of(PAGE_SIZE);
+    if (a[5] as u64).checked_add(len as u64).is_none() {
+        return Err(Errno::EOVERFLOW);
     }
+    c.process.space.map(
+        place,
+        len,
+        perm,
+        Backing::File {
+            node,
+            offset: a[5] as u64,
+            len,
+            shared: flags & MAP_SHARED != 0,
+        },
+    )
 }
 
 pub fn mprotect(c: &Caller, addr: usize, len: usize, prot: usize) -> SysResult {

@@ -116,9 +116,21 @@ yet: what follows is the part that exists.
   `pread`/`pwrite`, `lseek`, `getdents64`, `mkdirat`, `unlinkat`,
   `renameat2`, `linkat`, `symlinkat`, `readlinkat`, `fchmodat`, `fchownat`,
   `utimensat`, `truncate`, `fallocate`, `fsync`, `statfs`, `chdir`,
-  `getcwd`, and `mmap` of a file as a private copy. A file removed while
+  `getcwd`, and `mmap` of a file. A file removed while
   open lives until it is closed. 154 system calls: 94 full, 47 partial, 13
   stubs (`docs/SYSCALLS.md`).
+- A mapped file takes its pages from the page cache when they are touched:
+  the cache's own frame while the program only reads, a private copy from
+  the first write. A shared read-only mapping follows what is written to
+  the file. `read` into, and `write` from, memory that is a mapping not
+  yet touched works, the mapping of the same file included. Before, a
+  mapping was a copy of the whole range made at `mmap`. Changed with it:
+  `mremap` of a file mapping is `EFAULT` (it moved the copy before).
+  Verified by `cargo xtask test --filter disk-files` on both
+  architectures; four mutations of the fault path (a kernel fault that
+  sleeps, no second copy after the page is brought, the cache's frame
+  mapped writable, a copy under the cache's lock that waits) each fail
+  it. Not run on Linux, where the program is meant to pass as it is.
 - Boot from disk: without a program in memory, the kernel runs the file
   named by the first argument. Changes are committed every five seconds
   and when the VM stops in an orderly way.
@@ -228,7 +240,6 @@ the cache holds is given back by the cache's own threads,
 not by an allocation that fails, so a program that asks for more than
 half of memory faster than the flusher runs can be refused it.
 
-Not done: mapping files from the cache (a mapping is still a copy made at
-`mmap`, and a shared one that can be written is refused), demand paging of
-a program from disk, and the control channel. Measured against the C
+Not done: a shared mapping of a file that can be written (refused), demand
+paging of a program from disk, and the control channel. Measured against the C
 kernel on one machine and one monitor only: ARM64 on QEMU with HVF.

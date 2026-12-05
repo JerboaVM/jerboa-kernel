@@ -134,7 +134,7 @@ syscalls! {
     TimerfdGettime, "timerfd_gettime", Some(287), Some(87), Full, "";
     // Memory.
     Brk, "brk", Some(12), Some(214), Full, "";
-    Mmap, "mmap", Some(9), Some(222), Partial, "anonymous private mappings only";
+    Mmap, "mmap", Some(9), Some(222), Partial, "anonymous memory and files; a shared mapping of a file that can be written is ENODEV; past the end of the file a page is zeros, not SIGBUS";
     Munmap, "munmap", Some(11), Some(215), Full, "";
     Mprotect, "mprotect", Some(10), Some(226), Full, "";
     Mremap, "mremap", Some(25), Some(216), Partial, "anonymous mappings; MREMAP_DONTUNMAP is refused";
@@ -144,7 +144,7 @@ syscalls! {
     Munlock, "munlock", Some(150), Some(229), Stub, "accepted: memory is never swapped";
     Mlockall, "mlockall", Some(151), Some(230), Stub, "accepted: memory is never swapped";
     Munlockall, "munlockall", Some(152), Some(231), Stub, "accepted: memory is never swapped";
-    Msync, "msync", Some(26), Some(227), Stub, "accepted: no mapping has a file behind it yet";
+    Msync, "msync", Some(26), Some(227), Stub, "accepted: no mapping writes to its file";
     Membarrier, "membarrier", Some(324), Some(283), Partial, "MEMBARRIER_CMD_QUERY reports no commands";
     // Process and threads.
     Exit, "exit", Some(60), Some(93), Full, "";

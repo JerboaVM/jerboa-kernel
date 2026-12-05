@@ -9,16 +9,56 @@ use jk_core::abi::errno::Errno;
 use jk_hal::addr::{PAGE_SIZE, PhysAddr};
 use jk_hal::user;
 
+/// Brings the pages of `addr..addr + len` that are not there yet, for
+/// reading or for writing. A copy takes its pages as it goes, except one
+/// that has to be read from a file: that can sleep, which the fault
+/// handler does not know to be safe and this, called between copies with
+/// nothing locked, does. Whether all of them are there now.
+pub fn fault_in(addr: usize, len: usize, write: bool) -> bool {
+    if !jk_hal::cpu::irqs_enabled() || len == 0 {
+        return false;
+    }
+    let Some(process) = crate::sched::current_process() else {
+        return false;
+    };
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    let mut page = addr - addr % PAGE_SIZE;
+    while page < end {
+        if process.space.handle_fault(page, write, false).is_err() {
+            return false;
+        }
+        page += PAGE_SIZE;
+    }
+    true
+}
+
+/// Runs `copy`, a second time if it failed for pages that `fault_in`
+/// could bring.
+fn copied<T>(
+    addr: usize,
+    len: usize,
+    write: bool,
+    mut copy: impl FnMut() -> Result<T, user::BadAddress>,
+) -> Result<T, Errno> {
+    match copy() {
+        Ok(value) => Ok(value),
+        Err(_) if fault_in(addr, len, write) => copy().map_err(|_| Errno::EFAULT),
+        Err(_) => Err(Errno::EFAULT),
+    }
+}
+
 /// Reads `N` bytes at `addr`.
 pub fn read<const N: usize>(addr: usize) -> Result<[u8; N], Errno> {
     let mut out = [0u8; N];
-    user::copy_in(&mut out, addr).map_err(|_| Errno::EFAULT)?;
+    copied(addr, N, false, || user::copy_in(&mut out, addr))?;
     Ok(out)
 }
 
 /// Writes `bytes` at `addr`.
 pub fn write(addr: usize, bytes: &[u8]) -> Result<(), Errno> {
-    user::copy_out(addr, bytes).map_err(|_| Errno::EFAULT)
+    copied(addr, bytes.len(), true, || user::copy_out(addr, bytes))
 }
 
 pub fn read_u32(addr: usize) -> Result<u32, Errno> {
@@ -27,13 +67,15 @@ pub fn read_u32(addr: usize) -> Result<u32, Errno> {
 
 /// Reads an aligned word in one atomic load.
 pub fn load_u32(addr: usize) -> Result<u32, Errno> {
-    user::load_u32(addr).map_err(|_| Errno::EFAULT)
+    copied(addr, 4, false, || user::load_u32(addr))
 }
 
 /// Stores `new` in the aligned word at `addr` if it holds `expected`,
 /// atomically. Returns what the word held.
 pub fn compare_exchange_u32(addr: usize, expected: u32, new: u32) -> Result<u32, Errno> {
-    user::compare_exchange_u32(addr, expected, new).map_err(|_| Errno::EFAULT)
+    copied(addr, 4, true, || {
+        user::compare_exchange_u32(addr, expected, new)
+    })
 }
 
 pub fn read_u64(addr: usize) -> Result<u64, Errno> {
@@ -103,7 +145,7 @@ pub fn read_cstr(addr: usize, max: usize) -> Result<Vec<u8>, Errno> {
         // an unmapped one.
         let at = addr + out.len();
         let n = chunk.len().min(4096 - at % 4096);
-        user::copy_in(&mut chunk[..n], at).map_err(|_| Errno::EFAULT)?;
+        copied(at, n, false, || user::copy_in(&mut chunk[..n], at))?;
         match chunk[..n].iter().position(|&b| b == 0) {
             Some(end) => {
                 out.extend_from_slice(&chunk[..end]);
@@ -129,6 +171,9 @@ pub struct UserIo {
     offset: usize,
     remaining: usize,
     done: usize,
+    /// The caller holds something that reading a file needs: a page that
+    /// is not there fails the copy, and the caller brings it.
+    atomic: bool,
 }
 
 /// Most pieces an `iovec` array may have (`IOV_MAX`).
@@ -145,6 +190,7 @@ impl UserIo {
             offset: 0,
             remaining: len,
             done: 0,
+            atomic: false,
         }
     }
 
@@ -170,6 +216,7 @@ impl UserIo {
             offset: 0,
             remaining: total.min(0x7fff_f000),
             done: 0,
+            atomic: false,
         })
     }
 
@@ -183,9 +230,33 @@ impl UserIo {
         self.done
     }
 
+    /// Whether a copy fails on a page that would have to be read from a
+    /// file, for the caller to bring with [`UserIo::fault_in`] once it
+    /// holds nothing.
+    pub fn set_atomic(&mut self, atomic: bool) {
+        self.atomic = atomic;
+    }
+
+    /// Brings the page the next byte to transfer is in. Whether it is
+    /// there now.
+    pub fn fault_in(&self, write: bool) -> bool {
+        if self.remaining == 0 {
+            return false;
+        }
+        let mut offset = self.offset;
+        for (base, size) in &self.pieces[self.index..] {
+            if offset < *size {
+                return fault_in(base + offset, 1, write);
+            }
+            offset = 0;
+        }
+        false
+    }
+
     fn step(
         &mut self,
         mut len: usize,
+        write: bool,
         mut copy: impl FnMut(usize, usize, usize) -> Result<(), Errno>,
     ) -> Result<usize, Errno> {
         len = len.min(self.remaining);
@@ -199,7 +270,11 @@ impl UserIo {
             }
             let n = (size - self.offset).min(len - moved);
             let addr = base + self.offset;
-            if let Err(e) = copy(addr, moved, n) {
+            let mut tried = copy(addr, moved, n);
+            if tried.is_err() && !self.atomic && fault_in(addr, n, write) {
+                tried = copy(addr, moved, n);
+            }
+            if let Err(e) = tried {
                 // The memory may be there up to the end of its page: as
                 // on Linux, what can be transferred is, and the call is
                 // short instead of failing.
@@ -221,13 +296,15 @@ impl UserIo {
 
     /// Copies `data` to the application. Returns how much fit.
     pub fn put(&mut self, data: &[u8]) -> Result<usize, Errno> {
-        self.step(data.len(), |addr, at, n| write(addr, &data[at..at + n]))
+        self.step(data.len(), true, |addr, at, n| {
+            user::copy_out(addr, &data[at..at + n]).map_err(|_| Errno::EFAULT)
+        })
     }
 
     /// Copies `len` bytes of the frame at `pa`, from byte `off`, to the
     /// application.
     pub fn put_frame(&mut self, pa: PhysAddr, off: usize, len: usize) -> Result<usize, Errno> {
-        self.step(len, |addr, at, n| {
+        self.step(len, true, |addr, at, n| {
             user::copy_out_frame(addr, pa, off + at, n).map_err(|_| Errno::EFAULT)
         })
     }
@@ -235,14 +312,14 @@ impl UserIo {
     /// Fills `len` bytes of the frame at `pa`, from byte `off`, from the
     /// application. Returns how much there was.
     pub fn take_frame(&mut self, pa: PhysAddr, off: usize, len: usize) -> Result<usize, Errno> {
-        self.step(len, |addr, at, n| {
+        self.step(len, false, |addr, at, n| {
             user::copy_in_frame(pa, off + at, addr, n).map_err(|_| Errno::EFAULT)
         })
     }
 
     /// Fills `buf` from the application. Returns how much there was.
     pub fn take(&mut self, buf: &mut [u8]) -> Result<usize, Errno> {
-        self.step(buf.len(), |addr, at, n| {
+        self.step(buf.len(), false, |addr, at, n| {
             user::copy_in(&mut buf[at..at + n], addr).map_err(|_| Errno::EFAULT)
         })
     }

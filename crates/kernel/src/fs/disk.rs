@@ -25,6 +25,7 @@ use jk_hal::sync::{Once, SpinLock};
 use super::File;
 use super::cache::{self, Shared};
 use crate::dev::blk::Disk;
+use crate::mm::frames::Frame;
 use crate::sync::{Mutex, MutexGuard};
 use crate::uaccess::UserIo;
 use crate::{klog, time};
@@ -475,6 +476,12 @@ impl Node {
             return Err(Errno::EINVAL);
         }
         cache::truncate(&self.vol, &self.shared, size)
+    }
+
+    /// The page cache's frame for the page at `offset`, for a mapping to
+    /// share; `None` where the file has nothing to read.
+    pub fn frame(&self, offset: u64) -> Result<Option<Frame>, Errno> {
+        cache::frame(&self.vol, &self.shared, offset)
     }
 
     /// Reads into kernel memory from `offset`. Returns the bytes read,

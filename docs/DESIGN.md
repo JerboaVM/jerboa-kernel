@@ -190,9 +190,29 @@ its own metadata blocks.
   use are atomics, and a file removed with nobody using it is let go
   after the lock is released.
 
-A mapped file is still a copy made at `mmap`, read through the cache.
-Mapping the cache's frames (demand paging of programs, shared mappings
-that can be written) is the next step of B3.
+**Mapped files.** A mapping of a file holds no pages when it is made. A
+page that is touched is the cache's own frame, mapped read-only whatever
+the mapping allows; the first write to it makes the private copy, as for
+any frame with more than one owner. So a mapping costs the pages the
+program writes and nothing for those it reads, and a shared mapping sees
+what is written to the file afterwards. The cache does not evict a page
+that is mapped: it would free nothing, and the mapping would stop
+following the file.
+
+Reading the page can sleep, and the fault can come from the kernel copying
+to or from the application with a lock held: a `read` into a mapping of
+the very file being read holds that file's cache. So the two are apart. A
+fault from the application, or from `uaccess` between two copies, may
+sleep. A fault inside a copy never does: if the page has to be read, the
+copy fails, the caller lets go of what it holds, brings the page
+(`uaccess::fault_in`) and copies again. The page cache is the one caller
+that copies with a sleeping lock held, and does this itself; every other
+copy gets it from `uaccess`.
+
+Not done: a shared mapping that can be written (refused with `ENODEV`),
+`mremap` of a file mapping (`EFAULT`), `SIGBUS` for a page wholly past the
+end of the file (it reads as zeros), and a program's own pages, which are
+still read whole when it starts.
 
 ## Compatibility with what exists today
 

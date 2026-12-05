@@ -65,6 +65,8 @@ pub const SI_TIMER: i32 = -2;
 pub const SI_TKILL: i32 = -6;
 pub const SEGV_MAPERR: i32 = 1;
 pub const SEGV_ACCERR: i32 = 2;
+/// `si_code` of a `SIGBUS` for memory that is mapped and cannot be had.
+pub const BUS_ADRERR: i32 = 2;
 
 /// The bit of signal `sig` in a set.
 pub const fn bit(sig: u8) -> u64 {

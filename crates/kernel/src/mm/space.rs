@@ -17,6 +17,7 @@ use jk_hal::paging::{MapError, PageTable, Prot};
 use jk_hal::sync::SpinLock;
 
 use super::frames::{self, Frame};
+use crate::fs::disk::Node;
 
 /// What the application may do with a mapping: `PROT_READ`, `PROT_WRITE`,
 /// `PROT_EXEC`.
@@ -55,7 +56,7 @@ impl Perm {
 }
 
 /// Where the first contents of a mapping's pages come from.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub enum Backing {
     /// Zeroes.
     Anonymous,
@@ -67,9 +68,22 @@ pub enum Backing {
     /// one page that the application cannot write (a write gets a private
     /// copy, like any shared frame).
     Shared(PhysAddr),
+    /// A file: its bytes from `offset`, a multiple of the page size, for
+    /// the first `len` bytes of the mapping, zeroes after. A page is read
+    /// when it is first touched, and is the page cache's own frame for as
+    /// long as nobody writes to it through the mapping.
+    File {
+        node: Arc<Node>,
+        offset: u64,
+        len: usize,
+        /// The mapping was made with `MAP_SHARED`: a write through it
+        /// would have to reach the file, which is not done, so it never
+        /// becomes writable.
+        shared: bool,
+    },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Mapping {
     end: usize,
     perm: Perm,
@@ -79,15 +93,26 @@ struct Mapping {
 impl Mapping {
     /// The mapping that starts `skip` bytes into this one.
     fn tail(&self, skip: usize) -> Mapping {
-        let backing = match self.backing {
+        let backing = match &self.backing {
             Backing::Anonymous => Backing::Anonymous,
             Backing::Payload { addr, len } => Backing::Payload {
                 addr: PhysAddr(addr.0 + skip as u64),
                 len: len.saturating_sub(skip),
             },
             // A shared frame is one page: there is nothing after it.
-            Backing::Shared(pa) if skip == 0 => Backing::Shared(pa),
+            Backing::Shared(pa) if skip == 0 => Backing::Shared(*pa),
             Backing::Shared(_) => Backing::Anonymous,
+            Backing::File {
+                node,
+                offset,
+                len,
+                shared,
+            } => Backing::File {
+                node: node.clone(),
+                offset: offset + skip as u64,
+                len: len.saturating_sub(skip),
+                shared: *shared,
+            },
         };
         Mapping {
             end: self.end,
@@ -106,6 +131,26 @@ pub enum FaultError {
     Denied,
     /// No memory for the page.
     OutOfMemory,
+    /// The page is a file's and has to be read, which this caller cannot
+    /// wait for.
+    Later,
+    /// The page is a file's and reading it failed.
+    Io,
+}
+
+/// A page of a file, read for a fault that could not go on without it.
+struct Fetched {
+    node: Arc<Node>,
+    offset: u64,
+    /// `None` where the file has nothing: a hole, or past its end.
+    frame: Option<Frame>,
+}
+
+/// How far one attempt at a fault got.
+enum Step {
+    Done,
+    /// The page at `offset` of the file is needed.
+    Fetch(Arc<Node>, u64),
 }
 
 /// Lowest address a mapping may have: keeps null pointer dereferences faults.
@@ -261,12 +306,12 @@ impl AddressSpace {
             let Some((start, m)) = mappings
                 .range(..end)
                 .rfind(|(s, m)| **s <= at && at < m.end)
-                .map(|(s, m)| (*s, *m))
+                .map(|(s, m)| (*s, m.end))
             else {
                 return Err(Errno::ENOMEM);
             };
             let _ = start;
-            at = m.end;
+            at = m;
         }
         table.unmap(addr, end, |_, pa| drop(Frame::from_raw(pa)));
         let gone: alloc::vec::Vec<usize> = hidden.range(addr..end).map(|(va, _)| *va).collect();
@@ -380,6 +425,9 @@ impl AddressSpace {
         let mut at = addr;
         while at < end {
             let (_, m) = inner.find(at).ok_or(Errno::ENOMEM)?;
+            if perm.allows(Perm::W) && matches!(m.backing, Backing::File { shared: true, .. }) {
+                return Err(Errno::EACCES);
+            }
             at = m.end;
         }
         inner.split(addr);
@@ -484,6 +532,7 @@ impl AddressSpace {
                     Backing::Anonymous => "anonymous",
                     Backing::Payload { .. } => "image",
                     Backing::Shared(_) => "shared with the kernel",
+                    Backing::File { .. } => "file",
                 }
             );
         }
@@ -491,8 +540,44 @@ impl AddressSpace {
     }
 
     /// Resolves a fault at `addr`: maps the page if the access is one the
-    /// mapping allows.
+    /// mapping allows. May sleep to read a page of a file, so the caller
+    /// holds nothing that reading a file needs.
     pub fn handle_fault(&self, addr: usize, write: bool, exec: bool) -> Result<(), FaultError> {
+        let mut fetched = None;
+        // A mapping that changes while the page is read asks again; one
+        // that keeps changing is somebody's race with itself.
+        for _ in 0..8 {
+            match self.fault(addr, write, exec, fetched.take())? {
+                Step::Done => return Ok(()),
+                Step::Fetch(node, offset) => {
+                    let frame = node.frame(offset).map_err(|_| FaultError::Io)?;
+                    fetched = Some(Fetched {
+                        node,
+                        offset,
+                        frame,
+                    });
+                }
+            }
+        }
+        Err(FaultError::Io)
+    }
+
+    /// As [`AddressSpace::handle_fault`] for a caller that cannot sleep:
+    /// a page that has to be read from a file is `Later`.
+    pub fn handle_fault_now(&self, addr: usize, write: bool, exec: bool) -> Result<(), FaultError> {
+        match self.fault(addr, write, exec, None)? {
+            Step::Done => Ok(()),
+            Step::Fetch(..) => Err(FaultError::Later),
+        }
+    }
+
+    fn fault(
+        &self,
+        addr: usize,
+        write: bool,
+        exec: bool,
+        fetched: Option<Fetched>,
+    ) -> Result<Step, FaultError> {
         let mut inner = self.inner.lock();
         let (start, mapping) = inner.find(addr).ok_or(FaultError::Unmapped)?;
         let needed = if exec {
@@ -524,10 +609,53 @@ impl AddressSpace {
                 }
             }
             // Otherwise another thread resolved the same fault first.
-            return Ok(());
+            return Ok(Step::Done);
         }
+        let mut prot = prot;
         let frame = match inner.hidden.remove(&page) {
-            Some(frame) => frame,
+            Some(frame) => {
+                if frame.refs() > 1 {
+                    // Somebody else's as well: a write must fault.
+                    prot = prot.without(Prot::WRITE);
+                }
+                frame
+            }
+            None if let Backing::File {
+                node, offset, len, ..
+            } = &mapping.backing
+                && page - start < *len =>
+            {
+                let off = page - start;
+                let at = offset + off as u64;
+                let Some(fetched) =
+                    fetched.filter(|f| Arc::ptr_eq(&f.node, node) && f.offset == at)
+                else {
+                    return Ok(Step::Fetch(node.clone(), at));
+                };
+                let whole = len - off >= PAGE_SIZE;
+                match fetched.frame {
+                    // The cache's own frame, for as long as it is only
+                    // read. Not the page where the file's part of the
+                    // mapping ends: what follows there is zeroes, not
+                    // the file.
+                    Some(frame) if whole && !write => {
+                        inner.shared = true;
+                        prot = prot.without(Prot::WRITE);
+                        frame
+                    }
+                    Some(frame) => {
+                        let copy = Frame::alloc().ok_or(FaultError::OutOfMemory)?;
+                        jk_hal::frame::write_from_phys(
+                            copy.addr(),
+                            0,
+                            frame.addr(),
+                            (len - off).min(PAGE_SIZE),
+                        );
+                        copy
+                    }
+                    None => Frame::alloc().ok_or(FaultError::OutOfMemory)?,
+                }
+            }
             None if let Backing::Shared(pa) = mapping.backing
                 && page == start =>
             {
@@ -540,7 +668,7 @@ impl AddressSpace {
                 {
                     Ok(()) => {
                         let _ = frame.into_raw();
-                        Ok(())
+                        Ok(Step::Done)
                     }
                     Err(MapError::NoMemory) => Err(FaultError::OutOfMemory),
                     Err(e) => unreachable!("mapping a faulting page failed: {e:?}"),
@@ -567,7 +695,7 @@ impl AddressSpace {
             Ok(()) => {
                 // The page table entry now owns the reference.
                 let _ = frame.into_raw();
-                Ok(())
+                Ok(Step::Done)
             }
             Err(MapError::NoMemory) => Err(FaultError::OutOfMemory),
             Err(e) => unreachable!("mapping a faulting page failed: {e:?}"),
@@ -695,7 +823,7 @@ impl Inner {
             .range(..=addr)
             .next_back()
             .filter(|(_, m)| addr < m.end)
-            .map(|(s, m)| (*s, *m))
+            .map(|(s, m)| (*s, m.clone()))
     }
 
     /// Splits the mapping that spans `at`, if any, so that `at` is a boundary.
@@ -716,7 +844,7 @@ impl Inner {
     /// program that maps or protects page by page does not leave one
     /// mapping per page behind.
     fn merge(&mut self, at: usize) {
-        let Some(&next) = self.mappings.get(&at) else {
+        let Some(next) = self.mappings.get(&at).cloned() else {
             return;
         };
         let Some((_, prev)) = self.mappings.range_mut(..at).next_back() else {
@@ -725,7 +853,7 @@ impl Inner {
         if prev.end == at
             && prev.perm == next.perm
             && matches!(
-                (prev.backing, next.backing),
+                (&prev.backing, &next.backing),
                 (Backing::Anonymous, Backing::Anonymous)
             )
         {

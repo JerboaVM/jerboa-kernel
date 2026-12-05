@@ -348,7 +348,11 @@ impl Cache {
         let victims: Vec<u32> = self
             .pages
             .iter()
-            .filter(|(index, page)| !page.dirty && !page.writing && !spare.contains(index))
+            // A page an application has mapped frees nothing by going,
+            // and the mapping would stop seeing what is written here.
+            .filter(|(index, page)| {
+                !page.dirty && !page.writing && !spare.contains(index) && page.frame.refs() == 1
+            })
             .map(|(index, _)| *index)
             .take(count)
             .collect();
@@ -847,6 +851,24 @@ pub fn read(
     Ok(done)
 }
 
+/// The frame the cache keeps the page at `offset` in, for a mapping of
+/// the file to share. `None` where the file has nothing to read: a hole,
+/// or past its end.
+pub fn frame(vol: &Volume, shared: &Shared, offset: u64) -> Result<Option<Frame>, Errno> {
+    let mut guard = shared.cache.lock();
+    let cache = &mut *guard;
+    cache.load(vol, shared)?;
+    if offset >= cache.size {
+        return Ok(None);
+    }
+    let index = (offset / PAGE) as u32;
+    let found = match cache.pages.get(&index) {
+        Some(page) => Some(page.frame.addr()),
+        None => cache.fill(vol, shared, index, READ_AHEAD)?,
+    };
+    Ok(found.map(Frame::share))
+}
+
 /// Reads into the application's memory.
 pub fn read_user(
     vol: &Volume,
@@ -854,14 +876,33 @@ pub fn read_user(
     io: &mut UserIo,
     offset: u64,
 ) -> Result<usize, Errno> {
-    let before = io.done();
-    let read = read(vol, shared, offset, io.remaining(), |frame, off, n| {
-        io.put_frame(frame, off, n).map(|_| ())
-    });
+    let start = io.done();
+    // The application's memory may itself be a file that has to be
+    // read, this one even: that cannot be waited for with the cache
+    // locked. The copy fails instead, and is tried again once the page
+    // is there.
+    io.set_atomic(true);
+    let mut stuck = 0;
+    let result = loop {
+        let before = io.done();
+        let mut faulted = false;
+        let at = offset + (before - start) as u64;
+        let read = read(vol, shared, at, io.remaining(), |frame, off, n| {
+            io.put_frame(frame, off, n).map(|_| ()).inspect_err(|_| {
+                faulted = true;
+            })
+        });
+        stuck = if io.done() > before { 0 } else { stuck + 1 };
+        if !faulted || stuck > 1 || !io.fault_in(true) {
+            break read;
+        }
+    };
+    io.set_atomic(false);
     // A fault part of the way leaves what was copied before it.
-    match read {
-        Err(_) if io.done() > before => Ok(io.done() - before),
-        other => other,
+    match result {
+        Ok(_) => Ok(io.done() - start),
+        Err(_) if io.done() > start => Ok(io.done() - start),
+        Err(e) => Err(e),
     }
 }
 
@@ -892,9 +933,13 @@ pub fn write(
     guard.load(vol, shared)?;
     // Appending means "at the end, whatever it is by now": the size is
     // read under the lock the write is made under.
-    let start = offset.unwrap_or(guard.size);
+    let mut start = offset.unwrap_or(guard.size);
     let mut pos = start;
     let mut failure = None;
+    // As in `read_user`: no page of the application's is waited for with
+    // the cache locked.
+    io.set_atomic(true);
+    let mut stuck = 0;
     // The file's own dirty pages were written back to make room for the
     // step that comes next.
     let mut made_room = false;
@@ -997,6 +1042,7 @@ pub fn write(
         }
         cache.runs.append(&mut prepared.runs);
         made_room = false;
+        stuck = if at > pos { 0 } else { stuck + 1 };
         if at > pos {
             pos = at;
             if pos > cache.size {
@@ -1004,7 +1050,23 @@ pub fn write(
             }
             cache.stamp(shared);
         }
+        if failure == Some(Errno::EFAULT) && stuck < 2 {
+            // The page the data is in may only have to be brought: with
+            // the cache unlocked, as when room is made.
+            drop(guard);
+            let there = io.fault_in(false);
+            guard = shared.cache.lock();
+            if there {
+                failure = None;
+                if offset.is_none() && guard.size > pos {
+                    // Somebody appended meanwhile: the rest goes after.
+                    start += guard.size - pos;
+                    pos = guard.size;
+                }
+            }
+        }
     }
+    io.set_atomic(false);
     drop(guard);
     throttle(vol, shared);
     match failure {

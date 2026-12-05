@@ -32,6 +32,10 @@ pub fn user_fault(frame: &mut TrapFrame, fault: Fault) {
             }
             Err(FaultError::Unmapped) => SigInfo::fault(signal::SIGSEGV, signal::SEGV_MAPERR, addr),
             Err(FaultError::Denied) => SigInfo::fault(signal::SIGSEGV, signal::SEGV_ACCERR, addr),
+            // The page is a file's and could not be read.
+            Err(FaultError::Io | FaultError::Later) => {
+                SigInfo::fault(signal::SIGBUS, signal::BUS_ADRERR, addr)
+            }
         },
         Fault::IllegalInstruction => SigInfo::fault(signal::SIGILL, 1, frame.pc()),
         Fault::Breakpoint => SigInfo::fault(signal::SIGTRAP, 1, frame.pc()),
@@ -54,9 +58,11 @@ pub fn user_fault(frame: &mut TrapFrame, fault: Fault) {
 }
 
 /// A fault in the kernel on a user address: the kernel touching application
-/// memory that is not mapped yet.
+/// memory that is not mapped yet. Whatever the kernel was doing may hold a
+/// lock, so a page that has to be read from a file is not waited for here:
+/// the copy fails, and `uaccess` brings the page and copies again.
 pub fn kernel_page_fault(addr: usize, write: bool) -> bool {
-    sched::current_process().is_some_and(|p| p.space.handle_fault(addr, write, false).is_ok())
+    sched::current_process().is_some_and(|p| p.space.handle_fault_now(addr, write, false).is_ok())
 }
 
 /// Work to do before returning to the application. Called with interrupts
