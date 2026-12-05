@@ -144,8 +144,8 @@ pub struct Vm<'a> {
     /// What a device is to do wrong, as Spark's `--fault` takes it; empty
     /// for nothing. Only on Spark.
     pub fault: &'a str,
-    /// The network card, for a VM that has one. Only on QEMU, on its
-    /// user network: the guest is 10.0.2.15 and the host 10.0.2.2.
+    /// The network card, for a VM that has one, on the VMM's user
+    /// network: the guest is 10.0.2.15 and the host 10.0.2.2.
     pub net: Option<crate::netpeer::Card>,
 }
 
@@ -216,6 +216,37 @@ impl Vm<'_> {
         }
         if !self.fault.is_empty() {
             c.arg("--fault").arg(self.fault);
+        }
+        if let Some(card) = self.net {
+            use crate::netpeer::{DNS, GATEWAY, GUEST_IP, GUEST_MAC};
+            let dotted = |ip: [u8; 4]| ip.map(|b| b.to_string()).join(".");
+            let mac = GUEST_MAC.map(|b| format!("{b:02x}")).join(":");
+            let (guest, gateway) = (dotted(GUEST_IP), dotted(GATEWAY));
+            let forwards = card.forward.map_or(String::new(), |(host, port)| {
+                format!(
+                    r#"{{"protocol":"tcp","host_addr":"127.0.0.1","host_port":{host},"guest_addr":"{guest}","guest_port":{port}}}"#
+                )
+            });
+            // Spark's own user network, with the addresses QEMU's has.
+            // "development": the tests reach the host's loopback.
+            let json = format!(
+                r#"{{"mac":"{mac}","mtu":1500,"guest_ip":"{guest}","prefix":24,"gateway":"{gateway}","dns_ip":"{DNS}","forwards":[{forwards}],"policy":{{"mode":"development"}}}}"#
+            );
+            let path = root().join("target").join("xtask").join(format!(
+                "{}-{}-net.json",
+                std::process::id(),
+                self.arch.name()
+            ));
+            std::fs::write(&path, json).map_err(|e| format!("{}: {e}", path.display()))?;
+            c.arg("--net-user").arg(&path);
+            c.args([
+                "--mac",
+                &mac,
+                "--ip",
+                &format!("{guest}/24,{gateway},1500"),
+                "--dns",
+                DNS,
+            ]);
         }
         c.arg("--bootargs").arg(self.cmdline("")?);
         if self.gdb {
@@ -469,6 +500,12 @@ impl Vm<'_> {
             .iter()
             .rev()
             .find_map(|l| l.strip_prefix("jk: exit ")?.trim().parse().ok());
+        // What the VMM was told about its network, if it was a file.
+        let _ = std::fs::remove_file(root().join("target").join("xtask").join(format!(
+            "{}-{}-net.json",
+            std::process::id(),
+            self.arch.name()
+        )));
         Ok(Outcome {
             console,
             heard: session.map(Session::finish).unwrap_or_default(),

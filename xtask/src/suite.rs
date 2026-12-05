@@ -1424,11 +1424,6 @@ pub fn run(o: &Options) -> Result<u8, String> {
             let vmm = match Vmm::choose(asked, arch, t.disk_mib > 0 || t.root) {
                 // Spark answers the control channel itself: what the
                 // harness would say is not said there.
-                Ok(Vmm::Spark(_)) if t.net != Net::None => {
-                    println!("SKIP  {label}: the harness sets up a network card only on QEMU");
-                    skipped += 1;
-                    continue;
-                }
                 Ok(Vmm::Spark(_)) if t.control.is_some() => {
                     println!(
                         "SKIP  {label}: the harness is the host of the control channel only on QEMU"
