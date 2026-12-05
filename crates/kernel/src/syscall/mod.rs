@@ -237,7 +237,8 @@ fn call(sys: Sys, a: [usize; 6], c: &Caller) -> SysResult {
         Sys::Mremap => mem::mremap(c, a),
         Sys::Madvise => mem::madvise(c, a[0], a[1], a[2]),
         Sys::Mincore => mem::mincore(c, a[0], a[1], a[2]),
-        Sys::Mlock | Sys::Munlock | Sys::Mlockall | Sys::Munlockall | Sys::Msync => Ok(0),
+        Sys::Mlock | Sys::Munlock | Sys::Mlockall | Sys::Munlockall => Ok(0),
+        Sys::Msync => mem::msync(c, a),
         Sys::Membarrier => mem::membarrier(a[0]),
         // Process and threads.
         Sys::Exit => {

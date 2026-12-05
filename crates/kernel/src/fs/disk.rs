@@ -475,6 +475,19 @@ impl Node {
         self.shared.text.store(true, Ordering::Release);
     }
 
+    /// Makes what was written to the file durable: its pages, and then
+    /// everything the file system has pending, because the names that
+    /// lead to the file are part of it.
+    pub fn sync(&self, data_only: bool) -> Result<(), Errno> {
+        let flushed = if self.kind == S_IFREG {
+            cache::flush(&self.vol, &self.shared, data_only)
+        } else {
+            Ok(())
+        };
+        self.vol.fs.lock().sync().map_err(errno)?;
+        flushed
+    }
+
     /// Whether the file is the program that runs.
     pub fn is_text(&self) -> bool {
         self.shared.text.load(Ordering::Acquire)
@@ -492,8 +505,8 @@ impl Node {
     }
 
     /// The page at `offset` of the file, for a mapping of it.
-    pub fn frame(&self, offset: u64) -> Result<cache::Mapped, Errno> {
-        cache::frame(&self.vol, &self.shared, offset)
+    pub fn frame(&self, offset: u64, want: cache::Want) -> Result<cache::Mapped, Errno> {
+        cache::frame(&self.vol, &self.shared, offset, want)
     }
 
     /// Reads into kernel memory from `offset`. Returns the bytes read,
@@ -536,15 +549,7 @@ impl File for DiskFile {
     }
 
     fn sync(&self, data_only: bool) -> Result<(), Errno> {
-        // This file's pages, and then everything the file system has
-        // pending: the names that lead to the file are part of it.
-        let flushed = if self.node.kind == S_IFREG {
-            cache::flush(&self.node.vol, &self.node.shared, data_only)
-        } else {
-            Ok(())
-        };
-        self.node.vol.fs.lock().sync().map_err(errno)?;
-        flushed
+        self.node.sync(data_only)
     }
 
     fn stat(&self) -> Stat {

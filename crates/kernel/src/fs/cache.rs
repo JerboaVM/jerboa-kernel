@@ -16,7 +16,7 @@
 //! use (its size, the time of its last write) is kept in atomics.
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -26,10 +26,11 @@ use jk_core::block::{IoError, SECTOR};
 use jk_core::burrow::format::BLOCK;
 use jk_core::burrow::{FILE_MAX, FsError, Run};
 use jk_hal::addr::{PAGE_SIZE, PhysAddr};
-use jk_hal::sync::Once;
+use jk_hal::sync::{Once, SpinLock};
 
 use super::disk::{Volume, errno};
 use crate::dev::blk::{Disk, PIECES_MAX};
+use crate::mm::AddressSpace;
 use crate::mm::frames::{self, Frame};
 use crate::sched::wait::WaitQueue;
 use crate::sync::Mutex;
@@ -136,6 +137,9 @@ pub struct Shared {
     /// The file is the program that is running, whose pages are the
     /// program's memory: it is not to be written to.
     pub text: AtomicBool,
+    /// The address spaces that have mapped the file: where a page that
+    /// is written back, or cut off, may be in a page table.
+    mappers: SpinLock<Vec<Weak<AddressSpace>>>,
     /// The size as applications see it; `u64::MAX` until it is known.
     size: AtomicU64,
     /// The time of the last write the disk does not know of; 0 if none.
@@ -177,6 +181,7 @@ impl Shared {
             ino,
             removed: AtomicBool::new(false),
             text: AtomicBool::new(false),
+            mappers: SpinLock::new(Vec::new()),
             size: AtomicU64::new(u64::MAX),
             mtime: AtomicU64::new(0),
             wants: AtomicBool::new(false),
@@ -197,6 +202,27 @@ impl Shared {
     }
 
     /// The file's size, if it differs or may differ from the inode's.
+    /// Notes that `space` maps the file.
+    pub fn add_mapper(&self, space: &Arc<AddressSpace>) {
+        let mut mappers = self.mappers.lock();
+        mappers.retain(|known| known.strong_count() > 0);
+        if !mappers
+            .iter()
+            .any(|known| known.as_ptr() == Arc::as_ptr(space))
+        {
+            mappers.push(Arc::downgrade(space));
+        }
+    }
+
+    /// The address spaces that map the file and still exist.
+    fn mappers(&self) -> Vec<Arc<AddressSpace>> {
+        self.mappers
+            .lock()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect()
+    }
+
     pub fn size_hint(&self) -> Option<u64> {
         Some(self.size.load(Ordering::Acquire)).filter(|size| *size != u64::MAX)
     }
@@ -605,6 +631,15 @@ impl Cache {
             // Only the time is owed, and it stays owed.
             return None;
         }
+        // A page a program can write to through a mapping stops being
+        // so before it stops being dirty: the next write there faults,
+        // and the fault marks the page again. What is written while the
+        // page travels is then written back another time.
+        if !indices.is_empty() {
+            for space in shared.mappers() {
+                space.protect_file(shared, &indices);
+            }
+        }
         let mut pages = Vec::with_capacity(indices.len());
         for index in &indices {
             self.dirty.remove(index);
@@ -855,6 +890,18 @@ pub fn read(
     Ok(done)
 }
 
+/// What a mapping wants a page of its file for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Want {
+    /// A private mapping: the page as the file has it now.
+    Private,
+    /// A shared mapping, to read: the page the file keeps, so that what
+    /// is written to the file later shows.
+    Shared,
+    /// A shared mapping, to write: the page is about to change.
+    Write,
+}
+
 /// What a mapping of a file finds at one of the file's pages.
 pub enum Mapped {
     /// The frame the cache keeps the page in, for the mapping to share.
@@ -867,7 +914,13 @@ pub enum Mapped {
 
 /// The page at `offset`, a multiple of the page size, for a mapping of
 /// the file.
-pub fn frame(vol: &Volume, shared: &Shared, offset: u64) -> Result<Mapped, Errno> {
+///
+/// For [`Want::Write`] the page is made dirty, with a block of the disk
+/// to go to, before the program can write to it: a write through a
+/// mapping cannot fail, so the disk being full is found out here. It
+/// stays dirty until a write-back takes the program's right to write
+/// away again ([`Cache::begin`]).
+pub fn frame(vol: &Volume, shared: &Shared, offset: u64, want: Want) -> Result<Mapped, Errno> {
     let mut guard = shared.cache.lock();
     let cache = &mut *guard;
     cache.load(vol, shared)?;
@@ -875,10 +928,30 @@ pub fn frame(vol: &Volume, shared: &Shared, offset: u64) -> Result<Mapped, Errno
         return Ok(Mapped::PastEnd);
     }
     let index = (offset / PAGE) as u32;
-    let found = match cache.pages.get(&index) {
+    let mut found = match cache.pages.get(&index) {
         Some(page) => Some(page.frame.addr()),
         None => cache.fill(vol, shared, index, READ_AHEAD)?,
     };
+    if found.is_none() && want != Want::Private {
+        // A hole. A shared mapping needs the page the file will keep:
+        // one page of it is written, as `write` would, reading nothing.
+        match cache.prepare(vol, shared, index, index, offset, offset + 1) {
+            Ok(mut prepared) => {
+                cache.runs.append(&mut prepared.runs);
+                found = cache.pages.get(&index).map(|page| page.frame.addr());
+            }
+            // To read, zeros will do.
+            Err(_) if want == Want::Shared => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if want == Want::Write {
+        if found.is_none() {
+            return Err(Errno::EIO);
+        }
+        cache.mark(shared, index);
+        cache.stamp(shared);
+    }
     Ok(found.map_or(Mapped::Hole, |pa| Mapped::Frame(Frame::share(pa))))
 }
 
@@ -1099,6 +1172,11 @@ pub fn truncate(vol: &Volume, shared: &Shared, size: u64) -> Result<(), Errno> {
     cache.load(vol, shared)?;
     let old = cache.size;
     if size < old {
+        // Pages past the new end leave the programs that map them too:
+        // touching one again is touching nothing.
+        for space in shared.mappers() {
+            space.cut_file(shared, size.div_ceil(PAGE));
+        }
         cache.drop_from(vol, size.div_ceil(PAGE) as u32);
         // What stays of the last page is followed by zeros.
         let used = (size % PAGE) as usize;

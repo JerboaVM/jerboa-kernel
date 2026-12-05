@@ -10,7 +10,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 - **partial**: works for the common cases; the note says what is missing.
 - **stub**: accepted and answered with a fixed result; the note says which.
 
-154 calls: 94 full, 47 partial, 13 stubs.
+154 calls: 94 full, 48 partial, 12 stubs.
 
 | Call | x86_64 | ARM64 | Level | Note |
 |---|---|---|---|---|
@@ -98,7 +98,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `timerfd_settime` | 286 | 86 | partial | TFD_TIMER_CANCEL_ON_SET has no effect: the wall clock is never stepped |
 | `timerfd_gettime` | 287 | 87 | full |  |
 | `brk` | 12 | 214 | full |  |
-| `mmap` | 9 | 222 | partial | anonymous memory and files; a shared mapping of a file that can be written is ENODEV |
+| `mmap` | 9 | 222 | partial | anonymous memory and files |
 | `munmap` | 11 | 215 | full |  |
 | `mprotect` | 10 | 226 | full |  |
 | `mremap` | 25 | 216 | partial | anonymous memory and files; MREMAP_DONTUNMAP is refused |
@@ -108,7 +108,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `munlock` | 150 | 229 | stub | accepted: memory is never swapped |
 | `mlockall` | 151 | 230 | stub | accepted: memory is never swapped |
 | `munlockall` | 152 | 231 | stub | accepted: memory is never swapped |
-| `msync` | 26 | 227 | stub | accepted: no mapping writes to its file |
+| `msync` | 26 | 227 | partial | MS_SYNC writes the whole of each file mapped shared in the range; MS_INVALIDATE has no effect |
 | `membarrier` | 324 | 283 | partial | MEMBARRIER_CMD_QUERY reports no commands |
 | `exit` | 60 | 93 | full |  |
 | `exit_group` | 231 | 94 | full |  |

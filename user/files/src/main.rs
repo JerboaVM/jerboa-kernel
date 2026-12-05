@@ -28,6 +28,7 @@ unsafe extern "C" {
     fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
     fn signal(sig: i32, handler: usize) -> usize;
     fn ftruncate(fd: i32, len: i64) -> i32;
+    fn msync(addr: *mut c_void, len: usize, flags: i32) -> i32;
     fn mremap(addr: *mut c_void, old: usize, new: usize, flags: i32, ...) -> *mut c_void;
 }
 
@@ -57,6 +58,8 @@ const PROT_WRITE: i32 = 2;
 const MAP_SHARED: i32 = 1;
 const MAP_PRIVATE: i32 = 2;
 const MADV_DONTNEED: i32 = 4;
+const EACCES: i32 = 13;
+const MS_SYNC: i32 = 4;
 const MAP_ANONYMOUS: i32 = 0x20;
 const MAP_FIXED: i32 = 0x10;
 const MREMAP_MAYMOVE: i32 = 1;
@@ -489,6 +492,157 @@ fn mapped(root: &Path) {
     fs::remove_file(&path).unwrap();
 }
 
+/// A shared mapping that is written to: memory that is the file.
+fn shared(root: &Path) {
+    let path = root.join("shared");
+    let len = 64 * PAGE;
+    let data = pattern(len, 33);
+    fs::write(&path, &data).unwrap();
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&f);
+    let m = map(&f, len, PROT_READ | PROT_WRITE, MAP_SHARED, 0);
+    // In a page that was read first, in one that was not, and across
+    // two.
+    let seen = m[3 * PAGE] == data[3 * PAGE];
+    m[3 * PAGE + 1] = !data[3 * PAGE + 1];
+    m[9 * PAGE + 100..9 * PAGE + 105].copy_from_slice(b"first");
+    m[20 * PAGE - 2..20 * PAGE + 2].copy_from_slice(b"edge");
+    let mut expect = data.clone();
+    expect[3 * PAGE + 1] = !data[3 * PAGE + 1];
+    expect[9 * PAGE + 100..9 * PAGE + 105].copy_from_slice(b"first");
+    expect[20 * PAGE - 2..20 * PAGE + 2].copy_from_slice(b"edge");
+    let mut back = vec![0u8; len];
+    f.read_exact_at(&mut back, 0).unwrap();
+    check(
+        "a write to a shared mapping is a write to the file",
+        seen && back == expect,
+    );
+
+    // The kernel writes there too: a read into the mapping, in pages
+    // nobody touched, changes the file read into.
+    let other = root.join("shared-source");
+    fs::write(&other, pattern(3 * PAGE, 34)).unwrap();
+    let n = File::open(&other)
+        .unwrap()
+        .read_at(&mut m[40 * PAGE + 9..43 * PAGE + 9], 0)
+        .unwrap();
+    expect[40 * PAGE + 9..43 * PAGE + 9].copy_from_slice(&pattern(3 * PAGE, 34));
+    f.read_exact_at(&mut back, 0).unwrap();
+    check(
+        "a read into a shared mapping changes its file",
+        n == 3 * PAGE && back == expect,
+    );
+
+    // What the file is told to keep, it has; and what is written after
+    // that is not forgotten because the page was written out once. The
+    // second change is checked from outside, once the VM is gone.
+    // SAFETY: a range this program mapped.
+    let synced = unsafe { msync(m.as_mut_ptr().cast(), len, MS_SYNC) };
+    m[9 * PAGE + 100..9 * PAGE + 106].copy_from_slice(b"second");
+    expect[9 * PAGE + 100..9 * PAGE + 106].copy_from_slice(b"second");
+    m[50 * PAGE] = 0x77;
+    expect[50 * PAGE] = 0x77;
+    f.read_exact_at(&mut back, 0).unwrap();
+    check(
+        "a shared mapping is written to again after msync",
+        synced == 0 && back == expect,
+    );
+    // SAFETY: the mapping made above, not used again.
+    unsafe { munmap(m.as_mut_ptr().cast(), len) };
+    f.read_exact_at(&mut back, 0).unwrap();
+    check("the file keeps it once the mapping is gone", back == expect);
+    fs::write(root.join("shared.expect"), &expect).unwrap();
+
+    // A hole: the mapping and the file are the same pages there too.
+    let sparse = root.join("shared-sparse");
+    let g = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&sparse)
+        .unwrap();
+    g.set_len(8 * PAGE as u64).unwrap();
+    let m = map(&g, 8 * PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, 0);
+    let empty = m[3 * PAGE..4 * PAGE].iter().all(|b| *b == 0);
+    g.write_all_at(b"through the file", 3 * PAGE as u64 + 7)
+        .unwrap();
+    m[5 * PAGE + 1] = 0x11;
+    let mut one = [0u8; 2];
+    g.read_exact_at(&mut one, 5 * PAGE as u64).unwrap();
+    check(
+        "a hole mapped shared is written both ways",
+        empty && &m[3 * PAGE + 7..3 * PAGE + 23] == b"through the file" && one == [0, 0x11],
+    );
+    // A file cut short under its mapping: the pages past the end are
+    // gone from the mapping, not left as memory nobody keeps.
+    let touched = m[6 * PAGE];
+    g.set_len(2 * PAGE as u64).unwrap();
+    SHORT_FD.store(
+        std::os::fd::AsRawFd::as_raw_fd(&g),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    let errors = BUS_ERRORS.load(std::sync::atomic::Ordering::SeqCst);
+    // SAFETY: as in `mapped`: the handler makes the file reach the page.
+    let after = unsafe {
+        let before = signal(SIGBUS, on_bus as *const () as usize);
+        let byte = std::ptr::read_volatile(m.as_ptr().add(3 * PAGE + 7));
+        signal(SIGBUS, before);
+        byte
+    };
+    check(
+        "a page cut off from under a mapping is SIGBUS, then zeros",
+        touched == 0
+            && BUS_ERRORS.load(std::sync::atomic::Ordering::SeqCst) == errors + 1
+            && after == 0,
+    );
+    // SAFETY: as above.
+    unsafe { munmap(m.as_mut_ptr().cast(), 8 * PAGE) };
+
+    // Only who may write to the file may map it to write.
+    let r = File::open(&path).unwrap();
+    // SAFETY: the kernel refuses the first; the second is a mapping this
+    // program makes and gives up.
+    unsafe {
+        let rfd = std::os::fd::AsRawFd::as_raw_fd(&r);
+        let denied = mmap(
+            std::ptr::null_mut(),
+            PAGE,
+            PROT_READ | PROT_WRITE,
+            MAP_SHARED,
+            rfd,
+            0,
+        );
+        let denied =
+            denied as isize == -1 && std::io::Error::last_os_error().raw_os_error() == Some(EACCES);
+        let ro = mmap(std::ptr::null_mut(), PAGE, PROT_READ, MAP_SHARED, rfd, 0);
+        let opened = mprotect(ro, PAGE, PROT_READ | PROT_WRITE);
+        let refused =
+            opened == -1 && std::io::Error::last_os_error().raw_os_error() == Some(EACCES);
+        // Privately it may: the file is not written.
+        let own = mmap(
+            std::ptr::null_mut(),
+            PAGE,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE,
+            rfd,
+            0,
+        );
+        check(
+            "a file open only to read is not mapped shared to write",
+            denied && ro as isize != -1 && refused && own as isize != -1,
+        );
+        munmap(ro, PAGE);
+        munmap(own, PAGE);
+    }
+    fs::remove_file(&other).unwrap();
+    fs::remove_file(&sparse).unwrap();
+}
+
 /// The file of the program that is running is its memory: it cannot be
 /// written to.
 fn itself() {
@@ -830,6 +984,7 @@ fn main() {
     contents(&root);
     big(&root);
     mapped(&root);
+    shared(&root);
     itself();
     names(&root);
     removal(&root);

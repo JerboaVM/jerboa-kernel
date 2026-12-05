@@ -201,6 +201,7 @@ pub fn load(
                     offset: s.offset - lead as u64,
                     len: lead + s.file_size as usize,
                     shared: false,
+                    writable: false,
                 };
                 space
                     .map(Place::Fixed(start), end - start, perm, backing)

@@ -17,7 +17,7 @@ use jk_hal::paging::{MapError, PageTable, Prot};
 use jk_hal::sync::SpinLock;
 
 use super::frames::{self, Frame};
-use crate::fs::cache::Mapped;
+use crate::fs::cache::{Mapped, Shared, Want};
 use crate::fs::disk::Node;
 
 /// What the application may do with a mapping: `PROT_READ`, `PROT_WRITE`,
@@ -77,10 +77,12 @@ pub enum Backing {
         node: Arc<Node>,
         offset: u64,
         len: usize,
-        /// The mapping was made with `MAP_SHARED`: a write through it
-        /// would have to reach the file, which is not done, so it never
-        /// becomes writable.
+        /// The mapping was made with `MAP_SHARED`: its pages are the
+        /// file's, and a write through it is a write to the file.
         shared: bool,
+        /// The descriptor it was made from was open for writing: a
+        /// shared mapping may be written to, now or after `mprotect`.
+        writable: bool,
     },
 }
 
@@ -119,11 +121,13 @@ impl Backing {
                 offset,
                 len,
                 shared,
+                writable,
             } => Backing::File {
                 node: node.clone(),
                 offset: offset + skip as u64,
                 len: len.saturating_sub(skip),
                 shared: *shared,
+                writable: *writable,
             },
         }
     }
@@ -141,6 +145,7 @@ impl Backing {
                 offset,
                 len,
                 shared,
+                writable,
             } if *len >= size => {
                 offset.checked_add(new_size as u64)?;
                 Some(Backing::File {
@@ -148,6 +153,7 @@ impl Backing {
                     offset: *offset,
                     len: new_size,
                     shared: *shared,
+                    writable: *writable,
                 })
             }
             _ => None,
@@ -165,16 +171,19 @@ impl Backing {
                     offset,
                     len,
                     shared,
+                    writable,
                 },
                 Backing::File {
                     node: next_node,
                     offset: next_offset,
                     shared: next_shared,
+                    writable: next_writable,
                     ..
                 },
             ) => {
                 Arc::ptr_eq(node, next_node)
                     && shared == next_shared
+                    && writable == next_writable
                     && *len == size
                     && offset.checked_add(size as u64) == Some(*next_offset)
             }
@@ -200,10 +209,11 @@ pub enum FaultError {
     Io,
 }
 
-/// A page of a file, read for a fault that could not go on without it.
+/// A page of a file, got for a fault that could not go on without it.
 struct Fetched {
     node: Arc<Node>,
     offset: u64,
+    want: Want,
     page: Mapped,
 }
 
@@ -211,7 +221,7 @@ struct Fetched {
 enum Step {
     Done,
     /// The page at `offset` of the file is needed.
-    Fetch(Arc<Node>, u64),
+    Fetch(Arc<Node>, u64, Want),
 }
 
 /// Lowest address a mapping may have: keeps null pointer dereferences faults.
@@ -491,7 +501,16 @@ impl AddressSpace {
         let mut at = addr;
         while at < end {
             let (_, m) = inner.find(at).ok_or(Errno::ENOMEM)?;
-            if perm.allows(Perm::W) && matches!(m.backing, Backing::File { shared: true, .. }) {
+            if perm.allows(Perm::W)
+                && matches!(
+                    m.backing,
+                    Backing::File {
+                        shared: true,
+                        writable: false,
+                        ..
+                    }
+                )
+            {
                 return Err(Errno::EACCES);
             }
             at = m.end;
@@ -505,8 +524,12 @@ impl AddressSpace {
             shared,
             ..
         } = &mut *inner;
+        // A page of a shared mapping becomes writable only through the
+        // fault that tells the file it is about to change.
+        let mut of_file = false;
         for (_, m) in mappings.range_mut(addr..end) {
             m.perm = perm;
+            of_file |= matches!(m.backing, Backing::File { shared: true, .. });
         }
         match perm.prot() {
             // Until this address space shares frames with another (fork),
@@ -516,7 +539,7 @@ impl AddressSpace {
             Some(prot) if !*shared => table.protect(addr, end, prot),
             Some(prot) => {
                 table.protect(addr, end, prot.without(Prot::WRITE));
-                if perm.allows(Perm::W) {
+                if perm.allows(Perm::W) && !of_file {
                     let mut va = addr;
                     while va < end {
                         if let Some((pa, _)) = table.translate(va)
@@ -615,9 +638,14 @@ impl AddressSpace {
         for _ in 0..8 {
             match self.fault(addr, write, exec, fetched.take())? {
                 Step::Done => return Ok(()),
-                Step::Fetch(node, offset) => {
-                    let page = node.frame(offset).map_err(|_| FaultError::Io)?;
-                    fetched = Some(Fetched { node, offset, page });
+                Step::Fetch(node, offset, want) => {
+                    let page = node.frame(offset, want).map_err(|_| FaultError::Io)?;
+                    fetched = Some(Fetched {
+                        node,
+                        offset,
+                        want,
+                        page,
+                    });
                 }
             }
         }
@@ -655,6 +683,40 @@ impl AddressSpace {
         }
         let page = align_down(addr, PAGE_SIZE);
         if let Some((pa, have)) = inner.table.translate(page) {
+            if write
+                && !have.contains(Prot::WRITE)
+                && let Backing::File {
+                    node,
+                    offset,
+                    len,
+                    shared: true,
+                    ..
+                } = &mapping.backing
+                && page - start < *len
+            {
+                // The file's own page, about to be written: the file
+                // has to know first.
+                let at = offset + (page - start) as u64;
+                let Some(fetched) = fetched.filter(|f| {
+                    Arc::ptr_eq(&f.node, node) && f.offset == at && f.want == Want::Write
+                }) else {
+                    return Ok(Step::Fetch(node.clone(), at, Want::Write));
+                };
+                let Mapped::Frame(frame) = fetched.page else {
+                    return Err(FaultError::Io);
+                };
+                if frame.addr() == pa {
+                    inner.table.protect(page, page + PAGE_SIZE, prot);
+                } else {
+                    // What was mapped is not the file's page any more.
+                    let old = inner
+                        .table
+                        .replace(page, frame.into_raw(), prot)
+                        .expect("page was mapped");
+                    drop(Frame::from_raw(old));
+                }
+                return Ok(Step::Done);
+            }
             if write && !have.contains(Prot::WRITE) {
                 // A page shared with another address space, or made
                 // read-only to find this write.
@@ -683,19 +745,44 @@ impl AddressSpace {
                 frame
             }
             None if let Backing::File {
-                node, offset, len, ..
+                node,
+                offset,
+                len,
+                shared,
+                ..
             } = &mapping.backing
                 && page - start < *len =>
             {
                 let off = page - start;
                 let at = offset + off as u64;
-                let Some(fetched) =
-                    fetched.filter(|f| Arc::ptr_eq(&f.node, node) && f.offset == at)
+                let want = match (*shared, write) {
+                    (false, _) => Want::Private,
+                    (true, false) => Want::Shared,
+                    (true, true) => Want::Write,
+                };
+                let Some(fetched) = fetched
+                    .filter(|f| Arc::ptr_eq(&f.node, node) && f.offset == at && f.want == want)
                 else {
-                    return Ok(Step::Fetch(node.clone(), at));
+                    return Ok(Step::Fetch(node.clone(), at, want));
                 };
                 let whole = len - off >= PAGE_SIZE;
                 match fetched.page {
+                    // A shared mapping has the file's page whatever it
+                    // does with it, writable once the file knows.
+                    Mapped::Frame(frame) if *shared => {
+                        inner.shared = true;
+                        if !write {
+                            prot = prot.without(Prot::WRITE);
+                        }
+                        frame
+                    }
+                    // Zeros to read, where the file could not be given
+                    // a page: a write asks again.
+                    Mapped::Hole if *shared => {
+                        inner.shared = true;
+                        prot = prot.without(Prot::WRITE);
+                        Frame::alloc().ok_or(FaultError::OutOfMemory)?
+                    }
                     // The cache's own frame, for as long as it is only
                     // read. Not the page where the file's part of the
                     // mapping ends: what follows there is zeroes, not
@@ -765,6 +852,104 @@ impl AddressSpace {
             Err(MapError::NoMemory) => Err(FaultError::OutOfMemory),
             Err(e) => unreachable!("mapping a faulting page failed: {e:?}"),
         }
+    }
+
+    /// Takes away the right to write to the pages `pages` of `file`, by
+    /// index, wherever a shared mapping gives it: the file is about to
+    /// write them back, and has to hear of the next change.
+    pub fn protect_file(&self, file: &Shared, pages: &[u32]) {
+        let mut inner = self.inner.lock();
+        let Inner {
+            table, mappings, ..
+        } = &mut *inner;
+        for (start, m) in mappings.iter() {
+            let Backing::File {
+                node,
+                offset,
+                len,
+                shared: true,
+                ..
+            } = &m.backing
+            else {
+                continue;
+            };
+            if !core::ptr::eq(Arc::as_ptr(&node.shared), file) {
+                continue;
+            }
+            let span = (*len).min(m.end - start) as u64;
+            for index in pages {
+                let at = u64::from(*index) * PAGE_SIZE as u64;
+                if at < *offset || at - offset >= span {
+                    continue;
+                }
+                let va = start + (at - offset) as usize;
+                if let Some((_, have)) = table.translate(va)
+                    && have.contains(Prot::WRITE)
+                {
+                    table.protect(va, va + PAGE_SIZE, have.without(Prot::WRITE));
+                }
+            }
+        }
+    }
+
+    /// Takes the pages of `file` from page `from` on out of every mapping
+    /// of it: the file ends before them now.
+    pub fn cut_file(&self, file: &Shared, from: u64) {
+        let mut inner = self.inner.lock();
+        let Inner {
+            table,
+            mappings,
+            hidden,
+            ..
+        } = &mut *inner;
+        for (start, m) in mappings.iter() {
+            let Backing::File {
+                node, offset, len, ..
+            } = &m.backing
+            else {
+                continue;
+            };
+            if !core::ptr::eq(Arc::as_ptr(&node.shared), file) {
+                continue;
+            }
+            let span = (*len).min(m.end - start);
+            let skip = (from * PAGE_SIZE as u64).saturating_sub(*offset);
+            if skip >= span as u64 {
+                continue;
+            }
+            let (first, last) = (start + skip as usize, start + align_up(span, PAGE_SIZE));
+            table.unmap(first, last, |_, pa| drop(Frame::from_raw(pa)));
+            let gone: alloc::vec::Vec<usize> =
+                hidden.range(first..last).map(|(va, _)| *va).collect();
+            for va in gone {
+                hidden.remove(&va);
+            }
+        }
+    }
+
+    /// The files that shared mappings in `addr..addr + len` write to.
+    /// `ENOMEM` if part of the range is not mapped.
+    pub fn shared_files(
+        &self,
+        addr: usize,
+        len: usize,
+    ) -> Result<alloc::vec::Vec<Arc<Node>>, Errno> {
+        let end = check_range(addr, len)?;
+        let inner = self.inner.lock();
+        let mut files: alloc::vec::Vec<Arc<Node>> = alloc::vec::Vec::new();
+        let mut at = addr;
+        while at < end {
+            let (_, m) = inner.find(at).ok_or(Errno::ENOMEM)?;
+            if let Backing::File {
+                node, shared: true, ..
+            } = &m.backing
+                && !files.iter().any(|known| Arc::ptr_eq(known, node))
+            {
+                files.push(node.clone());
+            }
+            at = m.end;
+        }
+        Ok(files)
     }
 
     /// Writes `data` at `addr` whether or not this address space is the

@@ -141,6 +141,17 @@ yet: what follows is the part that exists.
   it is written fails `disk-zeros-after-data`, a program with no C
   library that reads that page first, in a file the harness fills with
   ones there. The time to start was not measured. Not run on Linux.
+- A shared mapping of a file can be written: the write goes to the file,
+  is seen by `read` at once, and reaches the disk with the next
+  write-back, `fsync` or `msync`. Pages are tracked by write protection,
+  so only the ones that changed since the last write-back are written
+  again. A file cut short leaves no page past its end in a mapping.
+  `msync` is no longer a stub. Verified by `disk-files`, in the guest and
+  by reading the disk afterwards from the host; five mutations (no write
+  protection at write-back, no mark at the fault, a hole left without a
+  page, pages left after a truncate, `mprotect` opening a mapping of a
+  file open only to read) each fail it. Not covered: a power cut with
+  writes through a mapping in flight.
 - A page of a mapping that its file ends before is `SIGBUS` when touched
   and `EFAULT` in a system call, and the file of the running program is
   `ETXTBSY` to open for writing or truncate: both as on Linux, both in
@@ -254,6 +265,5 @@ the cache holds is given back by the cache's own threads,
 not by an allocation that fails, so a program that asks for more than
 half of memory faster than the flusher runs can be refused it.
 
-Not done: a shared mapping of a file that can be written (refused) and the
-control channel. Measured against the C
+Not done: the control channel. Measured against the C
 kernel on one machine and one monitor only: ARM64 on QEMU with HVF.

@@ -29,13 +29,12 @@ pub fn mmap(c: &Caller, a: [usize; 6]) -> SysResult {
         if !file.readable() {
             return Err(Errno::EACCES);
         }
-        // A mapping shares the page cache's pages for as long as it only
-        // reads them. A shared one that can be written would have to
-        // reach the file, which is not done.
-        if flags & MAP_SHARED != 0 && prot & 2 != 0 {
-            return Err(Errno::ENODEV);
+        // A shared mapping that can be written is a way to write to the
+        // file: only for who may.
+        if flags & MAP_SHARED != 0 && prot & 2 != 0 && !file.writable() {
+            return Err(Errno::EACCES);
         }
-        Some(node)
+        Some((node, file.writable()))
     } else {
         None
     };
@@ -60,13 +59,16 @@ pub fn mmap(c: &Caller, a: [usize; 6]) -> SysResult {
         Place::Any
     };
     let perm = Perm(prot as u8 & 7);
-    let Some(node) = file else {
+    let Some((node, writable)) = file else {
         return c.process.space.map(place, len, perm, Backing::Anonymous);
     };
     let len = len.next_multiple_of(PAGE_SIZE);
     if (a[5] as u64).checked_add(len as u64).is_none() {
         return Err(Errno::EOVERFLOW);
     }
+    // Before the mapping exists: a page of it written back or cut off
+    // must find this address space.
+    node.shared.add_mapper(&c.process.space);
     c.process.space.map(
         place,
         len,
@@ -76,6 +78,7 @@ pub fn mmap(c: &Caller, a: [usize; 6]) -> SysResult {
             offset: a[5] as u64,
             len,
             shared: flags & MAP_SHARED != 0,
+            writable,
         },
     )
 }
@@ -153,4 +156,32 @@ pub fn membarrier(cmd: usize) -> SysResult {
     // MEMBARRIER_CMD_QUERY: the mask of supported commands, none. Callers
     // (the Go and Java runtimes, musl) then use their own fallback.
     if cmd == 0 { Ok(0) } else { Err(Errno::EINVAL) }
+}
+
+const MS_ASYNC: usize = 1;
+const MS_INVALIDATE: usize = 2;
+const MS_SYNC: usize = 4;
+
+/// Makes what was written through shared mappings in a range durable.
+/// The whole of each file goes, not only the pages of the range.
+pub fn msync(c: &Caller, a: [usize; 6]) -> SysResult {
+    let (addr, len, flags) = (a[0], a[1], a[2]);
+    if flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0
+        || flags & MS_ASYNC != 0 && flags & MS_SYNC != 0
+        || addr % PAGE_SIZE != 0
+    {
+        return Err(Errno::EINVAL);
+    }
+    if len == 0 {
+        return Ok(0);
+    }
+    let files = c.process.space.shared_files(addr, len)?;
+    // Without MS_SYNC the pages are written when the cache next writes:
+    // they are dirty already.
+    if flags & MS_SYNC != 0 {
+        for node in files {
+            node.sync(false)?;
+        }
+    }
+    Ok(0)
 }

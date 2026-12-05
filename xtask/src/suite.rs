@@ -437,6 +437,12 @@ const TESTS: &[Test] = &[
             "ok: a read into a mapping past the end of its file is EFAULT",
             "ok: touching a mapping past the end of its file is SIGBUS",
             "ok: four threads read one mapping",
+            "ok: a write to a shared mapping is a write to the file",
+            "ok: a read into a shared mapping changes its file",
+            "ok: a shared mapping is written to again after msync",
+            "ok: a hole mapped shared is written both ways",
+            "ok: a page cut off from under a mapping is SIGBUS, then zeros",
+            "ok: a file open only to read is not mapped shared to write",
             "ok: the running program cannot be opened for writing",
             "ok: a rename replaces what had the name",
             "ok: an open file outlives its name",
@@ -769,6 +775,20 @@ fn check_image(image: &Path, program: &str) -> Result<(), String> {
         }
     }
     if program == "files" {
+        // What the guest wrote through a shared mapping, the last of it
+        // after the file had been synced and with no sync after: the
+        // page cache had to know by itself that it changed again.
+        let (mut shared, mut expect) = (Vec::new(), Vec::new());
+        burrow::cat(&mut fs, "/work/shared", &mut shared)?;
+        burrow::cat(&mut fs, "/work/shared.expect", &mut expect)?;
+        if shared != expect || shared.is_empty() {
+            let at = shared.iter().zip(&expect).position(|(a, b)| a != b);
+            return Err(format!(
+                "/work/shared is not what the guest wrote through its mapping: {} bytes, {} expected, first difference at {at:?}",
+                shared.len(),
+                expect.len()
+            ));
+        }
         let mut left = Vec::new();
         burrow::cat(&mut fs, "/work/persist.txt", &mut left)?;
         if left != "written by the guest\n".repeat(1000).as_bytes() {

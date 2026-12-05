@@ -210,8 +210,24 @@ that copies with a sleeping lock held, and does this itself; every other
 copy gets it from `uaccess`.
 
 A page the file ends before is `SIGBUS` to the program that touches it
-and `EFAULT` to a system call given it, as on Linux. Not done: a shared
-mapping that can be written (refused with `ENODEV`).
+and `EFAULT` to a system call given it, as on Linux; a file cut short
+takes the pages past its new end out of every mapping of it.
+
+**Writing through a shared mapping** is writing to the cache's frame, so
+the cache has to know which pages changed without being called. A page
+of a shared mapping is writable in the page table only between two
+events: the write fault, which gives the page a block on the disk if it
+has none (a full disk is `SIGBUS` there, since a store to memory cannot
+return an error), marks it dirty and only then lets the program write;
+and the write-back that takes it, which removes the right to write from
+every address space that maps the file before it clears the mark. What
+the program writes while the page travels to the disk faults, marks it
+again, and is written another time. A file knows the address spaces that
+map it; they are asked under the file's cache lock, which is taken
+before an address space's and never after. `msync` with `MS_SYNC` is
+`fsync` of each file mapped shared in the range.
+
+Not covered by the power-cut test, whose workload does not map files.
 
 **The program itself** is mapped the same way: each segment of the file
 on disk is a private mapping of it, so a program starts having read its
