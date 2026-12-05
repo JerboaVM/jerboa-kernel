@@ -137,8 +137,9 @@ yet: what follows is the part that exists.
   both architectures); with the segments read whole it does not start.
   Leaving out the zeros after a segment's last file bytes fails that test
   and `disk-hello`; leaving them out only for a page that is read before
-  it is written fails no test, and is a gap. The time to start was not
-  measured. Not run on Linux.
+  it is written fails `disk-zeros-after-data`, a program with no C
+  library that reads that page first, in a file the harness fills with
+  ones there. The time to start was not measured. Not run on Linux.
 - Boot from disk: without a program in memory, the kernel runs the file
   named by the first argument. Changes are committed every five seconds
   and when the VM stops in an orderly way.

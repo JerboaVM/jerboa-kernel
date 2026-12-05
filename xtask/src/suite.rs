@@ -453,6 +453,24 @@ const TESTS: &[Test] = &[
         reject: &["FAIL"],
         expect: &["files: ok"],
     },
+    // The page a program's data ends in, read before it is written:
+    // zeros after the data, though the file has ones there.
+    Test {
+        name: "disk-zeros-after-data",
+        program: "raw-bss",
+        append: "",
+        args: &[],
+        smp: 1,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: true,
+        exit: 0,
+        reject: &["FAIL"],
+        expect: &[
+            "ok: memory after the data, read first, is zeros",
+            "raw-bss: ok",
+        ],
+    },
     // A program of 70 MiB in a VM of 64, the least Spark gives: it runs
     // only if its pages are
     // read as it touches them.
@@ -609,7 +627,16 @@ fn root_image(image: &Path, name: &str, program: &Path) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(staging.join("bin")).map_err(io)?;
     std::fs::create_dir_all(staging.join("fixture")).map_err(io)?;
-    std::fs::copy(program, staging.join("bin").join(name)).map_err(io)?;
+    if name == "raw-bss" {
+        let mut bytes = std::fs::read(program).map_err(io)?;
+        fill_after_data(&mut bytes)?;
+        let to = staging.join("bin").join(name);
+        std::fs::write(&to, bytes).map_err(io)?;
+        let mode = std::fs::metadata(program).map_err(io)?.permissions();
+        std::fs::set_permissions(&to, mode).map_err(io)?;
+    } else {
+        std::fs::copy(program, staging.join("bin").join(name)).map_err(io)?;
+    }
     std::fs::write(staging.join("fixture/hello.txt"), "hello from the host\n").map_err(io)?;
     std::fs::write(
         staging.join("fixture/pattern.bin"),
@@ -631,6 +658,66 @@ fn root_image(image: &Path, name: &str, program: &Path) -> Result<(), String> {
     );
     let _ = std::fs::remove_dir_all(&staging);
     built.map(|_| ())
+}
+
+/// Fills with ones what follows a program's data in its file, up to the
+/// end of that page: the bytes a loader must not show the program where
+/// its zeroed memory begins. An error if the program has no such page,
+/// because the test that uses this would then prove nothing.
+fn fill_after_data(elf: &mut Vec<u8>) -> Result<(), String> {
+    const PAGE: u64 = 4096;
+    let word = |elf: &[u8], at: usize, len: usize| -> Option<u64> {
+        let mut raw = [0u8; 8];
+        raw[..len].copy_from_slice(elf.get(at..at + len)?);
+        Some(u64::from_le_bytes(raw))
+    };
+    let bad = || "raw-bss: not the ELF file this expects".to_string();
+    if elf.get(..5) != Some(b"\x7fELF\x02") {
+        return Err(bad());
+    }
+    let phoff = word(elf, 32, 8).ok_or_else(bad)? as usize;
+    let phentsize = word(elf, 54, 2).ok_or_else(bad)? as usize;
+    let phnum = word(elf, 56, 2).ok_or_else(bad)? as usize;
+    let mut loads = Vec::new();
+    for i in 0..phnum {
+        let at = phoff + i * phentsize;
+        if word(elf, at, 4).ok_or_else(bad)? != 1 {
+            continue;
+        }
+        let flags = word(elf, at + 4, 4).ok_or_else(bad)?;
+        let offset = word(elf, at + 8, 8).ok_or_else(bad)?;
+        let filesz = word(elf, at + 32, 8).ok_or_else(bad)?;
+        let memsz = word(elf, at + 40, 8).ok_or_else(bad)?;
+        loads.push((flags, offset, filesz, memsz));
+    }
+    let (_, offset, filesz, _) = *loads
+        .iter()
+        .find(|(flags, _, filesz, memsz)| flags & 2 != 0 && memsz > filesz && *filesz > 0)
+        .ok_or("raw-bss: no segment with data and zeroed memory after it")?;
+    let from = offset + filesz;
+    if from % PAGE == 0 {
+        return Err("raw-bss: its data ends at the end of a page".into());
+    }
+    let page_end = from.next_multiple_of(PAGE);
+    // Another segment's bytes may follow in the same page of the file:
+    // those stay, and are as good if they are not zeros themselves.
+    let to = loads
+        .iter()
+        .map(|(_, o, _, _)| *o)
+        .filter(|o| *o >= from && *o < page_end)
+        .min()
+        .unwrap_or(page_end);
+    if (elf.len() as u64) < page_end {
+        elf.resize(page_end as usize, 0);
+    }
+    elf[from as usize..to as usize].fill(0xff);
+    if elf[from as usize..page_end as usize]
+        .iter()
+        .all(|b| *b == 0)
+    {
+        return Err("raw-bss: nothing but zeros follows the data in its page".into());
+    }
+    Ok(())
 }
 
 /// Checks an image a guest has used: every structure consistent, and, for

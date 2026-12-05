@@ -78,6 +78,7 @@ pub enum Kind {
 /// The test programs of `user/`.
 pub const PROGRAMS: &[(&str, Kind)] = &[
     ("hello-raw", Kind::Raw),
+    ("raw-bss", Kind::Raw),
     ("hello-std", Kind::Musl),
     ("threads", Kind::Musl),
     ("signals", Kind::Musl),
