@@ -36,7 +36,9 @@ use alloc::vec::Vec;
 
 use crate::block::{BlockDevice, IoError};
 use format::*;
-use journal::{CommitPlan, journal_cost, read_block, ring_next, write_header, write_sorted};
+use journal::{
+    CommitPlan, DataRun, journal_cost, read_block, ring_next, write_header, write_sorted,
+};
 use space::Allocator;
 
 pub use format::{BLOCK, Inode, NAME_MAX, ROOT_INODE};
@@ -148,6 +150,12 @@ struct Freed {
 }
 
 /// A mounted file system.
+/// Bytes a file grew by, for the running transaction to carry.
+struct Tail {
+    ino: u32,
+    run: DataRun,
+}
+
 pub struct Fs {
     dev: Arc<dyn BlockDevice>,
     sb: Superblock,
@@ -158,6 +166,14 @@ pub struct Fs {
     failed: bool,
 
     cache: BTreeMap<u64, Buf>,
+    /// Where each block of the inode file is, by its position in the
+    /// file; 0 is not known yet. The inode file only grows and its blocks
+    /// never move, so an entry stays true. Every read of an inode would
+    /// otherwise walk the file's extent tree.
+    inode_map: Vec<u64>,
+    /// The root changed in the running transaction and its block does
+    /// not say so yet: it is written once, when the transaction closes.
+    root_stale: bool,
     clock: u64,
     cache_limit: usize,
     /// Blocks changed by the running transaction.
@@ -170,6 +186,13 @@ pub struct Fs {
     /// Whether the running transaction maps data written since the last
     /// flush.
     txn_data: bool,
+    /// Bytes the running transaction makes part of a file by growing it,
+    /// which it will carry itself instead of asking for that flush.
+    tails: Vec<Tail>,
+    /// What the last transaction written carries of that kind. A crash
+    /// puts these bytes back, so they are not written over in place
+    /// while this is the last transaction: see [`Fs::before_write`].
+    tail_last: Vec<DataRun>,
     txn_freed: Vec<Freed>,
     /// Files the running transaction shrank to a size inside a block, and
     /// those of the transaction being committed (see `Fs::settle`).
@@ -182,6 +205,11 @@ pub struct Fs {
     /// Committed blocks not yet written in place, with their contents as
     /// committed. Reads go here before the disk.
     pinned: BTreeMap<u64, Arc<[u8]>>,
+    /// On a read-only device, blocks of data as the journal's last
+    /// transaction leaves them: whoever reads a file's data looks here
+    /// first ([`Fs::patched`]). Empty on a device that can be written,
+    /// where mounting writes them in place.
+    patched: BTreeMap<u64, Arc<[u8]>>,
     /// A commit plan is out.
     committing: bool,
 
@@ -370,6 +398,17 @@ impl Fs {
         let replayed = journal::replay(&*dev, &sb)?;
         let mut pinned = replayed.blocks;
         let (mut tail, mut tail_seq) = (replayed.head, replayed.next_seq);
+        // Data the last transaction carries goes over what is in place.
+        let mut patched: BTreeMap<u64, Arc<[u8]>> = BTreeMap::new();
+        for run in &replayed.data {
+            let mut data = vec![0u8; BLOCK];
+            match patched.get(&run.block) {
+                Some(known) => data.copy_from_slice(known),
+                None => read_block(&*dev, run.block, &mut data)?,
+            }
+            data[run.at..run.at + run.bytes.len()].copy_from_slice(&run.bytes);
+            patched.insert(run.block, data.into());
+        }
         if read_only {
             // The journal stays as it is; its blocks are served from
             // memory.
@@ -379,8 +418,11 @@ impl Fs {
                 JournalHeader::decode(&sector, sb.journal_blocks).map_err(FsError::Corrupt)?;
             (tail, tail_seq) = (header.tail_block, header.tail_seq);
         } else if replayed.transactions > 0 {
-            let blocks: Vec<(u64, Arc<[u8]>)> =
-                pinned.iter().map(|(b, d)| (*b, d.clone())).collect();
+            let blocks: Vec<(u64, Arc<[u8]>)> = pinned
+                .iter()
+                .chain(patched.iter())
+                .map(|(b, d)| (*b, d.clone()))
+                .collect();
             write_sorted(&*dev, &blocks)?;
             dev.flush()?;
             write_header(
@@ -393,6 +435,7 @@ impl Fs {
             )?;
             dev.flush()?;
             pinned.clear();
+            patched.clear();
         }
 
         let mut block = vec![0u8; BLOCK];
@@ -410,16 +453,21 @@ impl Fs {
             read_only,
             failed: false,
             cache: BTreeMap::new(),
+            inode_map: Vec::new(),
+            root_stale: false,
             clock: 0,
             cache_limit: CACHE_LIMIT,
             txn: BTreeSet::new(),
             base: BTreeMap::new(),
             txn_data: false,
+            tails: Vec::new(),
+            tail_last: Vec::new(),
             txn_freed: Vec::new(),
             cut: BTreeSet::new(),
             cut_committing: BTreeSet::new(),
             held: 0,
             pinned,
+            patched,
             committing: false,
             next_seq: replayed.next_seq,
             tail,
@@ -708,6 +756,13 @@ impl Fs {
 
     /// Computes the checksums that changes left for later.
     fn seal_pending(&mut self) {
+        if self.root_stale {
+            self.root_stale = false;
+            if let Some(buf) = self.cache.get_mut(&ROOT_BLOCK) {
+                self.root.write(&mut buf.data);
+                buf.sum = Sum::Stale;
+            }
+        }
         for block in &self.txn {
             if let Some(buf) = self.cache.get_mut(block) {
                 if buf.sum == Sum::Stale {
@@ -726,9 +781,14 @@ impl Fs {
         }
     }
 
+    /// Puts the root block in the running transaction. An operation
+    /// changes the root several times (a count, the head of a list), so
+    /// the block itself is written by [`Fs::seal_pending`].
     fn store_root(&mut self) -> Result<(), FsError> {
-        let root = self.root.clone();
-        root.write(self.rewrite(ROOT_BLOCK)?);
+        if !self.root_stale {
+            self.rewrite(ROOT_BLOCK)?;
+            self.root_stale = true;
+        }
         Ok(())
     }
 
@@ -895,7 +955,25 @@ impl Fs {
         let key = journal::journal_key(&self.sb);
         let base = core::mem::take(&mut self.base);
         let mut journal = Vec::new();
-        let mini = match journal::encode_mini(&key, seq, &blocks, &base, now_ns) {
+        // With the flush before the journal the data is in place when
+        // the transaction is, and needs no copy.
+        let mut preflush = core::mem::take(&mut self.txn_data);
+        let mut tails: Vec<DataRun> = core::mem::take(&mut self.tails)
+            .into_iter()
+            .map(|tail| tail.run)
+            .collect();
+        if preflush {
+            tails.clear();
+        }
+        let mut record = journal::encode_mini(&key, seq, &blocks, &base, &tails, now_ns);
+        if record.is_none() && !tails.is_empty() {
+            // Too much for a sector: the data is flushed first instead.
+            preflush = true;
+            tails.clear();
+            record = journal::encode_mini(&key, seq, &blocks, &base, &tails, now_ns);
+        }
+        self.tail_last = tails;
+        let mini = match record {
             Some(record) => {
                 let sector = (self.sb.journal_start + self.head) * BLOCK_SECTORS
                     + u64::from(self.head_minis);
@@ -922,7 +1000,7 @@ impl Fs {
         let freed = core::mem::take(&mut self.txn_freed);
         Ok(Some(CommitPlan {
             seq,
-            preflush: core::mem::take(&mut self.txn_data),
+            preflush,
             journal,
             mini,
             blocks,
@@ -968,6 +1046,58 @@ impl Fs {
         Ok(())
     }
 
+    /// The contents of data block `block` if the journal's last
+    /// transaction changes them and the device is read-only, so that
+    /// they could not be written in place when mounting.
+    pub fn patched(&self, block: u64) -> Option<&[u8]> {
+        self.patched.get(&block).map(|data| &data[..])
+    }
+
+    /// Whether any block of data is in that state.
+    pub fn has_patched(&self) -> bool {
+        !self.patched.is_empty()
+    }
+
+    /// Whether a transaction carries, or the last one written carried,
+    /// bytes of data block `block`: whoever is about to write that block
+    /// in place says so first, with [`Fs::before_write`].
+    pub fn carries(&self, block: u64) -> bool {
+        self.tail_last.iter().any(|run| run.block == block)
+            || self.tails.iter().any(|tail| tail.run.block == block)
+    }
+
+    /// Makes sure a crash no longer puts back the data the last
+    /// transaction carries: writes another transaction after it, empty
+    /// if there is nothing to say. `Busy` while a commit is being
+    /// written.
+    pub fn retire_tails(&mut self) -> Result<(), FsError> {
+        if self.tail_last.is_empty() {
+            return Ok(());
+        }
+        if self.committing {
+            return Err(FsError::Busy);
+        }
+        // The transaction that follows carries none itself.
+        if !self.tails.is_empty() {
+            self.tails.clear();
+            self.txn_data = true;
+        }
+        if self.txn.is_empty() {
+            self.change(|fs| fs.store_root())?;
+        }
+        self.commit()
+    }
+
+    /// Stops the running transaction from carrying data of file `ino`:
+    /// the data is flushed before the transaction instead.
+    fn drop_tail(&mut self, ino: u32) {
+        let before = self.tails.len();
+        self.tails.retain(|tail| tail.ino != ino);
+        if self.tails.len() != before {
+            self.txn_data = true;
+        }
+    }
+
     /// Makes the running transaction durable.
     pub fn commit(&mut self) -> Result<(), FsError> {
         self.commit_at(0)
@@ -1004,6 +1134,33 @@ impl Fs {
         self.commit()
     }
 
+    /// As [`Fs::sync`], with writes of data still under way: `settle`
+    /// waits for them and is called before the flush that makes them
+    /// durable, or not at all if this fails before it gets there.
+    pub fn sync_with(
+        &mut self,
+        settle: &mut dyn FnMut() -> Result<(), IoError>,
+    ) -> Result<(), FsError> {
+        if self.read_only {
+            return Ok(());
+        }
+        if self.failed {
+            return Err(FsError::ReadOnly);
+        }
+        let result = match self.prepare_commit(0)? {
+            Some(plan) => {
+                let result = plan.run_with(&*self.dev, settle);
+                return self.complete_commit(plan, result);
+            }
+            None => settle().and_then(|()| self.dev.flush()),
+        };
+        if let Err(e) = result {
+            self.failed = true;
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
     /// Writes every committed block to its place and empties the journal.
     pub fn checkpoint(&mut self) -> Result<(), FsError> {
         self.writable()?;
@@ -1038,6 +1195,8 @@ impl Fs {
             return Err(e.into());
         }
         self.pinned.clear();
+        // The journal is empty: nothing in it is put back by a crash.
+        self.tail_last.clear();
         self.tail = self.head;
         self.tail_seq = self.next_seq;
         for (start, len) in core::mem::take(&mut self.limbo) {

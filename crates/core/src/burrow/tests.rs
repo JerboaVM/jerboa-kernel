@@ -542,19 +542,41 @@ impl Workload {
             .expect("only a cached workload has pages");
         let pending = self.pending.remove(&id).unwrap();
         self.fs.settle_cut(pending.ino).unwrap();
-        for (block, physical) in &pending.at {
-            let mut page = vec![0u8; BLOCK];
-            let from = *block as usize * BLOCK;
-            let upto = pending.shadow.len().min(from + BLOCK);
-            page[..upto - from].copy_from_slice(&pending.shadow[from..upto]);
-            dev.write(physical * BLOCK_SECTORS, &page).unwrap();
+        let pages: Vec<(u32, u64, Vec<u8>)> = pending
+            .at
+            .iter()
+            .map(|(block, physical)| {
+                let mut page = vec![0u8; BLOCK];
+                let from = *block as usize * BLOCK;
+                let upto = pending.shadow.len().min(from + BLOCK);
+                page[..upto - from].copy_from_slice(&pending.shadow[from..upto]);
+                (*block, *physical, page)
+            })
+            .collect();
+        self.fs
+            .before_write(
+                pending.ino,
+                pages
+                    .iter()
+                    .map(|(_, physical, page)| (*physical, &page[..])),
+            )
+            .unwrap();
+        for (_, physical, page) in &pages {
+            dev.write(physical * BLOCK_SECTORS, page).unwrap();
         }
+        // The block the file now ends in, if it was among those written.
+        let end = ((pending.shadow.len().max(1) - 1) / BLOCK) as u32;
+        let last = pages
+            .iter()
+            .find(|(block, _, _)| *block == end)
+            .map(|(_, _, page)| &page[..]);
         self.fs
             .written(
                 pending.ino,
                 &pending.runs,
                 pending.shadow.len() as u64,
                 self.now,
+                last,
             )
             .unwrap();
         self.model.contents.insert(id, pending.shadow);
@@ -647,11 +669,22 @@ fn room_freed_by_neighbours_in_a_directory_holds_a_longer_name() {
     }
     assert_eq!(fs.getattr(dir).unwrap().size, BLOCK as u64);
     // Of the first three the last to go has free records after it only;
-    // of the other three, before it only.
-    for i in [101, 102, 100, 200, 201, 202] {
+    // of the other three, before it only; of the last three, both.
+    for i in [101, 102, 100, 200, 201, 202, 30, 32, 31] {
         let gone = fs.unlink(dir, &name(i), false, 3).unwrap();
         fs.release(gone.ino).unwrap();
+        fs.check().unwrap();
     }
+    // A name that goes on its own leaves less room than the block already
+    // had, and the block is still known to have the larger.
+    let gone = fs.unlink(dir, &name(5), false, 3).unwrap();
+    fs.release(gone.ino).unwrap();
+    let third = [b'z'; 40];
+    fs.create(dir, &third, S_IFREG | 0o644, 0, 0, 0, 4).unwrap();
+    assert_eq!(fs.getattr(dir).unwrap().size, BLOCK as u64);
+    fs.create(dir, &name(5), S_IFREG | 0o644, 0, 0, 0, 4)
+        .unwrap();
+    fs.check().unwrap();
     let long = [b'x'; 40];
     assert_eq!(dirent_size(long.len()), 3 * dirent_size(8));
     let other = [b'y'; 40];
@@ -1229,7 +1262,7 @@ fn placed_blocks_cut_before_they_are_written_go_back() {
                 .unwrap();
         }
     }
-    fs.written(file, &runs, 5 * BLOCK as u64, 3).unwrap();
+    fs.written(file, &runs, 5 * BLOCK as u64, 3, None).unwrap();
     let located = fs.locate(file, 0, 100).unwrap();
     assert_eq!(located.iter().map(|r| r.len).sum::<u32>(), 5);
     // A hole in the middle is skipped, not the end of the answer.
@@ -1376,6 +1409,307 @@ fn what_sync_returned_survives_and_an_overwrite_is_old_or_new_by_sector() {
     )
     .unwrap_or_else(|failure| panic!("{}", report(&failure, &ops)));
     assert!(mixed > 0, "the bench did tear the overwrite");
+}
+
+/// What a cache does to one block of a file: says what it is about to
+/// write, writes it, and (unless only bytes the file already had change)
+/// records the new size.
+fn page_out(
+    fs: &mut Fs,
+    dev: &Arc<dyn BlockDevice>,
+    ino: u32,
+    contents: &[u8],
+    record: bool,
+    now: u64,
+) {
+    assert!(contents.len() <= BLOCK);
+    let mut page = vec![0u8; BLOCK];
+    page[..contents.len()].copy_from_slice(contents);
+    let runs = fs.place(ino, 0, 1, None).unwrap();
+    fs.before_write(ino, [(runs[0].physical, &page[..])].into_iter())
+        .unwrap();
+    dev.write(runs[0].physical * BLOCK_SECTORS, &page).unwrap();
+    if record {
+        let new: Vec<Run> = runs.iter().copied().filter(|run| run.new).collect();
+        fs.written(ino, &new, contents.len() as u64, now, Some(&page))
+            .unwrap();
+    } else {
+        fs.unplace(&runs.iter().copied().filter(|r| r.new).collect::<Vec<_>>());
+    }
+}
+
+/// An append made durable the way the kernel does it for one page: the
+/// file is told to grow first, and the page reaches the device while the
+/// journal is being written, before the flush.
+fn append_together(fs: &mut Fs, dev: &Arc<dyn BlockDevice>, ino: u32, contents: &[u8], now: u64) {
+    let mut page = vec![0u8; BLOCK];
+    page[..contents.len()].copy_from_slice(contents);
+    let runs = fs.place(ino, 0, 1, None).unwrap();
+    assert!(!runs[0].new);
+    fs.before_write(ino, [(runs[0].physical, &page[..])].into_iter())
+        .unwrap();
+    fs.written(ino, &[], contents.len() as u64, now, Some(&page))
+        .unwrap();
+    let mut wrote = 0;
+    fs.sync_with(&mut || {
+        wrote += 1;
+        dev.write(runs[0].physical * BLOCK_SECTORS, &page)
+    })
+    .unwrap();
+    assert_eq!(wrote, 1, "the data is waited for once");
+}
+
+fn flushes(ops: &[crate::block::crash::Op]) -> usize {
+    ops.iter()
+        .filter(|op| matches!(op, crate::block::crash::Op::Flush))
+        .count()
+}
+
+/// Appending to a file inside a block it has, and making that durable,
+/// is one write of data, one sector of journal and one flush: the
+/// transaction carries the bytes. A crash at any instant leaves the file
+/// as it was or grown with the bytes written. And the copy the journal
+/// keeps never comes back over bytes written later: neither when the
+/// overwrite was made durable without a transaction of its own, nor
+/// when it came before the transaction that carried them was written.
+#[test]
+fn an_append_made_durable_is_one_flush_and_its_copy_never_comes_back() {
+    for (early, together) in [(false, false), (true, false), (false, true)] {
+        let formatted = MemDisk::new(256 * BLOCK_SECTORS);
+        Fs::format(&formatted, &FormatOptions::default()).unwrap();
+        let recorder = Arc::new(Recorder::from_bytes(formatted.bytes()));
+        let dev: Arc<dyn BlockDevice> = recorder.clone();
+        let mut fs = Fs::mount(dev.clone()).unwrap();
+        let file = fs
+            .create(ROOT_INODE, b"log", S_IFREG | 0o600, 0, 0, 0, 1)
+            .unwrap();
+        let first: Vec<u8> = (0..100u8).collect();
+        page_out(&mut fs, &dev, file, &first, true, 2);
+        fs.sync().unwrap();
+        recorder.mark(1);
+
+        // The append.
+        let mut second = first.clone();
+        second.extend((0..128u8).map(|i| 0x80 | i));
+        let before = recorder.ops().len();
+        // Bytes of the append written over: after it was made durable,
+        // or (`early`) while its transaction is still to be written.
+        let mut third = second.clone();
+        third[150..170].fill(0x33);
+        if together {
+            // The journal first and the data after, as it may happen
+            // when they travel together.
+            append_together(&mut fs, &dev, file, &second, 3);
+        } else {
+            page_out(&mut fs, &dev, file, &second, true, 3);
+            if early {
+                page_out(&mut fs, &dev, file, &third, false, 4);
+            }
+            fs.sync().unwrap();
+        }
+        let ops = recorder.ops();
+        if !early {
+            assert_eq!(flushes(&ops[before..]), 1, "{:?}", &ops[before..]);
+            assert_eq!(
+                matches!(ops[before], crate::block::crash::Op::Write { ref data, .. } if data.len() == 512),
+                together,
+                "the journal goes first only when they travel together"
+            );
+            let journal: Vec<usize> = journal_writes(&fs, &ops[before..])
+                .iter()
+                .map(|(_, len)| *len)
+                .collect();
+            assert_eq!(journal, [512], "one sector of journal");
+        }
+        recorder.mark(2);
+        if !early {
+            // As `fdatasync` does it: the data and a flush.
+            page_out(&mut fs, &dev, file, &third, false, 4);
+            dev.flush().unwrap();
+        }
+        recorder.mark(3);
+        // More appends: each carried by its own transaction.
+        let mut fourth = third.clone();
+        fourth.extend([0x44; 60]);
+        page_out(&mut fs, &dev, file, &fourth, true, 5);
+        fs.sync().unwrap();
+        recorder.mark(4);
+        let mut fifth = fourth.clone();
+        fifth.extend([0x55; 300]);
+        if together {
+            append_together(&mut fs, &dev, file, &fifth, 6);
+        } else {
+            page_out(&mut fs, &dev, file, &fifth, true, 6);
+            fs.sync().unwrap();
+        }
+        recorder.mark(5);
+
+        // With the journal empty nothing can come back, and writing over
+        // the last append costs the write alone.
+        fs.checkpoint().unwrap();
+        let mut sixth = fifth.clone();
+        // Inside one sector, which is whole or not there after a crash.
+        sixth[520..540].fill(0x66);
+        let before = recorder.ops().len();
+        page_out(&mut fs, &dev, file, &sixth, false, 7);
+        assert_eq!(recorder.ops().len(), before + 1);
+        dev.flush().unwrap();
+        recorder.mark(6);
+        // Nor does it come back from under a transaction of the other
+        // kind, written whole.
+        let mut seventh = sixth.clone();
+        seventh.extend([0x77; 100]);
+        page_out(&mut fs, &dev, file, &seventh, true, 8);
+        fs.sync().unwrap();
+        recorder.mark(7);
+        for i in 0..40 {
+            fs.create(
+                ROOT_INODE,
+                format!("f{i}").as_bytes(),
+                S_IFREG | 0o644,
+                0,
+                0,
+                0,
+                9,
+            )
+            .unwrap();
+        }
+        let before = recorder.ops().len();
+        fs.sync().unwrap();
+        assert!(
+            journal_writes(&fs, &recorder.ops()[before..])
+                .iter()
+                .all(|(_, len)| *len >= BLOCK),
+            "a transaction written whole"
+        );
+        recorder.mark(8);
+        let mut ninth = seventh.clone();
+        ninth[600..650].fill(0x99);
+        page_out(&mut fs, &dev, file, &ninth, false, 10);
+        dev.flush().unwrap();
+        recorder.mark(9);
+
+        let ops = recorder.ops();
+        explore(
+            recorder.base(),
+            &ops,
+            &Policy {
+                torn: 8,
+                ..Policy::default()
+            },
+            |crash, disk| {
+                let mut fs = Fs::mount(Arc::new(disk)).map_err(|e| format!("mount: {e:?}"))?;
+                fs.check().map_err(|e| format!("check: {e:?}"))?;
+                let Some((ino, _)) = fs
+                    .lookup(ROOT_INODE, b"log")
+                    .map_err(|e| format!("{e:?}"))?
+                else {
+                    return if crash.marks.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(String::from("the file is gone"))
+                    };
+                };
+                let mut data = vec![0u8; BLOCK];
+                let n = fs.read(ino, 0, &mut data).map_err(|e| format!("{e:?}"))?;
+                let found = &data[..n];
+                // The states the file went through, and the ones a crash
+                // may leave given what had been promised.
+                let states: [&[u8]; 10] = [
+                    &[], &first, &second, &third, &fourth, &fifth, &sixth, &seventh, &seventh,
+                    &ninth,
+                ];
+                let promised = crash.marks.last().copied().unwrap_or(0) as usize;
+                // With `early` the file never held the second state on
+                // its own once the third was written.
+                let from = match promised {
+                    2 if early => 3,
+                    p => p,
+                };
+                let upto = (promised + 1).min(9);
+                if (from..=upto).any(|i| states[i] == found)
+                    || (early && promised == 1 && found == &third[..])
+                {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "after mark {promised} the file holds {n} bytes that are none of its states {from} to {upto}"
+                    ))
+                }
+            },
+        )
+        .unwrap_or_else(|failure| {
+            panic!("early {early}, together {together}: {}", report(&failure, &ops))
+        });
+    }
+}
+
+/// An append too long for the transaction to carry is on the device,
+/// and flushed, before the transaction that grows the file is written,
+/// also when the caller sends the two together.
+#[test]
+fn an_append_too_long_to_carry_is_flushed_before_its_transaction() {
+    let formatted = MemDisk::new(256 * BLOCK_SECTORS);
+    Fs::format(&formatted, &FormatOptions::default()).unwrap();
+    let recorder = Arc::new(Recorder::from_bytes(formatted.bytes()));
+    let dev: Arc<dyn BlockDevice> = recorder.clone();
+    let mut fs = Fs::mount(dev.clone()).unwrap();
+    let file = fs
+        .create(ROOT_INODE, b"log", S_IFREG | 0o600, 0, 0, 0, 1)
+        .unwrap();
+    let first: Vec<u8> = (0..100u8).collect();
+    page_out(&mut fs, &dev, file, &first, true, 2);
+    fs.sync().unwrap();
+    recorder.mark(1);
+    let mut second = first.clone();
+    second.extend([0xaa; 500]);
+    let before = recorder.ops().len();
+    append_together(&mut fs, &dev, file, &second, 3);
+    recorder.mark(2);
+    let ops = recorder.ops();
+    use crate::block::crash::Op;
+    assert!(
+        matches!(&ops[before..before + 2], [Op::Write { data, .. }, Op::Flush] if data.len() == BLOCK),
+        "{:?}",
+        &ops[before..]
+    );
+    assert_eq!(flushes(&ops[before..]), 2);
+    explore(
+        recorder.base(),
+        &ops,
+        &Policy {
+            torn: 8,
+            ..Policy::default()
+        },
+        |crash, disk| {
+            let mut fs = Fs::mount(Arc::new(disk)).map_err(|e| format!("mount: {e:?}"))?;
+            fs.check().map_err(|e| format!("check: {e:?}"))?;
+            let Some((ino, _)) = fs
+                .lookup(ROOT_INODE, b"log")
+                .map_err(|e| format!("{e:?}"))?
+            else {
+                return if crash.marks.is_empty() {
+                    Ok(())
+                } else {
+                    Err(String::from("the file is gone"))
+                };
+            };
+            let mut data = vec![0u8; BLOCK];
+            let n = fs.read(ino, 0, &mut data).map_err(|e| format!("{e:?}"))?;
+            let found = &data[..n];
+            let allowed: &[&[u8]] = match crash.marks.last() {
+                None => &[&[], &first],
+                Some(1) => &[&first, &second],
+                _ => &[&second],
+            };
+            if allowed.contains(&found) {
+                Ok(())
+            } else {
+                Err(format!("{n} bytes that the file never held"))
+            }
+        },
+    )
+    .unwrap_or_else(|failure| panic!("{}", report(&failure, &ops)));
 }
 
 #[test]
@@ -1621,6 +1955,57 @@ fn a_read_only_device_mounts_with_its_journal_unplayed() {
     fs.check().unwrap();
     fs.unmount().unwrap();
     assert_eq!(frozen.bytes(), image, "not a byte was written");
+}
+
+/// The journal's last transaction carries bytes of a file that never
+/// reached their place, and the device cannot be written: the file reads
+/// with those bytes all the same, from whoever reads it through the file
+/// system and from whoever reads the device and asks which blocks the
+/// journal changes.
+#[test]
+fn a_read_only_device_reads_the_data_its_journal_carries() {
+    let formatted = MemDisk::new(256 * BLOCK_SECTORS);
+    Fs::format(&formatted, &FormatOptions::default()).unwrap();
+    let recorder = Arc::new(Recorder::from_bytes(formatted.bytes()));
+    let dev: Arc<dyn BlockDevice> = recorder.clone();
+    let mut fs = Fs::mount(dev.clone()).unwrap();
+    let file = fs
+        .create(ROOT_INODE, b"log", S_IFREG | 0o600, 0, 0, 0, 1)
+        .unwrap();
+    let first: Vec<u8> = (0..100u8).collect();
+    page_out(&mut fs, &dev, file, &first, true, 2);
+    fs.sync().unwrap();
+    let mut second = first.clone();
+    second.extend([0xbb; 90]);
+    // The journal is written and the machine stops before the page is.
+    let mut page = vec![0u8; BLOCK];
+    page[..second.len()].copy_from_slice(&second);
+    let physical = fs.place(file, 0, 1, None).unwrap()[0].physical;
+    fs.written(file, &[], second.len() as u64, 3, Some(&page))
+        .unwrap();
+    let mut image = None;
+    fs.sync_with(&mut || {
+        image = Some(recorder.current().bytes());
+        Ok(())
+    })
+    .unwrap();
+    let frozen = Arc::new(MemDisk::from_bytes(image.unwrap()).into_read_only());
+    let mut fs = Fs::mount(frozen.clone()).unwrap();
+    assert!(fs.is_read_only() && fs.has_patched());
+    let mut back = vec![0u8; BLOCK];
+    let n = fs.read(file, 0, &mut back).unwrap();
+    assert_eq!(&back[..n], &second[..]);
+    assert_eq!(&fs.patched(physical).unwrap()[..second.len()], &second[..]);
+    assert!(fs.patched(physical + 1).is_none());
+    // The same disk, writable: mounting puts the bytes in their place.
+    let thawed: Arc<dyn BlockDevice> = Arc::new(MemDisk::from_bytes(frozen.bytes()));
+    let mut fs = Fs::mount(thawed.clone()).unwrap();
+    assert!(!fs.has_patched());
+    let mut raw = vec![0u8; BLOCK];
+    thawed.read(physical * BLOCK_SECTORS, &mut raw).unwrap();
+    assert_eq!(&raw[..second.len()], &second[..]);
+    let n = fs.read(file, 0, &mut back).unwrap();
+    assert_eq!(&back[..n], &second[..]);
 }
 
 #[test]
@@ -2266,7 +2651,7 @@ fn a_small_transaction_that_is_damaged_or_foreign_is_ignored() {
         new[at..at + 4].fill(0xee);
         let blocks = [(target, Arc::from(new))];
         let base = BTreeMap::from([(target, Some(old))]);
-        super::journal::encode_mini(&key, seq, &blocks, &base, 0).unwrap()
+        super::journal::encode_mini(&key, seq, &blocks, &base, &[], 0).unwrap()
     };
     let try_with = |sector: [u8; 512]| {
         let mut bad = image.clone();
@@ -2326,6 +2711,7 @@ fn a_small_transaction_that_is_damaged_or_foreign_is_ignored() {
         seq,
         &[(target, Arc::from(new))],
         &BTreeMap::from([(target, Some(old))]),
+        &[],
         0,
     )
     .unwrap();

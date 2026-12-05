@@ -20,6 +20,7 @@ use jk_core::abi::errno::Errno;
 use jk_core::abi::stat::{S_IFDIR, S_IFLNK, S_IFREG, Stat};
 use jk_core::burrow::format::Inode;
 use jk_core::burrow::{Fs, FsError, SetAttr};
+use jk_hal::addr::PhysAddr;
 use jk_hal::sync::{Once, SpinLock};
 
 use super::File;
@@ -71,6 +72,9 @@ pub struct Volume {
     /// Files that lost their last name with nobody using them, whose
     /// pages and blocks wait to be let go.
     doomed: SpinLock<Vec<Arc<Shared>>>,
+    /// The disk is read-only and its journal changes blocks of data:
+    /// see [`Volume::overlay`].
+    patched: bool,
     /// What `stat` reports as the device.
     pub dev: u64,
 }
@@ -155,6 +159,7 @@ impl Volume {
     pub fn mount(disk: Arc<Disk>, id: u64) -> Result<Arc<Volume>, FsError> {
         let fs = Fs::mount(disk.clone())?;
         Ok(Arc::new(Volume {
+            patched: fs.has_patched(),
             fs: Mutex::new(fs),
             disk,
             nodes: SpinLock::new(BTreeMap::new()),
@@ -167,6 +172,21 @@ impl Volume {
         Locked {
             vol: self,
             fs: Held(Some(self.fs.lock())),
+        }
+    }
+
+    /// Puts over pages just read what the journal says they hold. Only
+    /// a read-only disk needs it: on any other, mounting wrote the
+    /// journal's blocks in their places.
+    pub(super) fn overlay(&self, pages: &[(u64, PhysAddr)]) {
+        if !self.patched {
+            return;
+        }
+        let fs = self.fs.lock();
+        for (block, frame) in pages {
+            if let Some(data) = fs.patched(*block) {
+                jk_hal::frame::write(*frame, 0, data);
+            }
         }
     }
 
@@ -482,10 +502,12 @@ impl Node {
         let flushed = if self.kind == S_IFREG {
             cache::flush(&self.vol, &self.shared, data_only)
         } else {
-            Ok(())
+            Ok(false)
         };
-        self.vol.fs.lock().sync().map_err(errno)?;
-        flushed
+        if flushed != Ok(true) {
+            self.vol.fs.lock().sync().map_err(errno)?;
+        }
+        flushed.map(|_| ())
     }
 
     /// Whether the file is the program that runs.

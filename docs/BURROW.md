@@ -63,6 +63,21 @@ several blocks.
   after the device has been flushed. So a transaction found after a crash
   never points at data that was lost. A transaction that carries neither
   (an overwrite plus a time stamp) needs one flush, not two.
+- **A short append travels in its transaction.** A file that grows inside
+  a block it already has, by few enough bytes to fit the sector of a small
+  transaction, is the append of a record to a log. Its transaction carries
+  those bytes as well as the new size, so nothing has to be flushed before
+  it: the page and the sector of journal are sent together and one flush
+  covers both. After a crash, mounting puts the bytes of the journal's
+  last transaction where they go. Only the last: a transaction is written
+  once the one before is durable, and the flush that made it so covered
+  its data too. So that the copy never comes back over newer bytes, a
+  block is not written in place with other bytes where the last
+  transaction carries some until another transaction has been made
+  durable after it, an empty one if need be (`Fs::before_write`). That
+  costs a program that appends a record and then writes over that very
+  record, with nothing in between, the flush the append saved; a program
+  that only appends, or writes over anything else, pays nothing.
 - **Freed blocks wait.** A block freed by a transaction is not handed out
   again until that transaction is durable; a freed metadata block waits
   until the journal no longer holds a copy of it, because replaying an old
@@ -158,8 +173,10 @@ byte 16. Depth 0 is a leaf. Trees are at most six levels deep.
 A directory is a file of whole blocks. A block is `BDIR`, CRC, and records
 that fill it: inode (`u32`, 0 = free space), record size (`u16`, multiple
 of 8), name length (`u8`), type (`u8`, the `DT_*` value), name. `.` and
-`..` are not stored. The kernel keeps the names of a directory it has
-searched in memory, so lookups do not scan.
+`..` are not stored. Free space is zeros after its record's size: a name
+that was removed does not stay on the disk, and the check refuses a block
+where one does. The kernel keeps the names of a directory it has searched
+in memory, with the room each block has, so lookups do not scan.
 
 ### Journal
 
@@ -180,7 +197,10 @@ in use (`u16` at 6), the sequence number, the time, the SipHash-2-4 of the
 bytes in use at 24 (computed with the field as zero, same key); then per
 run the block (`u64`), the offset in it and the length (`u16` each); then
 the bytes of every run, in order. A run replaces those bytes of the block
-as the transactions before left it. A block whose earlier contents are not
+as the transactions before left it. A run with bit 15 of its offset set
+holds data of a file instead: bytes the transaction adds to the file, to
+be put in that block of data, which is never one below the first data
+block, and only if no transaction follows this one. A block whose earlier contents are not
 in the journal or in its place, such as one just allocated, cannot be
 written this way, and its transaction is written whole.
 

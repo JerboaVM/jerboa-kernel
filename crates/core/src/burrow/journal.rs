@@ -157,13 +157,21 @@ pub fn encode_mini(
     seq: u64,
     blocks: &[(u64, Arc<[u8]>)],
     base: &BTreeMap<u64, Option<Arc<[u8]>>>,
+    tails: &[DataRun],
     time_ns: u64,
 ) -> Option<[u8; MINI_LEN]> {
     if blocks.len() > MINI_BLOCKS {
         return None;
     }
     let mut runs: Vec<(u64, usize, usize)> = Vec::new();
-    let mut need = MINI_HEAD;
+    let mut need = MINI_HEAD
+        + tails
+            .iter()
+            .map(|t| MINI_RANGE + t.bytes.len())
+            .sum::<usize>();
+    if need > MINI_LEN {
+        return None;
+    }
     for (block, new) in blocks {
         let old = base.get(block)?.as_ref()?;
         let mut at = 0;
@@ -196,11 +204,11 @@ pub fn encode_mini(
     }
     let mut out = [0u8; MINI_LEN];
     put_u32(&mut out, 0, MINI_MAGIC);
-    put_u16(&mut out, 4, runs.len() as u16);
+    put_u16(&mut out, 4, (runs.len() + tails.len()) as u16);
     put_u16(&mut out, 6, need as u16);
     put_u64(&mut out, 8, seq);
     put_u64(&mut out, 16, time_ns);
-    let mut data = MINI_HEAD + runs.len() * MINI_RANGE;
+    let mut data = MINI_HEAD + (runs.len() + tails.len()) * MINI_RANGE;
     for (n, (block, at, len)) in runs.iter().enumerate() {
         let head = MINI_HEAD + n * MINI_RANGE;
         put_u64(&mut out, head, *block);
@@ -214,11 +222,36 @@ pub fn encode_mini(
         out[data..data + len].copy_from_slice(&new[*at..at + len]);
         data += len;
     }
+    for (n, tail) in tails.iter().enumerate() {
+        let head = MINI_HEAD + (runs.len() + n) * MINI_RANGE;
+        put_u64(&mut out, head, tail.block);
+        put_u16(&mut out, head + 8, tail.at as u16 | MINI_DATA);
+        put_u16(&mut out, head + 10, tail.bytes.len() as u16);
+        out[data..data + tail.bytes.len()].copy_from_slice(&tail.bytes);
+        data += tail.bytes.len();
+    }
     let mut hash = SipHash::new(key);
     hash.write(&out[..need]);
     put_u64(&mut out, 24, hash.finish());
     Some(out)
 }
+
+/// Bytes of a file's data that a one-sector transaction carries: the
+/// ones the transaction makes part of the file by growing it, inside a
+/// block the file already had. They are written in place as well; the
+/// copy here is what lets the transaction be written without the device
+/// being flushed first (see `Fs::written`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataRun {
+    /// The device block.
+    pub block: u64,
+    /// Where in the block the bytes go.
+    pub at: usize,
+    pub bytes: Vec<u8>,
+}
+
+/// Set in the offset of a run that holds data of a file.
+const MINI_DATA: u16 = 0x8000;
 
 /// The runs of the one-sector transaction in `sector`, as `(block,
 /// offset, bytes)`, if it is one, is whole and has sequence number `seq`.
@@ -226,7 +259,7 @@ fn decode_mini<'a>(
     sb: &Superblock,
     sector: &'a [u8],
     seq: u64,
-) -> Option<Vec<(u64, usize, &'a [u8])>> {
+) -> Option<Vec<(u64, usize, &'a [u8], bool)>> {
     if get_u32(sector, 0) != MINI_MAGIC || get_u64(sector, 8) != seq {
         return None;
     }
@@ -251,19 +284,22 @@ fn decode_mini<'a>(
     for n in 0..count {
         let head = MINI_HEAD + n * MINI_RANGE;
         let block = get_u64(sector, head);
-        let at = get_u16(sector, head + 8) as usize;
+        let is_data = get_u16(sector, head + 8) & MINI_DATA != 0;
+        let at = (get_u16(sector, head + 8) & !MINI_DATA) as usize;
         let len = get_u16(sector, head + 10) as usize;
         // As for a whole block: never the superblock or the journal, and
-        // never outside the block or the record.
+        // never outside the block or the record. Data is never where the
+        // file system keeps its own blocks from the start.
         if block < ROOT_BLOCK
             || block >= sb.blocks
             || (sb.journal_start..sb.data_start()).contains(&block)
+            || (is_data && block < sb.data_start())
             || at + len > BLOCK
             || data + len > used
         {
             return None;
         }
-        runs.push((block, at, &sector[data..data + len]));
+        runs.push((block, at, &sector[data..data + len], is_data));
         data += len;
     }
     Some(runs)
@@ -271,13 +307,15 @@ fn decode_mini<'a>(
 
 /// Applies the one-sector transactions of the ring block at `pos`, the
 /// first of which must have sequence number `seq`, to `blocks`. Returns
-/// how many there were.
+/// how many there were. `data` is left with the data the last of them
+/// carries.
 fn read_minis(
     dev: &dyn BlockDevice,
     sb: &Superblock,
     pos: u64,
     seq: u64,
     blocks: &mut BTreeMap<u64, Arc<[u8]>>,
+    data: &mut Vec<DataRun>,
 ) -> Result<u64, FsError> {
     let mut ring_block = vec![0u8; BLOCK];
     read_block(dev, sb.journal_start + pos, &mut ring_block)?;
@@ -286,7 +324,16 @@ fn read_minis(
         let Some(runs) = decode_mini(sb, sector, seq + found) else {
             break;
         };
-        for (block, at, bytes) in runs {
+        data.clear();
+        for (block, at, bytes, is_data) in runs {
+            if is_data {
+                data.push(DataRun {
+                    block,
+                    at,
+                    bytes: bytes.to_vec(),
+                });
+                continue;
+            }
             // The bytes go over the block as the transactions before
             // this one left it.
             let mut data = vec![0u8; BLOCK];
@@ -312,6 +359,13 @@ pub struct Replay {
     pub next_seq: u64,
     /// Where the next transaction goes.
     pub head: u64,
+    /// Data of files that the last transaction carries. Only the last:
+    /// a transaction is written once the one before is durable together
+    /// with the data it carries, which was written in place before the
+    /// flush that made it so. The copies in older transactions are of
+    /// bytes that are in place already and may have been written over
+    /// since.
+    pub data: Vec<DataRun>,
 }
 
 /// Reads the transaction that starts at ring position `pos` if it is whole
@@ -382,11 +436,19 @@ pub fn replay(dev: &dyn BlockDevice, sb: &Superblock) -> Result<Replay, FsError>
         transactions: 0,
         next_seq: header.tail_seq,
         head: header.tail_block,
+        data: Vec::new(),
     };
     // A block of the ring holds at most eight transactions, which bounds
     // the walk whatever the journal contains.
     while out.transactions < sb.journal_blocks * u64::from(MINI_PER_BLOCK) {
-        let minis = read_minis(dev, sb, out.head, out.next_seq, &mut out.blocks)?;
+        let minis = read_minis(
+            dev,
+            sb,
+            out.head,
+            out.next_seq,
+            &mut out.blocks,
+            &mut out.data,
+        )?;
         if minis > 0 {
             // Whatever follows starts at the next block: a block is not
             // returned to once a transaction was written elsewhere.
@@ -400,6 +462,7 @@ pub fn replay(dev: &dyn BlockDevice, sb: &Superblock) -> Result<Replay, FsError>
                 for (target, data) in blocks {
                     out.blocks.insert(target, data);
                 }
+                out.data.clear();
                 out.transactions += 1;
                 out.next_seq += 1;
                 out.head = end;
@@ -467,7 +530,21 @@ impl CommitPlan {
     /// never points at data that was lost. Then the journal and a second
     /// flush. Only after that are freed blocks discarded.
     pub fn run(&self, dev: &dyn BlockDevice) -> Result<(), IoError> {
+        self.run_with(dev, &mut || Ok(()))
+    }
+
+    /// As [`CommitPlan::run`], for a caller with writes of data under
+    /// way that the transaction is about: `settle` waits for them. It is
+    /// called once, before the flush that must cover them: the first if
+    /// the data has to be there before the journal says so, and
+    /// otherwise the only one, with the journal written meanwhile.
+    pub fn run_with(
+        &self,
+        dev: &dyn BlockDevice,
+        settle: &mut dyn FnMut() -> Result<(), IoError>,
+    ) -> Result<(), IoError> {
         if self.preflush {
+            settle()?;
             dev.flush()?;
         }
         if let Some((sector, record)) = &self.mini {
@@ -485,6 +562,9 @@ impl CommitPlan {
             .map_or(absolute.len(), |i| i + 1);
         write_sorted(dev, &absolute[..wrap])?;
         write_sorted(dev, &absolute[wrap..])?;
+        if !self.preflush {
+            settle()?;
+        }
         dev.flush()?;
         if dev.can_discard() {
             for (start, len) in &self.freed_data {

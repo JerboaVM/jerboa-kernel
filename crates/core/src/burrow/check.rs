@@ -203,6 +203,11 @@ impl Fs {
                     let block = self.data(e.ptr + i)?.to_vec();
                     for record in dir_records(&block).map_err(FsError::Corrupt)? {
                         if record.ino == 0 {
+                            // A removed name does not stay on the disk.
+                            let space = &block[record.offset + 6..record.offset + record.size];
+                            if space.iter().any(|b| *b != 0) {
+                                return bad("free space in a directory is not empty");
+                            }
                             continue;
                         }
                         if !seen.insert(record.name.to_vec()) {

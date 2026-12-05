@@ -11,9 +11,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::format::*;
-use super::journal::{read_block, write_blocks};
+use super::journal::{DataRun, read_block, write_blocks};
 use super::tree::Mapping;
-use super::{Fs, FsError, HEADROOM};
+use super::{Fs, FsError, HEADROOM, Tail};
 
 /// Where a name is in its directory.
 #[derive(Debug, Clone, Copy)]
@@ -92,6 +92,9 @@ fn check_name(name: &[u8]) -> Result<(), FsError> {
 /// The largest file in bytes.
 pub const FILE_MAX: u64 = (FILE_BLOCKS_MAX + 1) * BLOCK as u64;
 
+/// Blocks of the inode file whose place is remembered (512 KiB of memory).
+const INODE_MAP_MAX: usize = 1 << 16;
+
 impl Fs {
     // ----- Inodes -----
 
@@ -103,11 +106,26 @@ impl Fs {
         if ino < ROOT_INODE || ino >= self.root.inodes {
             return Err(FsError::NotFound);
         }
-        let root = self.inode_file_root()?;
-        match self.tree_lookup(&root, INODE_FILE, ino / INODES_PER_BLOCK)? {
-            Mapping::Mapped { physical, .. } => Ok(physical),
-            Mapping::Hole { .. } => Err(FsError::Corrupt("the inode file has a hole")),
+        let index = (ino / INODES_PER_BLOCK) as usize;
+        if let Some(&physical) = self.inode_map.get(index) {
+            if physical != 0 {
+                return Ok(physical);
+            }
         }
+        let root = self.inode_file_root()?;
+        let physical = match self.tree_lookup(&root, INODE_FILE, ino / INODES_PER_BLOCK)? {
+            Mapping::Mapped { physical, .. } => physical,
+            Mapping::Hole { .. } => return Err(FsError::Corrupt("the inode file has a hole")),
+        };
+        // The number of inodes comes from the disk: what is remembered is
+        // bounded whatever it says, and the rest is looked up each time.
+        if index < INODE_MAP_MAX {
+            if self.inode_map.len() <= index {
+                self.inode_map.resize(index + 1, 0);
+            }
+            self.inode_map[index] = physical;
+        }
+        Ok(physical)
     }
 
     fn iget_raw(&mut self, ino: u32) -> Result<Inode, FsError> {
@@ -477,7 +495,9 @@ impl Fs {
         ))?;
         put_dir_record(data, offset, need, ino, kind, name);
         if size > need {
-            put_dir_record(data, offset + need, size - need, 0, 0, b"");
+            // What is left was free space already: zeros after a header.
+            put_dir_record(data, offset + need, 8, 0, 0, b"");
+            put_dir_size(data, offset + need, size - need);
         }
         let room = room.max(size - need) as u16;
         let index = self.dirs.get_mut(&dir).expect("the index was just built");
@@ -500,44 +520,54 @@ impl Fs {
         let slot = self.find(dir, &inode, name)?.ok_or(FsError::NotFound)?;
         let physical = self.dir_block(dir, &inode, slot.block)?;
         let data = self.sealed_modify(physical, DIR_MAGIC, DIR_SUM)?;
-        // One walk frees the record, joins it to the free records next to
-        // it so that the space can hold a longer name, and finds how much
-        // room the block has afterwards.
+        // The walk goes as far as the record after the one removed: it
+        // frees the record and joins it to the free records on either
+        // side, so that the space can hold a longer name. The room the
+        // rest of the block has is already known.
         let target = slot.offset as usize;
         // The free record that ends where the walk is, if there is one.
         let mut before: Option<(usize, usize)> = None;
         let mut gone: Option<(usize, usize)> = None;
-        let mut room = 0;
+        // The free record that starts where the one removed ends.
+        let mut after: Option<usize> = None;
+        let mut removed = 0;
         let mut at = DIR_HEADER;
         while at < BLOCK {
             let (size, owner) = dir_span(data, at).map_err(FsError::Corrupt)?;
+            if let Some((start, held)) = gone {
+                if owner == 0 {
+                    gone = Some((start, held + size));
+                    after = Some(at);
+                }
+                break;
+            }
             if at == target {
                 if owner != slot.ino {
                     break;
                 }
                 let (start, held) = before.take().unwrap_or((at, 0));
                 gone = Some((start, held + size));
+                removed = size;
             } else if owner != 0 {
-                if let Some((_, free)) = before.take() {
-                    room = room.max(free);
-                }
-            } else if let Some((start, held)) = gone.filter(|(start, held)| start + held == at) {
-                gone = Some((start, held + size));
+                before = None;
             } else {
-                if let Some((_, free)) = before {
-                    room = room.max(free);
-                }
                 before = Some((at, size));
             }
             at += size;
         }
-        if let Some((_, free)) = before {
-            room = room.max(free);
-        }
         let (start, size) =
             gone.ok_or(FsError::Corrupt("a directory entry is not where it was"))?;
-        put_dir_record(data, start, size, 0, 0, b"");
-        let room = room.max(size) as u16;
+        // Free space is zeros after its header, and the records joined
+        // here already were: only what the name held and the header that
+        // is no longer one are cleared.
+        data[target..target + removed].fill(0);
+        if let Some(after) = after {
+            data[after..after + 8].fill(0);
+        }
+        put_dir_record(data, start, 8, 0, 0, b"");
+        put_dir_size(data, start, size);
+        let index = self.dirs.get_mut(&dir).expect("the index was just used");
+        let room = index.room[slot.block as usize].max(size as u16);
         let index = self.dirs.get_mut(&dir).expect("the index was just used");
         index.room[slot.block as usize] = room;
         index.names.remove(name);
@@ -1131,12 +1161,19 @@ impl Fs {
     /// block that the file has, the caller has written that whole block,
     /// with zeros (or data) after the old end, and had called
     /// [`Fs::settle_cut`] before writing it.
+    ///
+    /// `last` is the block that holds the file's last byte at the new
+    /// size, as it was written. With it, a file that grows inside a block
+    /// it already had costs one flush of the device and not two: the
+    /// transaction carries the bytes the file grew by, so it does not
+    /// matter whether they reached their place before a crash.
     pub fn written(
         &mut self,
         ino: u32,
         runs: &[Run],
         size: u64,
         now_ns: u64,
+        last: Option<&[u8]>,
     ) -> Result<(), FsError> {
         let new = runs.iter().filter(|run| run.new).count() as u64;
         // What these runs held back is theirs to use now, and must be
@@ -1164,15 +1201,127 @@ impl Fs {
                 }
                 mapped += 1;
             }
+            let tail = fs.tail_of(ino, &inode, runs, size, last)?;
+            // Whatever the transaction carried of this file is out of
+            // date: the block has been written again.
+            fs.drop_tail_quietly(ino, tail.is_some());
             if size > inode.size {
                 inode.size = size;
-                // The bytes the new size uncovers were written in place.
-                fs.txn_data = true;
+                match tail {
+                    Some(run) => fs.tails.push(Tail { ino, run }),
+                    // The bytes the new size uncovers were written in
+                    // place.
+                    None => fs.txn_data = true,
+                }
             }
             inode.mtime = now_ns;
             inode.ctime = now_ns;
             fs.iput(ino, &inode)
         })
+    }
+
+    /// The bytes that growing file `ino` to `size` adds, if the
+    /// transaction can carry them: they are inside one block, which the
+    /// file had before these `runs`, and the caller gave that block.
+    fn tail_of(
+        &mut self,
+        ino: u32,
+        inode: &Inode,
+        runs: &[Run],
+        size: u64,
+        last: Option<&[u8]>,
+    ) -> Result<Option<DataRun>, FsError> {
+        let Some(last) = last.filter(|last| last.len() == BLOCK) else {
+            return Ok(None);
+        };
+        let block = BLOCK as u64;
+        if size <= inode.size
+            || inode.size % block == 0
+            || inode.size / block != (size - 1) / block
+            || self.txn_data
+            || self.cut.contains(&ino)
+            || self.cut_committing.contains(&ino)
+        {
+            return Ok(None);
+        }
+        let index = (inode.size / block) as u32;
+        if runs
+            .iter()
+            .any(|run| run.new && run.block <= index && index - run.block < run.len)
+        {
+            return Ok(None);
+        }
+        let root = self.extent_root(inode)?;
+        let Mapping::Mapped { physical, .. } = self.tree_lookup(&root, ino, index)? else {
+            return Ok(None);
+        };
+        // What an earlier write-back in this transaction added to the
+        // same block is carried again, as the block now has it.
+        let mut at = (inode.size % block) as usize;
+        if let Some(tail) = self.tails.iter().find(|tail| tail.ino == ino) {
+            if tail.run.block != physical {
+                return Ok(None);
+            }
+            at = at.min(tail.run.at);
+        }
+        let end = (size - u64::from(index) * block) as usize;
+        Ok(Some(DataRun {
+            block: physical,
+            at,
+            bytes: last[at..end].to_vec(),
+        }))
+    }
+
+    /// Forgets what the running transaction carried of file `ino`. With
+    /// `replaced` something newer takes its place; without, the data is
+    /// flushed before the transaction instead.
+    fn drop_tail_quietly(&mut self, ino: u32, replaced: bool) {
+        if replaced {
+            self.tails.retain(|tail| tail.ino != ino);
+        } else {
+            self.drop_tail(ino);
+        }
+    }
+
+    /// Says that blocks of file data are about to be written in place:
+    /// each with its device block and what will be written. To be called
+    /// before every such write that [`Fs::written`] does not follow at
+    /// once with the same blocks, and before those too.
+    ///
+    /// A crash puts back the bytes the journal's last transaction
+    /// carries. That is what makes them safe, and it is wrong once the
+    /// application writes others over them: the old bytes would come
+    /// back over the new, a sector neither old nor new. So before bytes
+    /// that differ go there, a transaction that carries nothing is made
+    /// durable after that one. `Busy` while a commit is being written.
+    pub fn before_write<'a>(
+        &mut self,
+        ino: u32,
+        blocks: impl Iterator<Item = (u64, &'a [u8])>,
+    ) -> Result<(), FsError> {
+        if self.tail_last.is_empty() && self.tails.is_empty() {
+            return Ok(());
+        }
+        let mut retire = false;
+        let mut stale = false;
+        for (physical, data) in blocks {
+            let differs = |run: &DataRun| {
+                run.block == physical
+                    && data.get(run.at..run.at + run.bytes.len()) != Some(&run.bytes[..])
+            };
+            retire |= self.tail_last.iter().any(differs);
+            stale |= self
+                .tails
+                .iter()
+                .any(|tail| tail.ino == ino && differs(&tail.run));
+        }
+        if stale {
+            self.drop_tail(ino);
+        }
+        if retire {
+            self.retire_tails()?;
+        }
+        Ok(())
     }
 
     /// Makes a pending cut of file `ino` durable, so that its last block
@@ -1325,10 +1474,18 @@ impl Fs {
                             physical * BLOCK_SECTORS,
                             &mut buf[done..done + blocks * BLOCK],
                         )?;
+                        for i in 0..blocks {
+                            if let Some(data) = self.patched.get(&(physical + i as u64)) {
+                                buf[done + i * BLOCK..done + (i + 1) * BLOCK].copy_from_slice(data);
+                            }
+                        }
                         done += blocks * BLOCK;
                     } else {
                         let n = rest.min(BLOCK - within);
-                        read_block(&*self.dev, physical, &mut scratch)?;
+                        match self.patched.get(&physical) {
+                            Some(data) => scratch.copy_from_slice(data),
+                            None => read_block(&*self.dev, physical, &mut scratch)?,
+                        }
                         buf[done..done + n].copy_from_slice(&scratch[within..within + n]);
                         done += n;
                     }
@@ -1453,6 +1610,12 @@ impl Fs {
         data: &[u8],
         now_ns: u64,
     ) -> Result<(), FsError> {
+        // This writes in place whatever a transaction may carry.
+        if !self.tails.is_empty() {
+            self.tails.clear();
+            self.txn_data = true;
+        }
+        self.retire_tails()?;
         self.change(|fs| {
             let inode = fs.iget(ino)?;
             match inode.kind() {

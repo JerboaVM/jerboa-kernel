@@ -70,6 +70,15 @@ fn base() -> &'static (Vec<u8>, usize, usize) {
         fs.sync().unwrap();
         fs.unlink(dir, b"file-09", false, 8).unwrap();
         fs.sync().unwrap();
+        // And one that carries bytes of a file: an append inside the
+        // block the file ends in, as the kernel's cache records it.
+        let (log, _) = fs.lookup(dir, b"file-07").unwrap().unwrap();
+        let at = fs.place(log, 0, 1, None).unwrap()[0].physical;
+        let mut page = vec![0u8; BLOCK];
+        page[..750].fill(7);
+        dev.write(at * (BLOCK / 512) as u64, &page).unwrap();
+        fs.written(log, &[], 750, 9, Some(&page)).unwrap();
+        fs.sync().unwrap();
         let sb = fs.superblock().clone();
         drop(fs);
         let mut image = vec![0u8; BLOCKS * BLOCK];

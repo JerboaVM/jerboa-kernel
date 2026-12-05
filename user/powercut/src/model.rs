@@ -119,9 +119,16 @@ impl Model {
         } else {
             let (name, state) = pick(&mut rng);
             match roll {
+                // Half of them short, as a log grows: a record at a
+                // time, most of them inside the block the file ends in.
                 0..55 => Step::Append {
                     name,
-                    to: state.len + len(&mut rng),
+                    to: state.len
+                        + if rng.below(2) == 0 {
+                            1 + rng.below(400)
+                        } else {
+                            len(&mut rng)
+                        },
                 },
                 55..68 => Step::Rewrite {
                     name,

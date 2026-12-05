@@ -940,6 +940,11 @@ pub fn dir_span(block: &[u8], at: usize) -> Result<(usize, u32), &'static str> {
     Ok((size, get_u32(block, at)))
 }
 
+/// Sets the size of the record at `offset`.
+pub fn put_dir_size(block: &mut [u8], offset: usize, size: usize) {
+    put_u16(block, offset + 4, size as u16);
+}
+
 /// Writes a record's header and name. The caller has made room.
 pub fn put_dir_record(
     block: &mut [u8],

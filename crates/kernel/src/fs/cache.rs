@@ -17,6 +17,7 @@
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::{Arc, Weak};
+use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -24,7 +25,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use jk_core::abi::errno::Errno;
 use jk_core::block::{IoError, SECTOR};
 use jk_core::burrow::format::BLOCK;
-use jk_core::burrow::{FILE_MAX, FsError, Run};
+use jk_core::burrow::{FILE_MAX, Fs, FsError, Run};
 use jk_hal::addr::{PAGE_SIZE, PhysAddr};
 use jk_hal::sync::{Once, SpinLock};
 
@@ -445,6 +446,7 @@ impl Cache {
             klog!("disk: reading inode {}: {e:?}", shared.ino);
             return Err(Errno::EIO);
         }
+        vol.overlay(&list);
         let first = list[0].1;
         PAGES.fetch_add(got.len(), Ordering::Relaxed);
         READ.fetch_add(got.len(), Ordering::Relaxed);
@@ -553,6 +555,7 @@ impl Cache {
                     klog!("disk: reading inode {}: {e:?}", shared.ino);
                     Errno::EIO
                 })?;
+                vol.overlay(&reads);
             }
             Ok(())
         })();
@@ -662,18 +665,23 @@ impl Cache {
             // A change made while the batch travels sets it again.
             self.meta = false;
         }
+        // Until every dirty page is on the disk the file may not grow
+        // past the ones that are.
+        let size = if more {
+            self.size.min(u64::from(limit) * PAGE)
+        } else {
+            self.size
+        };
         Some(Batch {
             pages,
             runs,
             more,
-            // Until every dirty page is on the disk the file may not grow
-            // past the ones that are.
-            size: if more {
-                self.size.min(u64::from(limit) * PAGE)
-            } else {
-                self.size
-            },
+            size,
             time_only,
+            inside: !time_only
+                && self.on_disk % PAGE != 0
+                && size > self.on_disk
+                && self.on_disk / PAGE == (size - 1) / PAGE,
             mtime: shared.mtime_hint().unwrap_or_else(time::realtime_ns),
         })
     }
@@ -733,6 +741,9 @@ struct Batch {
     size: u64,
     /// Nothing is recorded: see [`Cache::begin`].
     time_only: bool,
+    /// The file grows inside the block it ended in on the disk, so the
+    /// transaction can carry the bytes it grows by: see `Fs::written`.
+    inside: bool,
     mtime: u64,
 }
 
@@ -750,8 +761,15 @@ fn carry(vol: &Volume, batches: &[(&Shared, &Batch)]) -> Vec<Result<(), Errno>> 
             // The last block of a file that was cut is written in place
             // only once the cut is durable.
             settled = loop {
-                match vol.fs.lock().settle_cut(shared.ino) {
-                    Err(FsError::Busy) => sched::yield_now(),
+                let mut fs = vol.fs.lock();
+                match fs
+                    .settle_cut(shared.ino)
+                    .and_then(|()| announce(&mut fs, shared.ino, batch))
+                {
+                    Err(FsError::Busy) => {
+                        drop(fs);
+                        sched::yield_now();
+                    }
                     settled => break settled.map_err(errno),
                 }
             };
@@ -776,14 +794,55 @@ fn carry(vol: &Volume, batches: &[(&Shared, &Batch)]) -> Vec<Result<(), Errno>> 
     }
     for ((shared, batch), outcome) in batches.iter().zip(&mut outcomes) {
         if outcome.is_ok() && !batch.time_only {
+            // The block the file now ends in, as it was sent. A program
+            // that writes to the page meanwhile makes it dirty again,
+            // and it is written back again.
+            let last = batch
+                .inside
+                .then(|| {
+                    let end = ((batch.size - 1) / PAGE) as u32;
+                    batch.pages.iter().find(|(index, _, _)| *index == end)
+                })
+                .flatten()
+                .map(|(_, _, frame)| {
+                    let mut copy = vec![0u8; PAGE_SIZE];
+                    jk_hal::frame::read(frame.addr(), 0, &mut copy);
+                    copy
+                });
             *outcome = vol
                 .fs
                 .lock()
-                .written(shared.ino, &batch.runs, batch.size, batch.mtime)
+                .written(
+                    shared.ino,
+                    &batch.runs,
+                    batch.size,
+                    batch.mtime,
+                    last.as_deref(),
+                )
                 .map_err(errno);
         }
     }
     outcomes
+}
+
+/// Tells the file system which of a batch's blocks are about to be
+/// written in place, of those it has a copy of in a transaction: it may
+/// have to write another transaction first (`Fs::before_write`).
+fn announce(fs: &mut Fs, ino: u32, batch: &Batch) -> Result<(), FsError> {
+    let copies: Vec<(u64, Vec<u8>)> = batch
+        .pages
+        .iter()
+        .filter(|(_, at, _)| fs.carries(*at))
+        .map(|(_, at, frame)| {
+            let mut copy = vec![0u8; PAGE_SIZE];
+            jk_hal::frame::read(frame.addr(), 0, &mut copy);
+            (*at, copy)
+        })
+        .collect();
+    if copies.is_empty() {
+        return Ok(());
+    }
+    fs.before_write(ino, copies.iter().map(|(at, copy)| (*at, &copy[..])))
 }
 
 /// Gives a batch back to its file once [`carry`] is done with it.
@@ -818,17 +877,99 @@ fn lock_settled(shared: &Shared) -> crate::sync::MutexGuard<'_, Cache> {
 /// One at a time per file: two batches under way could carry the same
 /// page, and the older copy could reach the disk last.
 fn write_back(vol: &Volume, shared: &Shared, data_only: bool) -> bool {
+    write_back_for(vol, shared, data_only, false) != Back::Nothing
+}
+
+/// How a write-back ended.
+#[derive(PartialEq, Eq)]
+enum Back {
+    /// There was nothing to write.
+    Nothing,
+    Written,
+    /// Written and made durable, with everything the file system had
+    /// pending.
+    Durable,
+}
+
+/// [`write_back`] for a caller that, with `durable`, is going to make
+/// the file durable next: the last batch may do so itself.
+fn write_back_for(vol: &Volume, shared: &Shared, data_only: bool, durable: bool) -> Back {
     let batch = {
         let mut cache = lock_settled(shared);
         let Some(batch) = cache.begin(shared, data_only) else {
-            return false;
+            return Back::Nothing;
         };
         shared.writing.store(true, Ordering::Release);
         batch
     };
+    if durable && batch.inside && !batch.more && batch.pages.len() == 1 && batch.runs.is_empty() {
+        let outcome = carry_durable(vol, shared, &batch);
+        let back = if outcome.is_ok() {
+            Back::Durable
+        } else {
+            Back::Written
+        };
+        finish(vol, shared, &batch, outcome);
+        return back;
+    }
     let outcome = carry(vol, &[(shared, &batch)]).pop().unwrap_or(Ok(()));
     finish(vol, shared, &batch, outcome);
-    true
+    Back::Written
+}
+
+/// Writes one page that makes its file longer inside a block the file
+/// has, and makes that durable: what a program does when it appends a
+/// record to a log and calls `fsync`. The page and the journal travel
+/// at the same time, since the transaction carries the bytes added and
+/// neither has to be there before the other, and one flush covers both.
+fn carry_durable(vol: &Volume, shared: &Shared, batch: &Batch) -> Result<(), Errno> {
+    let (_, at, frame) = &batch.pages[0];
+    loop {
+        let mut fs = vol.fs.lock();
+        match fs
+            .settle_cut(shared.ino)
+            .and_then(|()| announce(&mut fs, shared.ino, batch))
+        {
+            Err(FsError::Busy) => {
+                drop(fs);
+                sched::yield_now();
+            }
+            settled => break settled.map_err(errno)?,
+        }
+    }
+    let mut copy = vec![0u8; PAGE_SIZE];
+    jk_hal::frame::read(frame.addr(), 0, &mut copy);
+    let pieces = [(frame.addr().0, PAGE_SIZE as u32)];
+    let mut ticket = loop {
+        match vol.disk.begin(true, at * SECTORS, &pieces) {
+            Ok(Some(ticket)) => break Some(ticket),
+            Ok(None) => vol.disk.wait_for_room(1),
+            Err(e) => {
+                klog!("disk: writing a page: {e:?}");
+                return Err(Errno::EIO);
+            }
+        }
+    };
+    let result = {
+        let mut fs = vol.fs.lock();
+        let mut settle = || {
+            ticket
+                .take()
+                .map_or(Ok(()), |ticket| vol.disk.finish(ticket))
+        };
+        fs.written(shared.ino, &[], batch.size, batch.mtime, Some(&copy))
+            .and_then(|()| fs.sync_with(&mut settle))
+            .map_err(errno)
+    };
+    // A request is always waited for: the frame is the device's until
+    // then.
+    match ticket.take().map(|ticket| vol.disk.finish(ticket)) {
+        Some(Err(e)) => {
+            klog!("disk: writing a page: {e:?}");
+            Err(Errno::EIO)
+        }
+        _ => result,
+    }
 }
 
 /// Writes back everything the file has to write.
@@ -1216,10 +1357,20 @@ pub fn size(vol: &Volume, shared: &Shared) -> Result<u64, Errno> {
 ///
 /// With `data_only` what is recorded is what reading the data back
 /// needs: not the time of a change that wrote over existing bytes.
-pub fn flush(vol: &Volume, shared: &Shared, data_only: bool) -> Result<(), Errno> {
-    flush_file(vol, shared, data_only);
+///
+/// Returns whether the commit was made here as well, so that the caller
+/// has nothing left to do.
+pub fn flush(vol: &Volume, shared: &Shared, data_only: bool) -> Result<bool, Errno> {
+    let mut durable = false;
+    loop {
+        match write_back_for(vol, shared, data_only, true) {
+            Back::Nothing => break,
+            Back::Written => durable = false,
+            Back::Durable => durable = true,
+        }
+    }
     ROOM.wake_all();
-    shared.cache.lock().error.take().map_or(Ok(()), Err)
+    shared.cache.lock().error.take().map_or(Ok(durable), Err)
 }
 
 /// Forgets everything of a file that is being removed.
