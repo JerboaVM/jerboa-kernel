@@ -20,6 +20,7 @@ use path::AT_FDCWD;
 
 mod file;
 mod mem;
+mod net;
 mod path;
 mod poll;
 mod sig;
@@ -184,6 +185,24 @@ fn call(sys: Sys, a: [usize; 6], c: &Caller) -> SysResult {
         Sys::Fstatfs => c.process.files.get(a[0]).and_then(|_| path::statfs(a[1])),
         Sys::Flock | Sys::Fadvise64 | Sys::Readahead => c.process.files.get(a[0]).map(|_| 0),
         Sys::Umask => Ok(c.process.umask.swap(a[0] as u32 & 0o777, Ordering::Relaxed) as usize),
+        // Sockets.
+        Sys::Socket => net::socket(c, a[0], a[1], a[2]),
+        Sys::Bind => net::bind(c, a[0], a[1], a[2]),
+        Sys::Listen => net::listen(c, a[0], a[1]),
+        Sys::Accept => net::accept(c, a[0], a[1], a[2], 0),
+        Sys::Accept4 => net::accept(c, a[0], a[1], a[2], a[3]),
+        Sys::Connect => net::connect(c, a[0], a[1], a[2]),
+        Sys::Getsockname => net::getsockname(c, a[0], a[1], a[2]),
+        Sys::Getpeername => net::getpeername(c, a[0], a[1], a[2]),
+        Sys::Sendto => net::sendto(c, a[0], UserIo::buffer(a[1], a[2]), a[3], a[4], a[5]),
+        Sys::Recvfrom => net::recvfrom(c, a[0], UserIo::buffer(a[1], a[2]), a[3], a[4], a[5]),
+        Sys::Sendmsg => net::sendmsg(c, a[0], a[1], a[2]),
+        Sys::Recvmsg => net::recvmsg(c, a[0], a[1], a[2]),
+        Sys::Sendmmsg => net::sendmmsg(c, a[0], a[1], a[2], a[3]),
+        Sys::Recvmmsg => net::recvmmsg(c, a[0], a[1], a[2], a[3]),
+        Sys::Shutdown => net::shutdown(c, a[0], a[1]),
+        Sys::Setsockopt => net::setsockopt(c, a[0], a[1], a[2], a[3], a[4]),
+        Sys::Getsockopt => net::getsockopt(c, a[0], a[1], a[2], a[3], a[4]),
         // Waiting for events.
         Sys::Poll => poll::poll(a[0], a[1], a[2] as i32),
         Sys::Ppoll => poll::ppoll(a[0], a[1], a[2], a[3], a[4]),

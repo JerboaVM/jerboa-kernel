@@ -26,6 +26,7 @@ pub mod futex;
 pub mod loader;
 pub mod log;
 pub mod mm;
+pub mod net;
 pub mod process;
 pub mod random;
 pub mod sched;
@@ -192,14 +193,17 @@ fn start_program(payload: Option<loader::Image>) {
             env.retain(|pair| pair.split_once('=').map_or(pair.as_str(), |(k, _)| k) != key);
             env.push(alloc::format!("{key}={value}"));
         }
-        if !config.nets.is_empty() || !config.mounts.is_empty() || !config.dns.is_empty() {
+        if !config.mounts.is_empty() {
             klog!(
-                "control: {} interfaces, {} mounts and {} DNS servers asked for and not set up: this kernel has no network or mounts yet",
-                config.nets.len(),
-                config.mounts.len(),
-                config.dns.len()
+                "control: {} mounts asked for and not set up: this kernel has no mounts yet",
+                config.mounts.len()
             );
         }
+    }
+    match &config {
+        Some(config) => net::init(&config.nets, &config.dns),
+        // No host to say: the machine still talks to itself.
+        None => net::init(&[], &[]),
     }
     fs::disk::mount_root();
     // The program is the one the boot loader put in memory, or else the

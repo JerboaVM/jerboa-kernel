@@ -1,0 +1,277 @@
+//! UDP sockets.
+//!
+//! A datagram is small and is copied: into the packet when it is sent,
+//! out of the page it arrived in when it is queued. One socket per port.
+//! A datagram larger than the way out carries is refused, not cut into
+//! fragments.
+
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use jk_core::abi::errno::Errno;
+use jk_core::net::wire::{Ip4, PROTO_UDP, Sum, UDP_LEN, Udp};
+use jk_hal::sync::SpinLock;
+
+use super::buf::Bytes;
+use super::{ANY, L4};
+use crate::dev::net::Packet;
+use crate::fs::{Events, POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM, PollHub, wait_result};
+use crate::uaccess::UserIo;
+
+type Addr = (Ip4, u16);
+
+/// The most a datagram carries: what fits an IPv4 packet.
+const MAX: usize = 65535 - 20 - UDP_LEN;
+const RCV_DEFAULT: usize = 256 * 1024;
+
+static SOCKS: SpinLock<BTreeMap<u16, Arc<UdpSock>>> = SpinLock::new(BTreeMap::new());
+
+struct Inner {
+    local: Addr,
+    bound: bool,
+    remote: Option<Addr>,
+    queue: VecDeque<(Addr, Vec<u8>)>,
+    queued: usize,
+    rcv_buf: usize,
+    shut_rd: bool,
+}
+
+pub struct UdpSock {
+    pub hub: Arc<PollHub>,
+    inner: SpinLock<Inner>,
+}
+
+/// A datagram read: the bytes copied, who sent it and its real length.
+pub struct Datagram {
+    pub copied: usize,
+    pub from: Addr,
+    pub len: usize,
+}
+
+impl UdpSock {
+    pub fn new() -> Arc<UdpSock> {
+        Arc::new(UdpSock {
+            hub: Arc::new(PollHub::new()),
+            inner: SpinLock::new(Inner {
+                local: (ANY, 0),
+                bound: false,
+                remote: None,
+                queue: VecDeque::new(),
+                queued: 0,
+                rcv_buf: RCV_DEFAULT,
+                shut_rd: false,
+            }),
+        })
+    }
+
+    pub fn local(&self) -> Addr {
+        self.inner.lock().local
+    }
+
+    pub fn remote(&self) -> Option<Addr> {
+        self.inner.lock().remote
+    }
+
+    pub fn set_rcv_buf(&self, bytes: usize) {
+        self.inner.lock().rcv_buf = bytes.clamp(4096, super::tcp::BUF_MAX);
+    }
+
+    pub fn rcv_buf(&self) -> usize {
+        self.inner.lock().rcv_buf
+    }
+
+    pub fn bind(self: &Arc<Self>, addr: Ip4, port: u16) -> Result<(), Errno> {
+        if addr != ANY && addr != [255; 4] && !super::is_local(addr) {
+            return Err(Errno::EADDRNOTAVAIL);
+        }
+        let mut inner = self.inner.lock();
+        if inner.bound {
+            return Err(Errno::EINVAL);
+        }
+        let mut socks = SOCKS.lock();
+        let port = if port == 0 {
+            let mut seed = [0u8; 2];
+            crate::random::fill(&mut seed);
+            let start = u32::from(u16::from_le_bytes(seed));
+            (0..28232u32)
+                .map(|i| (32768 + (start + i) % 28232) as u16)
+                .find(|p| !socks.contains_key(p))
+                .ok_or(Errno::EADDRINUSE)?
+        } else if socks.contains_key(&port) {
+            return Err(Errno::EADDRINUSE);
+        } else {
+            port
+        };
+        socks.insert(port, self.clone());
+        inner.local = (addr, port);
+        inner.bound = true;
+        Ok(())
+    }
+
+    fn bound(self: &Arc<Self>) -> Result<(), Errno> {
+        if self.inner.lock().bound {
+            return Ok(());
+        }
+        match self.bind(ANY, 0) {
+            // Another thread bound it meanwhile.
+            Err(Errno::EINVAL) => Ok(()),
+            other => other,
+        }
+    }
+
+    /// Fixes the peer: datagrams go to it and only its datagrams arrive.
+    pub fn connect(self: &Arc<Self>, addr: Ip4, port: u16) -> Result<(), Errno> {
+        let route = super::route(addr, ANY)?;
+        self.bound()?;
+        let mut inner = self.inner.lock();
+        if inner.local.0 == ANY {
+            inner.local.0 = route.src;
+        }
+        inner.remote = Some((if addr == ANY { super::LOCALHOST } else { addr }, port));
+        Ok(())
+    }
+
+    pub fn disconnect(&self) {
+        self.inner.lock().remote = None;
+    }
+
+    pub fn send(self: &Arc<Self>, to: Option<Addr>, io: &mut UserIo) -> Result<usize, Errno> {
+        let len = io.remaining();
+        if len > MAX {
+            return Err(Errno::EMSGSIZE);
+        }
+        self.bound()?;
+        let (local, remote) = {
+            let inner = self.inner.lock();
+            (inner.local, inner.remote)
+        };
+        let to = to.or(remote).ok_or(Errno::EDESTADDRREQ)?;
+        let route = super::route(to.0, local.0)?;
+        if 20 + UDP_LEN + len > route.mtu {
+            return Err(Errno::EMSGSIZE);
+        }
+        let mut head = vec![0u8; L4 + UDP_LEN + len];
+        if io.take(&mut head[L4 + UDP_LEN..])? != len {
+            return Err(Errno::EFAULT);
+        }
+        let pseudo = Sum::new()
+            .pseudo(route.src, to.0, PROTO_UDP, UDP_LEN + len)
+            .fold();
+        Udp {
+            src: local.1,
+            dst: to.1,
+            len: UDP_LEN + len,
+            checksum: pseudo,
+        }
+        .write(&mut head[L4..]);
+        let p = Packet {
+            head,
+            body: Bytes::new(),
+            gso: 0,
+            csum: Some((L4 as u16, 6)),
+        };
+        super::send_ip(&route, to.0, PROTO_UDP, p);
+        Ok(len)
+    }
+
+    /// Reads one datagram: what of it fits `io`.
+    pub fn recv(
+        &self,
+        io: &mut UserIo,
+        nonblock: bool,
+        peek: bool,
+        deadline: Option<u64>,
+    ) -> Result<Datagram, Errno> {
+        loop {
+            let taken = {
+                let mut inner = self.inner.lock();
+                if peek {
+                    inner.queue.front().cloned()
+                } else {
+                    let taken = inner.queue.pop_front();
+                    if let Some((_, data)) = &taken {
+                        inner.queued -= data.len();
+                    }
+                    taken
+                }
+            };
+            if let Some((from, data)) = taken {
+                let n = data.len().min(io.remaining());
+                io.put(&data[..n])?;
+                return Ok(Datagram {
+                    copied: n,
+                    from,
+                    len: data.len(),
+                });
+            }
+            if self.inner.lock().shut_rd {
+                return Ok(Datagram {
+                    copied: 0,
+                    from: (ANY, 0),
+                    len: 0,
+                });
+            }
+            if nonblock {
+                return Err(Errno::EAGAIN);
+            }
+            wait_result(self.hub.wait(deadline, || {
+                let inner = self.inner.lock();
+                !inner.queue.is_empty() || inner.shut_rd
+            }))?;
+        }
+    }
+
+    /// Bytes of the next datagram.
+    pub fn readable(&self) -> usize {
+        self.inner.lock().queue.front().map_or(0, |(_, d)| d.len())
+    }
+
+    pub fn shutdown(&self, read: bool) {
+        if read {
+            self.inner.lock().shut_rd = true;
+            self.hub.notify();
+        }
+    }
+
+    pub fn close(self: &Arc<Self>) {
+        let inner = self.inner.lock();
+        if inner.bound {
+            let mut socks = SOCKS.lock();
+            if socks.get(&inner.local.1).is_some_and(|s| Arc::ptr_eq(s, self)) {
+                socks.remove(&inner.local.1);
+            }
+        }
+    }
+
+    pub fn poll(&self) -> Events {
+        let inner = self.inner.lock();
+        let mut events = POLLOUT | POLLWRNORM;
+        if !inner.queue.is_empty() || inner.shut_rd {
+            events |= POLLIN | POLLRDNORM;
+        }
+        events
+    }
+}
+
+/// A datagram arrived.
+pub fn input(src: Ip4, dst: Ip4, h: &Udp, data: Bytes) {
+    let Some(sock) = SOCKS.lock().get(&h.dst).cloned() else {
+        return;
+    };
+    let from = (src, h.src);
+    {
+        let mut inner = sock.inner.lock();
+        let for_it = inner.local.0 == ANY || inner.local.0 == dst || dst == [255; 4];
+        let from_peer = inner.remote.is_none_or(|r| r == from);
+        if !for_it || !from_peer || inner.shut_rd || inner.queued + data.len() > inner.rcv_buf {
+            return;
+        }
+        let mut copy = vec![0u8; data.len()];
+        data.peek(&mut copy);
+        inner.queued += copy.len();
+        inner.queue.push_back((from, copy));
+    }
+    sock.hub.notify();
+}

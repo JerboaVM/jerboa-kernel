@@ -579,13 +579,18 @@ impl<P: Payload> Tcb<P> {
         }
     }
 
-    /// Says what to send now. `emit` is called once per segment.
-    pub fn output(&mut self, now: u64, emit: &mut impl FnMut(&Out)) {
+    /// Says what to send now. `emit` is called once per segment. No more
+    /// than `limit` segments of data are sent for the first time: the
+    /// answer is whether that is what stopped it, and the caller calls
+    /// again when whatever it sends through has room.
+    pub fn output(&mut self, now: u64, limit: usize, emit: &mut impl FnMut(&Out)) -> bool {
         if let Some(rst) = self.rst_out.take() {
             emit(&rst);
         }
+        let mut blocked = false;
+        let mut budget = limit;
         match self.state {
-            State::Closed => return,
+            State::Closed => return false,
             State::SynSent | State::SynRcvd => {
                 if core::mem::take(&mut self.syn_pending) {
                     let ack = self.state == State::SynRcvd;
@@ -619,7 +624,7 @@ impl<P: Payload> Tcb<P> {
                         self.rexmit_at = Some(now + self.rto);
                     }
                 }
-                return;
+                return false;
             }
             _ => {}
         }
@@ -668,6 +673,11 @@ impl<P: Payload> Tcb<P> {
             if !go {
                 break;
             }
+            if budget == 0 {
+                blocked = true;
+                break;
+            }
+            budget -= 1;
             let seq = self.snd_nxt;
             self.emit_data(seq, len, fin, emit);
             sent = true;
@@ -688,7 +698,8 @@ impl<P: Payload> Tcb<P> {
         }
         // Data held back with nothing on its way: only a timer gets it
         // moving again if the peer's next word is lost.
-        if self.rexmit_at.is_none()
+        if !blocked
+            && self.rexmit_at.is_none()
             && self.snd_una == self.snd_max
             && lt(self.snd_nxt, end.wrapping_add(u32::from(self.fin_queued)))
         {
@@ -727,6 +738,7 @@ impl<P: Payload> Tcb<P> {
             });
             self.acked_now();
         }
+        blocked
     }
 
     fn acked_now(&mut self) {

@@ -203,31 +203,36 @@ impl Ipv4 {
     /// Reads a packet's header and gives its payload, cut to the length
     /// the header states (a frame may carry padding after it).
     pub fn parse(b: &[u8]) -> Option<(Ipv4, &[u8])> {
+        let ip = Ipv4::header(b, b.len())?;
+        Some((ip, &b[ip.header_len..ip.total_len]))
+    }
+
+    /// Reads the header of a packet of `len` bytes of which `b` is the
+    /// start: at least the header, not necessarily more.
+    pub fn header(b: &[u8], len: usize) -> Option<Ipv4> {
         if b.len() < IP4_LEN || b[0] >> 4 != 4 {
             return None;
         }
         let header_len = usize::from(b[0] & 0xf) * 4;
         let total_len = usize::from(be16(b, 2));
-        if header_len < IP4_LEN || total_len < header_len || b.len() < total_len {
+        if header_len < IP4_LEN || total_len < header_len || len < total_len || b.len() < header_len
+        {
             return None;
         }
         if !cfg!(fuzzing) && !Sum::new().add(&b[..header_len]).ok() {
             return None;
         }
         let frag = be16(b, 6);
-        Some((
-            Ipv4 {
-                src: ip_at(b, 12),
-                dst: ip_at(b, 16),
-                proto: b[9],
-                ttl: b[8],
-                id: be16(b, 4),
-                header_len,
-                total_len,
-                fragment: frag & 0x3fff != 0,
-            },
-            &b[header_len..total_len],
-        ))
+        Some(Ipv4 {
+            src: ip_at(b, 12),
+            dst: ip_at(b, 16),
+            proto: b[9],
+            ttl: b[8],
+            id: be16(b, 4),
+            header_len,
+            total_len,
+            fragment: frag & 0x3fff != 0,
+        })
     }
 
     /// Writes a header without options, with "don't fragment" set.
@@ -258,22 +263,26 @@ pub struct Udp {
 
 impl Udp {
     pub fn parse(b: &[u8]) -> Option<(Udp, &[u8])> {
+        let udp = Udp::header(b, b.len())?;
+        Some((udp, &b[UDP_LEN..udp.len]))
+    }
+
+    /// Reads the header of a datagram that arrived in `available` bytes,
+    /// of which `b` is the start.
+    pub fn header(b: &[u8], available: usize) -> Option<Udp> {
         if b.len() < UDP_LEN {
             return None;
         }
         let len = usize::from(be16(b, 4));
-        if len < UDP_LEN || len > b.len() {
+        if len < UDP_LEN || len > available {
             return None;
         }
-        Some((
-            Udp {
-                src: be16(b, 0),
-                dst: be16(b, 2),
-                len,
-                checksum: be16(b, 6),
-            },
-            &b[UDP_LEN..len],
-        ))
+        Some(Udp {
+            src: be16(b, 0),
+            dst: be16(b, 2),
+            len,
+            checksum: be16(b, 6),
+        })
     }
 
     /// Writes the header with the checksum field as given.

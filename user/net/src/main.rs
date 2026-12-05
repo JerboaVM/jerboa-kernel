@@ -1,0 +1,384 @@
+//! Sockets, as a program uses them through the standard library.
+//!
+//! Without arguments everything runs over the loopback. `host ADDR PORT`
+//! adds the network card: ADDR:PORT is a service on the other side that
+//! sends back what it is sent, over TCP and over UDP. `serve PORT` waits
+//! for one connection from outside and echoes it.
+//!
+//! Every check prints a line; the last line is `net: ok`.
+
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn ok(what: &str) {
+    println!("ok: {what}");
+}
+
+fn pattern(n: usize, salt: u8) -> Vec<u8> {
+    (0..n)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add((i >> 8) as u8) ^ salt)
+        .collect()
+}
+
+fn listener() -> (TcpListener, SocketAddr) {
+    let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = l.local_addr().expect("local_addr");
+    assert_ne!(addr.port(), 0, "a port was chosen");
+    (l, addr)
+}
+
+fn echo_small() {
+    let (l, addr) = listener();
+    let server = thread::spawn(move || {
+        let (mut s, peer) = l.accept().expect("accept");
+        assert_eq!(peer.ip(), Ipv4Addr::LOCALHOST);
+        let mut buf = [0u8; 5];
+        s.read_exact(&mut buf).expect("server read");
+        s.write_all(&buf).expect("server write");
+        s.write_all(b"!").expect("server write");
+    });
+    let mut c = TcpStream::connect(addr).expect("connect");
+    assert_eq!(c.peer_addr().unwrap(), addr);
+    assert_eq!(c.local_addr().unwrap().ip(), Ipv4Addr::LOCALHOST);
+    assert_ne!(c.local_addr().unwrap().port(), addr.port());
+    c.write_all(b"hello").expect("client write");
+    let mut back = Vec::new();
+    c.read_to_end(&mut back).expect("client read");
+    assert_eq!(back, b"hello!");
+    server.join().unwrap();
+    ok("a connection over the loopback carries a message and its answer, then end of file");
+}
+
+fn megabytes(n: usize) {
+    let (l, addr) = listener();
+    let size = n << 20;
+    let server = thread::spawn(move || {
+        let (mut s, _) = l.accept().expect("accept");
+        let to_client = pattern(size / 2, 7);
+        let mut w = s.try_clone().expect("clone");
+        let writer = thread::spawn(move || {
+            for piece in to_client.chunks(100_000) {
+                w.write_all(piece).expect("server write");
+            }
+            w.shutdown(Shutdown::Write).expect("shutdown");
+        });
+        let mut got = Vec::new();
+        s.read_to_end(&mut got).expect("server read");
+        writer.join().unwrap();
+        got
+    });
+    let mut c = TcpStream::connect(addr).expect("connect");
+    let to_server = pattern(size, 3);
+    let mut r = c.try_clone().expect("clone");
+    let reader = thread::spawn(move || {
+        let mut got = Vec::new();
+        // Small reads, so the window opens and closes many times.
+        let mut buf = [0u8; 3000];
+        loop {
+            match r.read(&mut buf).expect("client read") {
+                0 => break,
+                n => got.extend_from_slice(&buf[..n]),
+            }
+        }
+        got
+    });
+    for piece in to_server.chunks(7919) {
+        c.write_all(piece).expect("client write");
+    }
+    c.shutdown(Shutdown::Write).expect("shutdown");
+    let at_server = server.join().unwrap();
+    let at_client = reader.join().unwrap();
+    assert_eq!(at_server.len(), size);
+    assert!(at_server == to_server, "what the server got is what was sent");
+    assert!(at_client == pattern(size / 2, 7), "and what the client got");
+    ok("megabytes cross both ways at once, intact, each side closing its half");
+}
+
+fn refused() {
+    // A port nobody listens on: one that was just given up.
+    let (l, addr) = listener();
+    drop(l);
+    let e = TcpStream::connect(addr).expect_err("nobody listens");
+    assert_eq!(e.kind(), ErrorKind::ConnectionRefused, "{e}");
+    let e = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).expect_err("nobody listens");
+    assert_eq!(e.kind(), ErrorKind::ConnectionRefused, "{e}");
+    ok("a connection to a port nobody listens on is refused, waiting or not");
+}
+
+fn timeouts_and_nonblocking() {
+    let (l, addr) = listener();
+    l.set_nonblocking(true).unwrap();
+    let e = l.accept().expect_err("nobody connected");
+    assert_eq!(e.kind(), ErrorKind::WouldBlock);
+    let mut c = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).expect("connect");
+    let (mut s, _) = loop {
+        match l.accept() {
+            Ok(pair) => break pair,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => thread::yield_now(),
+            Err(e) => panic!("accept: {e}"),
+        }
+    };
+    c.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    let start = Instant::now();
+    let e = c.read(&mut [0u8; 8]).expect_err("nothing was sent");
+    assert!(matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut), "{e}");
+    let waited = start.elapsed();
+    assert!(waited >= Duration::from_millis(100) && waited < Duration::from_secs(2), "{waited:?}");
+    c.set_nonblocking(true).unwrap();
+    let e = c.read(&mut [0u8; 8]).expect_err("nothing was sent");
+    assert_eq!(e.kind(), ErrorKind::WouldBlock);
+    // A writer nobody reads from fills up and says so instead of waiting.
+    let chunk = [0u8; 65536];
+    let mut filled = 0usize;
+    loop {
+        match c.write(&chunk) {
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(e) => panic!("write: {e}"),
+        }
+        assert!(filled < 64 << 20, "a socket holds a bounded amount");
+    }
+    assert!(filled >= 65536, "{filled}");
+    // And the reader gets all of it.
+    c.set_nonblocking(false).unwrap();
+    c.shutdown(Shutdown::Write).unwrap();
+    let mut got = 0usize;
+    let mut buf = [0u8; 65536];
+    loop {
+        match s.read(&mut buf).expect("read") {
+            0 => break,
+            n => got += n,
+        }
+    }
+    assert_eq!(got, filled);
+    ok("accept, read and write say when they would wait; a read gives up after its time");
+
+    c.set_nodelay(true).unwrap();
+    assert!(c.nodelay().unwrap());
+    c.set_nodelay(false).unwrap();
+    assert!(!c.nodelay().unwrap());
+    assert!(c.take_error().unwrap().is_none());
+    ok("socket options are kept");
+}
+
+fn reset_and_pipe() {
+    let (l, addr) = listener();
+    let mut c = TcpStream::connect(addr).expect("connect");
+    let (s, _) = l.accept().expect("accept");
+    c.write_all(b"never read").unwrap();
+    // Wait for it to arrive, then close without reading it.
+    thread::sleep(Duration::from_millis(50));
+    drop(s);
+    let mut buf = [0u8; 8];
+    let e = loop {
+        match c.read(&mut buf) {
+            Err(e) => break e,
+            Ok(n) => panic!("read {n} bytes from a peer that reset"),
+        }
+    };
+    assert_eq!(e.kind(), ErrorKind::ConnectionReset, "{e}");
+    let e = c.write(b"x").expect_err("the connection is gone");
+    assert_eq!(e.kind(), ErrorKind::BrokenPipe, "{e}");
+    ok("a peer that closes with data unread resets the connection; writing then fails");
+}
+
+fn many_connections() {
+    let (l, addr) = listener();
+    let server = thread::spawn(move || {
+        for _ in 0..300 {
+            let (mut s, _) = l.accept().expect("accept");
+            let mut b = [0u8; 4];
+            s.read_exact(&mut b).expect("read");
+            s.write_all(&b).expect("write");
+        }
+    });
+    // One after another: three hundred connections opened and closed.
+    for i in 0..200u32 {
+        let mut c = TcpStream::connect(addr).expect("connect");
+        c.write_all(&i.to_le_bytes()).unwrap();
+        let mut b = [0u8; 4];
+        c.read_exact(&mut b).unwrap();
+        assert_eq!(u32::from_le_bytes(b), i);
+    }
+    // And a hundred at once, more than the listener queues.
+    let clients: Vec<_> = (0..100u32)
+        .map(|i| {
+            thread::spawn(move || {
+                let mut c = TcpStream::connect(addr).expect("connect");
+                c.write_all(&i.to_le_bytes()).unwrap();
+                let mut b = [0u8; 4];
+                c.read_exact(&mut b).unwrap();
+                assert_eq!(u32::from_le_bytes(b), i);
+            })
+        })
+        .collect();
+    for c in clients {
+        c.join().unwrap();
+    }
+    server.join().unwrap();
+    ok("three hundred connections, a hundred of them at once, each answered");
+}
+
+fn udp() {
+    let a = UdpSocket::bind("127.0.0.1:0").expect("bind");
+    let b = UdpSocket::bind("127.0.0.1:0").expect("bind");
+    let (addr_a, addr_b) = (a.local_addr().unwrap(), b.local_addr().unwrap());
+    assert_eq!(a.send_to(b"ping", addr_b).unwrap(), 4);
+    let mut buf = [0u8; 64];
+    let (n, from) = b.recv_from(&mut buf).unwrap();
+    assert_eq!((&buf[..n], from), (&b"ping"[..], addr_a));
+    // Datagrams keep their edges: two sent are two received, and one
+    // longer than the room given is cut, not carried over.
+    b.send_to(&[1u8; 100], addr_a).unwrap();
+    b.send_to(&[2u8; 10], addr_a).unwrap();
+    let (n, _) = a.recv_from(&mut buf[..40]).unwrap();
+    assert_eq!(n, 40);
+    let (n, _) = a.recv_from(&mut buf).unwrap();
+    assert_eq!((n, buf[0]), (10, 2));
+    // Connected: only the peer is heard.
+    a.connect(addr_b).unwrap();
+    let c = UdpSocket::bind("127.0.0.1:0").unwrap();
+    c.send_to(b"stranger", addr_a).unwrap();
+    b.send_to(b"peer", addr_a).unwrap();
+    let n = a.recv(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"peer");
+    a.send(b"back").unwrap();
+    let (n, from) = b.recv_from(&mut buf).unwrap();
+    assert_eq!((&buf[..n], from), (&b"back"[..], addr_a));
+    a.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+    assert!(a.recv(&mut buf).is_err(), "the stranger's datagram was not kept");
+    let e = UdpSocket::bind(addr_b).expect_err("the port is taken");
+    assert_eq!(e.kind(), ErrorKind::AddrInUse);
+    // The largest datagram the loopback takes.
+    let big = pattern(60_000, 9);
+    let mut room = vec![0u8; 65536];
+    c.send_to(&big, addr_b).unwrap();
+    let (n, _) = b.recv_from(&mut room).unwrap();
+    assert!(room[..n] == big[..]);
+    ok("datagrams keep their edges, a connected socket hears only its peer");
+}
+
+fn ipv6_names_for_ipv4() {
+    let l = TcpListener::bind("[::]:0").expect("bind to any, written as IPv6");
+    let port = l.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let mut peers = Vec::new();
+        for _ in 0..2 {
+            let (mut s, peer) = l.accept().expect("accept");
+            s.write_all(b"6").unwrap();
+            peers.push(peer);
+        }
+        peers
+    });
+    for target in [format!("127.0.0.1:{port}"), format!("[::1]:{port}")] {
+        let mut c = TcpStream::connect(&target).unwrap_or_else(|e| panic!("{target}: {e}"));
+        let mut b = [0u8; 1];
+        c.read_exact(&mut b).unwrap();
+    }
+    let peers = server.join().unwrap();
+    assert!(peers.iter().all(|p| p.is_ipv6()), "{peers:?}");
+    let e = TcpStream::connect("[2001:db8::1]:80").expect_err("there is no IPv6 beyond this machine");
+    assert_eq!(e.raw_os_error(), Some(101), "{e}");
+    ok("an IPv6 socket listens for IPv4, and says there is no way to an IPv6 address");
+}
+
+fn bind_rules() {
+    let (l, addr) = listener();
+    let e = TcpListener::bind(addr).expect_err("somebody listens there");
+    assert_eq!(e.kind(), ErrorKind::AddrInUse);
+    drop(l);
+    // Given up, it can be taken again at once.
+    let l = TcpListener::bind(addr).expect("the port is free again");
+    drop(l);
+    let e = TcpListener::bind("10.255.255.254:0").expect_err("not an address of this machine");
+    assert_eq!(e.kind(), ErrorKind::AddrNotAvailable);
+    ok("a port is one listener's, is free once given up, and an address must be the machine's");
+}
+
+fn with_host(addr: &str, port: u16) {
+    let target: SocketAddr = format!("{addr}:{port}").parse().expect("ADDR PORT");
+    let mut c = TcpStream::connect_timeout(&target, Duration::from_secs(10)).expect("connect to the host");
+    c.write_all(b"jerboa").unwrap();
+    let mut b = [0u8; 6];
+    c.read_exact(&mut b).unwrap();
+    assert_eq!(&b, b"jerboa");
+    ok("the host answers over the card");
+    let size = 8 << 20;
+    let data = pattern(size, 5);
+    let mut r = c.try_clone().unwrap();
+    let reader = thread::spawn(move || {
+        let mut got = vec![0u8; size];
+        r.read_exact(&mut got).expect("read the echo");
+        got
+    });
+    let start = Instant::now();
+    c.write_all(&data).unwrap();
+    let got = reader.join().unwrap();
+    assert!(got == data, "what came back is what was sent");
+    println!("note: 8 MiB there and back in {:?}", start.elapsed());
+    ok("eight megabytes go to the host and come back intact");
+    drop(c);
+    for i in 0..50u32 {
+        let mut c = TcpStream::connect(target).expect("connect again");
+        c.write_all(&i.to_le_bytes()).unwrap();
+        let mut b = [0u8; 4];
+        c.read_exact(&mut b).unwrap();
+        assert_eq!(u32::from_le_bytes(b), i);
+    }
+    ok("fifty connections to the host, one after another");
+    let u = UdpSocket::bind("0.0.0.0:0").unwrap();
+    u.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    for len in [1usize, 512, 1400] {
+        let data = pattern(len, len as u8);
+        u.send_to(&data, target).unwrap();
+        let mut buf = [0u8; 2048];
+        let (n, from) = u.recv_from(&mut buf).expect("the datagram comes back");
+        assert_eq!(from, target);
+        assert!(buf[..n] == data[..]);
+    }
+    ok("datagrams go to the host and come back");
+}
+
+fn serve(port: u16) {
+    let l = TcpListener::bind(("0.0.0.0", port)).expect("bind");
+    println!("listening on {port}");
+    let (mut s, peer) = l.accept().expect("accept");
+    println!("connection from {}", peer.ip());
+    let mut buf = vec![0u8; 65536];
+    let mut total = 0usize;
+    loop {
+        match s.read(&mut buf).expect("read") {
+            0 => break,
+            n => {
+                s.write_all(&buf[..n]).expect("write");
+                total += n;
+            }
+        }
+    }
+    println!("echoed {total} bytes");
+    ok("a connection from outside is accepted and answered");
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("host") => {
+            with_host(&args[2], args[3].parse().expect("PORT"));
+        }
+        Some("serve") => serve(args[2].parse().expect("PORT")),
+        _ => {
+            echo_small();
+            refused();
+            megabytes(8);
+            timeouts_and_nonblocking();
+            reset_and_pipe();
+            many_connections();
+            udp();
+            ipv6_names_for_ipv4();
+            bind_rules();
+        }
+    }
+    println!("net: ok");
+}

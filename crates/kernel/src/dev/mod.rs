@@ -13,6 +13,7 @@ use jk_hal::sync::{Once, SpinLock};
 use crate::klog;
 
 pub mod blk;
+pub mod net;
 pub mod pci;
 pub mod port;
 pub mod selftest;
@@ -100,6 +101,10 @@ pub fn init(boot: &BootInfo) {
                         crate::control::attach(port);
                     }
                     Err(e) => klog!("virtio-console in slot {slot}: {e:?}"),
+                },
+                virtio::TYPE_NET => match net::Nic::start(bus, function) {
+                    Ok(nic) => crate::net::attach(nic),
+                    Err(e) => klog!("virtio-net in slot {slot}: {e:?}"),
                 },
                 // Drivers of later phases.
                 _ => {}

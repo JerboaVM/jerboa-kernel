@@ -93,7 +93,7 @@ impl Net {
         let now = self.now;
         let mut outs = Vec::new();
         let end = if from_a { &mut self.a } else { &mut self.b };
-        end.tcb.output(now, &mut |o| outs.push(*o));
+        end.tcb.output(now, usize::MAX, &mut |o| outs.push(*o));
         for o in outs {
             let end = if from_a { &mut self.a } else { &mut self.b };
             assert!(o.offset + o.len <= end.tx.len(), "data that is not held");
@@ -633,7 +633,7 @@ fn pieces_beyond_a_hole_are_bounded() {
     assert_eq!(n.b.tcb.ooo.len(), OOO_MAX);
     // The answer names the ranges held.
     let mut acks = Vec::new();
-    n.b.tcb.output(n.now, &mut |o| acks.push(*o));
+    n.b.tcb.output(n.now, usize::MAX, &mut |o| acks.push(*o));
     assert_eq!(acks.len(), 1);
     assert_eq!(acks[0].opts.sacks, 3);
     assert_eq!(
@@ -666,4 +666,35 @@ fn sequence_numbers_wrap() {
     n.secs(1);
     assert_eq!(n.a.tcb.state(), State::Established);
     transfer(&mut n, 100_000);
+}
+
+#[test]
+fn no_more_is_sent_than_whoever_sends_has_room_for() {
+    let mut n = Net::established();
+    write(&mut n.a, &pattern(20_000, 9));
+    let mut outs = Vec::new();
+    assert!(
+        n.a.tcb.output(n.now, 2, &mut |o| outs.push(*o)),
+        "stopped by the limit"
+    );
+    assert_eq!(outs.len(), 2);
+    assert!(n.a.tcb.output(n.now, 0, &mut |o| outs.push(*o)));
+    assert_eq!(outs.len(), 2);
+    // An acknowledgment owed is not data: it goes whatever the limit.
+    n.b.tcb.ack_now = true;
+    let mut acks = 0;
+    assert!(!n.b.tcb.output(n.now, 0, &mut |_| acks += 1));
+    assert_eq!(acks, 1);
+    // With room again the rest follows, in order.
+    assert!(!n.a.tcb.output(n.now, usize::MAX, &mut |o| outs.push(*o)));
+    let mut seq = 1001;
+    for o in &outs {
+        assert_eq!(o.seq, seq);
+        seq += o.len as u32;
+    }
+    assert_eq!(
+        seq,
+        1001 + 10 * u32::from(MSS),
+        "the first window: ten segments"
+    );
 }

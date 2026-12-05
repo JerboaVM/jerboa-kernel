@@ -132,6 +132,24 @@ syscalls! {
     TimerfdCreate, "timerfd_create", Some(283), Some(85), Partial, "CLOCK_REALTIME and CLOCK_MONOTONIC (and their aliases)";
     TimerfdSettime, "timerfd_settime", Some(286), Some(86), Partial, "TFD_TIMER_CANCEL_ON_SET has no effect: the wall clock is never stepped";
     TimerfdGettime, "timerfd_gettime", Some(287), Some(87), Full, "";
+    // Sockets.
+    Socket, "socket", Some(41), Some(198), Partial, "TCP and UDP over IPv4; an AF_INET6 socket takes the IPv4 addresses written as IPv6 (::, ::1, ::ffff:a.b.c.d) and no other; no raw sockets, no netlink";
+    Bind, "bind", Some(49), Some(200), Partial, "one UDP socket per port; a TCP port somebody listens on is taken whatever SO_REUSEADDR says";
+    Listen, "listen", Some(50), Some(201), Full, "";
+    Accept, "accept", Some(43), Some(202), Full, "";
+    Accept4, "accept4", Some(288), Some(242), Full, "";
+    Connect, "connect", Some(42), Some(203), Full, "";
+    Getsockname, "getsockname", Some(51), Some(204), Full, "";
+    Getpeername, "getpeername", Some(52), Some(205), Full, "";
+    Sendto, "sendto", Some(44), Some(206), Partial, "MSG_DONTWAIT and MSG_NOSIGNAL; MSG_MORE, MSG_OOB and MSG_ZEROCOPY are accepted without effect; a datagram larger than the MTU is refused, not fragmented";
+    Recvfrom, "recvfrom", Some(45), Some(207), Partial, "MSG_PEEK, MSG_DONTWAIT, MSG_WAITALL and MSG_TRUNC; no out-of-band data";
+    Sendmsg, "sendmsg", Some(46), Some(211), Partial, "as sendto; ancillary data is ignored";
+    Recvmsg, "recvmsg", Some(47), Some(212), Partial, "as recvfrom; no ancillary data is delivered";
+    Sendmmsg, "sendmmsg", Some(307), Some(269), Partial, "as sendmsg";
+    Recvmmsg, "recvmmsg", Some(299), Some(243), Partial, "as recvmsg; the timeout is not looked at";
+    Shutdown, "shutdown", Some(48), Some(210), Full, "";
+    Setsockopt, "setsockopt", Some(54), Some(208), Partial, "SO_REUSEADDR, SO_KEEPALIVE, SO_SNDBUF, SO_RCVBUF, SO_LINGER, SO_RCVTIMEO, TCP_NODELAY, TCP_CORK and the TCP_KEEP* options act; SO_SNDTIMEO, SO_BROADCAST and every IP, IPv6 and other TCP option are accepted without effect";
+    Getsockopt, "getsockopt", Some(55), Some(209), Partial, "the options setsockopt acts on, SO_ERROR, SO_TYPE, SO_DOMAIN, SO_PROTOCOL, SO_ACCEPTCONN and TCP_MAXSEG; TCP_INFO is refused; other IP and TCP options read as 0";
     // Memory.
     Brk, "brk", Some(12), Some(214), Full, "";
     Mmap, "mmap", Some(9), Some(222), Partial, "anonymous memory and files";
