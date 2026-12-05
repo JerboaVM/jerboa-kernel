@@ -134,7 +134,7 @@ syscalls! {
     TimerfdGettime, "timerfd_gettime", Some(287), Some(87), Full, "";
     // Memory.
     Brk, "brk", Some(12), Some(214), Full, "";
-    Mmap, "mmap", Some(9), Some(222), Partial, "anonymous memory and files; a shared mapping of a file that can be written is ENODEV; past the end of the file a page is zeros, not SIGBUS";
+    Mmap, "mmap", Some(9), Some(222), Partial, "anonymous memory and files; a shared mapping of a file that can be written is ENODEV";
     Munmap, "munmap", Some(11), Some(215), Full, "";
     Mprotect, "mprotect", Some(10), Some(226), Full, "";
     Mremap, "mremap", Some(25), Some(216), Partial, "anonymous memory and files; MREMAP_DONTUNMAP is refused";

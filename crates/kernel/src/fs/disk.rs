@@ -25,7 +25,6 @@ use jk_hal::sync::{Once, SpinLock};
 use super::File;
 use super::cache::{self, Shared};
 use crate::dev::blk::Disk;
-use crate::mm::frames::Frame;
 use crate::sync::{Mutex, MutexGuard};
 use crate::uaccess::UserIo;
 use crate::{klog, time};
@@ -470,17 +469,30 @@ impl DiskFile {
 }
 
 impl Node {
+    /// Marks the file as the program that runs: from now on it cannot be
+    /// opened for writing or change size.
+    pub fn set_text(&self) {
+        self.shared.text.store(true, Ordering::Release);
+    }
+
+    /// Whether the file is the program that runs.
+    pub fn is_text(&self) -> bool {
+        self.shared.text.load(Ordering::Acquire)
+    }
+
     /// Sets the size of the file.
     pub fn truncate(&self, size: u64) -> Result<(), Errno> {
         if self.kind != S_IFREG {
             return Err(Errno::EINVAL);
         }
+        if self.is_text() {
+            return Err(Errno::ETXTBSY);
+        }
         cache::truncate(&self.vol, &self.shared, size)
     }
 
-    /// The page cache's frame for the page at `offset`, for a mapping to
-    /// share; `None` where the file has nothing to read.
-    pub fn frame(&self, offset: u64) -> Result<Option<Frame>, Errno> {
+    /// The page at `offset` of the file, for a mapping of it.
+    pub fn frame(&self, offset: u64) -> Result<cache::Mapped, Errno> {
         cache::frame(&self.vol, &self.shared, offset)
     }
 

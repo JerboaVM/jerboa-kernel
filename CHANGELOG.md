@@ -141,6 +141,10 @@ yet: what follows is the part that exists.
   it is written fails `disk-zeros-after-data`, a program with no C
   library that reads that page first, in a file the harness fills with
   ones there. The time to start was not measured. Not run on Linux.
+- A page of a mapping that its file ends before is `SIGBUS` when touched
+  and `EFAULT` in a system call, and the file of the running program is
+  `ETXTBSY` to open for writing or truncate: both as on Linux, both in
+  `disk-files`, each failing it when left out.
 - Boot from disk: without a program in memory, the kernel runs the file
   named by the first argument. Changes are committed every five seconds
   and when the VM stops in an orderly way.

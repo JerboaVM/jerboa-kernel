@@ -148,6 +148,9 @@ pub fn open(c: &Caller, dirfd: usize, path: usize, flags: usize, mode: usize) ->
         Ok((vol.node(ino, kind), found.entry.is_some()))
     })?;
     let (node, existed) = node;
+    if writes && node.is_text() {
+        return Err(Errno::ETXTBSY);
+    }
     if flags & O_TRUNC != 0 && existed && node.kind == S_IFREG {
         node.truncate(0)?;
     }

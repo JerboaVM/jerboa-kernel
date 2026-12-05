@@ -133,6 +133,9 @@ pub struct Shared {
     pub ino: u32,
     /// The file lost its last name while in use.
     pub removed: AtomicBool,
+    /// The file is the program that is running, whose pages are the
+    /// program's memory: it is not to be written to.
+    pub text: AtomicBool,
     /// The size as applications see it; `u64::MAX` until it is known.
     size: AtomicU64,
     /// The time of the last write the disk does not know of; 0 if none.
@@ -173,6 +176,7 @@ impl Shared {
         Self {
             ino,
             removed: AtomicBool::new(false),
+            text: AtomicBool::new(false),
             size: AtomicU64::new(u64::MAX),
             mtime: AtomicU64::new(0),
             wants: AtomicBool::new(false),
@@ -851,22 +855,31 @@ pub fn read(
     Ok(done)
 }
 
-/// The frame the cache keeps the page at `offset` in, for a mapping of
-/// the file to share. `None` where the file has nothing to read: a hole,
-/// or past its end.
-pub fn frame(vol: &Volume, shared: &Shared, offset: u64) -> Result<Option<Frame>, Errno> {
+/// What a mapping of a file finds at one of the file's pages.
+pub enum Mapped {
+    /// The frame the cache keeps the page in, for the mapping to share.
+    Frame(Frame),
+    /// Inside the file, with nothing stored: zeros.
+    Hole,
+    /// The file ends before the page.
+    PastEnd,
+}
+
+/// The page at `offset`, a multiple of the page size, for a mapping of
+/// the file.
+pub fn frame(vol: &Volume, shared: &Shared, offset: u64) -> Result<Mapped, Errno> {
     let mut guard = shared.cache.lock();
     let cache = &mut *guard;
     cache.load(vol, shared)?;
     if offset >= cache.size {
-        return Ok(None);
+        return Ok(Mapped::PastEnd);
     }
     let index = (offset / PAGE) as u32;
     let found = match cache.pages.get(&index) {
         Some(page) => Some(page.frame.addr()),
         None => cache.fill(vol, shared, index, READ_AHEAD)?,
     };
-    Ok(found.map(Frame::share))
+    Ok(found.map_or(Mapped::Hole, |pa| Mapped::Frame(Frame::share(pa))))
 }
 
 /// Reads into the application's memory.

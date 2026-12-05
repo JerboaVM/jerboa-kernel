@@ -138,6 +138,10 @@ pub fn load(
     env: &[String],
     random: [u8; 16],
 ) -> Result<Start, LoadError> {
+    // Its pages are about to be the program's memory.
+    if let Image::File { node, .. } = &image {
+        node.set_text();
+    }
     let mut header = [0u8; Elf::HEADER_SIZE];
     image.read(0, &mut header)?;
     let elf = Elf::parse(&header, MACHINE).map_err(LoadError::Elf)?;

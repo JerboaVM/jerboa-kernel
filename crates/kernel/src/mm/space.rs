@@ -17,6 +17,7 @@ use jk_hal::paging::{MapError, PageTable, Prot};
 use jk_hal::sync::SpinLock;
 
 use super::frames::{self, Frame};
+use crate::fs::cache::Mapped;
 use crate::fs::disk::Node;
 
 /// What the application may do with a mapping: `PROT_READ`, `PROT_WRITE`,
@@ -194,7 +195,8 @@ pub enum FaultError {
     /// The page is a file's and has to be read, which this caller cannot
     /// wait for.
     Later,
-    /// The page is a file's and reading it failed.
+    /// The page is a file's and cannot be had: reading it failed, or the
+    /// file ends before it.
     Io,
 }
 
@@ -202,8 +204,7 @@ pub enum FaultError {
 struct Fetched {
     node: Arc<Node>,
     offset: u64,
-    /// `None` where the file has nothing: a hole, or past its end.
-    frame: Option<Frame>,
+    page: Mapped,
 }
 
 /// How far one attempt at a fault got.
@@ -615,12 +616,8 @@ impl AddressSpace {
             match self.fault(addr, write, exec, fetched.take())? {
                 Step::Done => return Ok(()),
                 Step::Fetch(node, offset) => {
-                    let frame = node.frame(offset).map_err(|_| FaultError::Io)?;
-                    fetched = Some(Fetched {
-                        node,
-                        offset,
-                        frame,
-                    });
+                    let page = node.frame(offset).map_err(|_| FaultError::Io)?;
+                    fetched = Some(Fetched { node, offset, page });
                 }
             }
         }
@@ -698,17 +695,17 @@ impl AddressSpace {
                     return Ok(Step::Fetch(node.clone(), at));
                 };
                 let whole = len - off >= PAGE_SIZE;
-                match fetched.frame {
+                match fetched.page {
                     // The cache's own frame, for as long as it is only
                     // read. Not the page where the file's part of the
                     // mapping ends: what follows there is zeroes, not
                     // the file.
-                    Some(frame) if whole && !write => {
+                    Mapped::Frame(frame) if whole && !write => {
                         inner.shared = true;
                         prot = prot.without(Prot::WRITE);
                         frame
                     }
-                    Some(frame) => {
+                    Mapped::Frame(frame) => {
                         let copy = Frame::alloc().ok_or(FaultError::OutOfMemory)?;
                         jk_hal::frame::write_from_phys(
                             copy.addr(),
@@ -718,7 +715,10 @@ impl AddressSpace {
                         );
                         copy
                     }
-                    None => Frame::alloc().ok_or(FaultError::OutOfMemory)?,
+                    Mapped::Hole => Frame::alloc().ok_or(FaultError::OutOfMemory)?,
+                    // As on Linux: the mapping reaches further than
+                    // the file, and there is nothing there to have.
+                    Mapped::PastEnd => return Err(FaultError::Io),
                 }
             }
             None if let Backing::Shared(pa) = mapping.backing

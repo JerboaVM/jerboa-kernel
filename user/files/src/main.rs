@@ -26,10 +26,32 @@ unsafe extern "C" {
     fn munmap(addr: *mut c_void, len: usize) -> i32;
     fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
     fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
+    fn signal(sig: i32, handler: usize) -> usize;
+    fn ftruncate(fd: i32, len: i64) -> i32;
     fn mremap(addr: *mut c_void, old: usize, new: usize, flags: i32, ...) -> *mut c_void;
 }
 
 const EFAULT: i32 = 14;
+const ETXTBSY: i32 = 26;
+const SIGBUS: i32 = 7;
+
+/// The file whose mapping reaches past its end, and how often that was
+/// found out.
+static SHORT_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+static BUS_ERRORS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Makes the file long enough for the access that failed, which then runs
+/// again.
+extern "C" fn on_bus(_: i32) {
+    BUS_ERRORS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // SAFETY: a system call a signal handler may make.
+    unsafe {
+        ftruncate(
+            SHORT_FD.load(std::sync::atomic::Ordering::SeqCst),
+            4 * PAGE as i64,
+        )
+    };
+}
 const PROT_READ: i32 = 1;
 const PROT_WRITE: i32 = 2;
 const MAP_SHARED: i32 = 1;
@@ -417,6 +439,36 @@ fn mapped(root: &Path) {
     // SAFETY: as above.
     unsafe { munmap(m.as_mut_ptr().cast(), 2 * PAGE) };
 
+    // A page the file ends before is not memory: the kernel will not
+    // copy there, and the program that touches it gets SIGBUS.
+    let g = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&short)
+        .unwrap();
+    let m = map(&g, 4 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE, 0);
+    let past = os_error(f.read_at(&mut m[2 * PAGE..3 * PAGE], 0));
+    check(
+        "a read into a mapping past the end of its file is EFAULT",
+        past == Some(EFAULT),
+    );
+    SHORT_FD.store(
+        std::os::fd::AsRawFd::as_raw_fd(&g),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    // SAFETY: the handler makes one system call and counts.
+    let before = unsafe { signal(SIGBUS, on_bus as *const () as usize) };
+    // SAFETY: inside the mapping; the handler makes the file reach it.
+    let byte = unsafe { std::ptr::read_volatile(m.as_ptr().add(2 * PAGE + 5)) };
+    // SAFETY: puts back what the runtime had installed.
+    unsafe { signal(SIGBUS, before) };
+    check(
+        "touching a mapping past the end of its file is SIGBUS",
+        BUS_ERRORS.load(std::sync::atomic::Ordering::SeqCst) == 1 && byte == 0,
+    );
+    // SAFETY: as above.
+    unsafe { munmap(m.as_mut_ptr().cast(), 4 * PAGE) };
+
     // The same pages wanted by several threads at once.
     let sum: u64 = data.iter().map(|b| u64::from(*b)).sum();
     let m: &'static [u8] = map(&f, len, PROT_READ, MAP_PRIVATE, 0);
@@ -435,6 +487,20 @@ fn mapped(root: &Path) {
     fs::remove_file(&copy).unwrap();
     fs::remove_file(&short).unwrap();
     fs::remove_file(&path).unwrap();
+}
+
+/// The file of the program that is running is its memory: it cannot be
+/// written to.
+fn itself() {
+    let Some(me) = std::env::args().next().filter(|me| Path::new(me).is_file()) else {
+        return;
+    };
+    let write = os_error(OpenOptions::new().write(true).open(&me));
+    let cut = os_error(OpenOptions::new().write(true).truncate(true).open(&me));
+    check(
+        "the running program cannot be opened for writing",
+        write == Some(ETXTBSY) && cut == Some(ETXTBSY) && File::open(&me).is_ok(),
+    );
 }
 
 fn names(root: &Path) {
@@ -764,6 +830,7 @@ fn main() {
     contents(&root);
     big(&root);
     mapped(&root);
+    itself();
     names(&root);
     removal(&root);
     errors(&root);

@@ -98,7 +98,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `timerfd_settime` | 286 | 86 | partial | TFD_TIMER_CANCEL_ON_SET has no effect: the wall clock is never stepped |
 | `timerfd_gettime` | 287 | 87 | full |  |
 | `brk` | 12 | 214 | full |  |
-| `mmap` | 9 | 222 | partial | anonymous memory and files; a shared mapping of a file that can be written is ENODEV; past the end of the file a page is zeros, not SIGBUS |
+| `mmap` | 9 | 222 | partial | anonymous memory and files; a shared mapping of a file that can be written is ENODEV |
 | `munmap` | 11 | 215 | full |  |
 | `mprotect` | 10 | 226 | full |  |
 | `mremap` | 25 | 216 | partial | anonymous memory and files; MREMAP_DONTUNMAP is refused |

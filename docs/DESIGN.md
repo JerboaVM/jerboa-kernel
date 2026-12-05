@@ -209,9 +209,9 @@ copy fails, the caller lets go of what it holds, brings the page
 that copies with a sleeping lock held, and does this itself; every other
 copy gets it from `uaccess`.
 
-Not done: a shared mapping that can be written (refused with `ENODEV`)
-and `SIGBUS` for a page wholly past
-the end of the file (it reads as zeros).
+A page the file ends before is `SIGBUS` to the program that touches it
+and `EFAULT` to a system call given it, as on Linux. Not done: a shared
+mapping that can be written (refused with `ENODEV`).
 
 **The program itself** is mapped the same way: each segment of the file
 on disk is a private mapping of it, so a program starts having read its
@@ -220,9 +220,8 @@ what it touches fits. The page a segment's file bytes end in is a copy
 with zeros after them, never the cache's frame: what follows in memory is
 the `.bss`, and what follows in the file is not. A segment whose file
 offset and address do not line up page by page is read whole, as before.
-Nothing stops the file of a running program from being written to (Linux
-answers `ETXTBSY`): pages the program has not written would change under
-it.
+The file of the running program cannot be opened for writing or
+truncated (`ETXTBSY`): its pages are the program's memory.
 
 ## Compatibility with what exists today
 

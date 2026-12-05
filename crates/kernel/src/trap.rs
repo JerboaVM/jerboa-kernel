@@ -32,7 +32,7 @@ pub fn user_fault(frame: &mut TrapFrame, fault: Fault) {
             }
             Err(FaultError::Unmapped) => SigInfo::fault(signal::SIGSEGV, signal::SEGV_MAPERR, addr),
             Err(FaultError::Denied) => SigInfo::fault(signal::SIGSEGV, signal::SEGV_ACCERR, addr),
-            // The page is a file's and could not be read.
+            // The page is a file's and cannot be had.
             Err(FaultError::Io | FaultError::Later) => {
                 SigInfo::fault(signal::SIGBUS, signal::BUS_ADRERR, addr)
             }
