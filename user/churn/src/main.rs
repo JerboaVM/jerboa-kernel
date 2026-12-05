@@ -3,7 +3,10 @@
 //! A few files are written at random places, cut, grown, renamed, removed
 //! and read back, thousands of times, next to a copy of what each must
 //! hold. Then a file larger than the memory the kernel may keep it in is
-//! written and read back, so its pages go to the disk and return.
+//! written and read back, so its pages go to the disk and return. Last,
+//! one file is written, cut and read by one thread while two others ask
+//! for it to be made durable, over and over: its pages travel to the disk
+//! while they change.
 //!
 //! Every check prints a line; the last is `churn: ok`. The program works
 //! in the directory given as its first argument (default `/work`) and
@@ -359,6 +362,91 @@ fn large(root: &Path, mib: usize) -> (PathBuf, u64, u64) {
     (path, size, sum)
 }
 
+/// One file under several threads: one changes it and reads it back
+/// against a copy, two keep asking for it to be on the disk. A page is
+/// then often on its way to the disk when it is written again, cut off,
+/// or read, and what the file holds must never depend on that.
+fn contended(root: &Path) -> (PathBuf, u64, u64) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const MAX: usize = 8 << 20;
+    let path = root.join("contended");
+    let file = Arc::new(open(&path));
+    let stop = Arc::new(AtomicBool::new(false));
+    let syncs = Arc::new(AtomicUsize::new(0));
+    let threads: Vec<_> = (0..2)
+        .map(|i| {
+            let (file, stop, syncs) = (file.clone(), stop.clone(), syncs.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    if i == 0 {
+                        file.sync_data().unwrap();
+                    } else {
+                        file.sync_all().unwrap();
+                    }
+                    syncs.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        })
+        .collect();
+
+    let mut rng = Rng(0x0c0f_fee0_dead_beef);
+    let mut model: Vec<u8> = Vec::new();
+    let mut buf = vec![0u8; 3 * 4096];
+    let mut good = true;
+    // Until the file has been synced a few hundred times under the
+    // changes, however long a sync takes on this machine.
+    for step in 0..30_000 {
+        if step >= 3000 && syncs.load(Ordering::Relaxed) >= 400 {
+            break;
+        }
+        match rng.below(40) {
+            0 => {
+                let size = rng.below(MAX);
+                file.set_len(size as u64).unwrap();
+                model.resize(size, 0);
+            }
+            1..=9 if !model.is_empty() => {
+                let at = rng.below(model.len());
+                let len = (1 + rng.below(buf.len())).min(model.len() - at);
+                file.read_exact_at(&mut buf[..len], at as u64).unwrap();
+                if buf[..len] != model[at..at + len] {
+                    println!("contended: step {step}: {len} bytes at {at} differ");
+                    good = false;
+                    break;
+                }
+            }
+            _ => {
+                let at = rng.below(MAX - buf.len());
+                let len = 1 + rng.below(buf.len());
+                let data = rng.bytes(len);
+                file.write_all_at(&data, at as u64).unwrap();
+                if model.len() < at + data.len() {
+                    model.resize(at + data.len(), 0);
+                }
+                model[at..at + data.len()].copy_from_slice(&data);
+            }
+        }
+    }
+    stop.store(true, Ordering::Release);
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    check("a file changed while it is synced reads as it was written", good);
+    check(
+        "and was synced many times meanwhile",
+        syncs.load(Ordering::Relaxed) > 20,
+    );
+    let mut all = vec![0u8; model.len()];
+    file.read_exact_at(&mut all, 0).unwrap();
+    check(
+        "and holds at the end what its copy holds",
+        all == model && file.metadata().unwrap().len() == model.len() as u64,
+    );
+    (path, model.len() as u64, hash(&model, FNV))
+}
+
 fn main() {
     let root = PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| "/work".into()));
     let mib: usize = std::env::args().nth(2).map_or(160, |a| a.parse().unwrap());
@@ -369,6 +457,7 @@ fn main() {
     check("six files hold what six thousand operations left", true);
     short_write(&root);
     let (path, size, sum) = large(&root, mib);
+    let (shared, shared_size, shared_sum) = contended(&root);
 
     let mut manifest = String::new();
     for twin in &twins {
@@ -382,6 +471,10 @@ fn main() {
     manifest += &format!(
         "{} {size} {sum:016x}\n",
         path.file_name().unwrap().to_str().unwrap()
+    );
+    manifest += &format!(
+        "{} {shared_size} {shared_sum:016x}\n",
+        shared.file_name().unwrap().to_str().unwrap()
     );
     let mut out = File::create(root.join("manifest")).unwrap();
     out.write_all(manifest.as_bytes()).unwrap();

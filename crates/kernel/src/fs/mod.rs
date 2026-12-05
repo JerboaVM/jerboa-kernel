@@ -88,8 +88,9 @@ pub trait File: Send + Sync {
         Err(Errno::ESPIPE)
     }
 
-    /// Makes what was written durable.
-    fn sync(&self) -> Result<(), Errno> {
+    /// Makes what was written durable. With `data_only`, what reading the
+    /// data back needs and no more: `fdatasync`.
+    fn sync(&self, _data_only: bool) -> Result<(), Errno> {
         Err(Errno::EINVAL)
     }
 

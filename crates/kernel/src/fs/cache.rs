@@ -15,7 +15,7 @@
 //! file system's lock takes a cache; what such code needs of a file in
 //! use (its size, the time of its last write) is kept in atomics.
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -121,6 +121,10 @@ struct Page {
     /// The device block the page is read from and written to.
     at: u64,
     dirty: bool,
+    /// A write-back is carrying the page to the disk without the cache
+    /// locked. It stays where it is until that ends: read again from the
+    /// disk it could be older than itself.
+    writing: bool,
 }
 
 /// What the kernel knows of a file beyond what is on disk. It outlives
@@ -136,6 +140,11 @@ pub struct Shared {
     /// Something here is for the flusher to write.
     wants: AtomicBool,
     used: AtomicU64,
+    /// A write-back of the file is between taking its batch and recording
+    /// it, with the cache unlocked. Changes under the cache's lock.
+    writing: AtomicBool,
+    /// Woken when `writing` clears.
+    settled: WaitQueue,
     cache: Mutex<Cache>,
 }
 
@@ -149,7 +158,9 @@ struct Cache {
     pages: BTreeMap<u32, Page>,
     /// Blocks reserved for dirty pages and not part of the file yet.
     runs: Vec<Run>,
-    dirty: usize,
+    /// The pages that hold something the disk does not, by index: what
+    /// a write-back takes, without looking at the others.
+    dirty: BTreeSet<u32>,
     /// The size or the time changed and the inode does not know.
     meta: bool,
     /// Why data that `write` accepted did not reach the disk: what the
@@ -166,13 +177,15 @@ impl Shared {
             mtime: AtomicU64::new(0),
             wants: AtomicBool::new(false),
             used: AtomicU64::new(0),
+            writing: AtomicBool::new(false),
+            settled: WaitQueue::new(),
             cache: Mutex::new(Cache {
                 known: false,
                 size: 0,
                 on_disk: 0,
                 pages: BTreeMap::new(),
                 runs: Vec::new(),
-                dirty: 0,
+                dirty: BTreeSet::new(),
                 meta: false,
                 error: None,
             }),
@@ -298,7 +311,7 @@ impl Cache {
         if let Some(page) = self.pages.get_mut(&index) {
             if !page.dirty {
                 page.dirty = true;
-                self.dirty += 1;
+                self.dirty.insert(index);
                 DIRTY.fetch_add(1, Ordering::Relaxed);
             }
             shared.wants.store(true, Ordering::Release);
@@ -321,8 +334,7 @@ impl Cache {
     /// blocks reserved for them.
     fn drop_from(&mut self, vol: &Volume, keep: u32) {
         let gone = self.pages.split_off(&keep);
-        let dirty = gone.values().filter(|page| page.dirty).count();
-        self.dirty -= dirty;
+        let dirty = self.dirty.split_off(&keep).len();
         DIRTY.fetch_sub(dirty, Ordering::Relaxed);
         PAGES.fetch_sub(gone.len(), Ordering::Relaxed);
         if self.runs.iter().any(|run| run.block + run.len > keep) {
@@ -336,7 +348,7 @@ impl Cache {
         let victims: Vec<u32> = self
             .pages
             .iter()
-            .filter(|(index, page)| !page.dirty && !spare.contains(index))
+            .filter(|(index, page)| !page.dirty && !page.writing && !spare.contains(index))
             .map(|(index, _)| *index)
             .take(count)
             .collect();
@@ -411,6 +423,7 @@ impl Cache {
                     frame,
                     at,
                     dirty: false,
+                    writing: false,
                 },
             );
         }
@@ -528,6 +541,7 @@ impl Cache {
                     frame,
                     at,
                     dirty: false,
+                    writing: false,
                 },
             );
             self.mark(shared, page);
@@ -540,17 +554,29 @@ impl Cache {
         })
     }
 
-    /// Writes one batch of dirty pages to the disk and records it in the
-    /// file. Returns whether there was anything to do.
-    fn write_back(&mut self, vol: &Volume, shared: &Shared) -> bool {
-        if self.dirty == 0 && !self.meta {
-            return false;
+    /// Takes one batch of dirty pages for a write-back: `None` if there
+    /// is nothing to write or to record.
+    ///
+    /// With `data_only`, a batch that only writes over what the file
+    /// already has is not recorded: nothing is needed to read it back,
+    /// and the time of the change, which is all a record would hold, is
+    /// left for the next write-back. That is `fdatasync`: one write and
+    /// one flush, with no transaction in the journal.
+    ///
+    /// The pages stop being dirty here, so that a write that comes while
+    /// they travel makes them dirty again, and are marked as travelling,
+    /// so that they stay in memory. The runs leave the cache's list: they
+    /// are the batch's to map or to give back.
+    fn begin(&mut self, shared: &Shared, data_only: bool) -> Option<Batch> {
+        if self.dirty.is_empty() && !self.meta {
+            return None;
         }
         // The batch: the lowest dirty pages, up to where no reserved run
-        // is cut in two. A run becomes part of the file whole.
+        // is cut in two. A run becomes part of the file whole. The dirty
+        // pages are found by their own list: a file of a million pages
+        // with one to write costs one.
         let mut limit = u32::MAX;
-        let dirty = self.pages.iter().filter(|(_, page)| page.dirty);
-        if let Some((index, _)) = dirty.clone().nth(BATCH) {
+        if let Some(index) = self.dirty.iter().nth(BATCH) {
             limit = *index;
             for run in &self.runs {
                 if run.block < limit && run.block + run.len > limit {
@@ -558,66 +584,70 @@ impl Cache {
                 }
             }
         }
-        let batch: Vec<(u32, u64, PhysAddr)> = dirty
-            .take_while(|(index, _)| **index < limit)
-            .map(|(index, page)| (*index, page.at, page.frame.addr()))
-            .collect();
-        let more = batch.len() < self.dirty;
-        let mine: Vec<Run> = self
-            .runs
-            .iter()
-            .copied()
-            .filter(|run| run.block < limit)
-            .collect();
-        // Until every dirty page is on the disk the file may not grow
-        // past the ones that are.
-        let size = if more {
-            self.size.min(u64::from(limit) * PAGE)
-        } else {
-            self.size
-        };
-
-        let mtime = shared.mtime_hint().unwrap_or_else(time::realtime_ns);
-        let outcome = (|| {
-            if !batch.is_empty() {
-                // The last block of a file that was cut is written in
-                // place only once the cut is durable.
-                loop {
-                    match vol.fs.lock().settle_cut(shared.ino) {
-                        Err(FsError::Busy) => sched::yield_now(),
-                        settled => break settled.map_err(errno)?,
-                    }
-                }
-                // In order of device block: one request per stretch.
-                let mut list: Vec<(u64, PhysAddr)> =
-                    batch.iter().map(|(_, at, frame)| (*at, *frame)).collect();
-                list.sort_unstable_by_key(|(at, _)| *at);
-                transfer(&vol.disk, true, &list).map_err(|e| {
-                    klog!("disk: writing inode {}: {e:?}", shared.ino);
-                    Errno::EIO
-                })?;
-            }
-            vol.fs
-                .lock()
-                .written(shared.ino, &mine, size, mtime)
-                .map_err(errno)
-        })();
-
-        self.runs.retain(|run| run.block >= limit);
-        for (index, _, _) in &batch {
+        let indices: Vec<u32> = self.dirty.range(..limit).copied().collect();
+        let more = indices.len() < self.dirty.len();
+        let time_only = data_only
+            && !self.runs.iter().any(|run| run.block < limit)
+            && self.size.min(if more {
+                u64::from(limit) * PAGE
+            } else {
+                u64::MAX
+            }) <= self.on_disk;
+        if time_only && indices.is_empty() {
+            // Only the time is owed, and it stays owed.
+            return None;
+        }
+        let mut pages = Vec::with_capacity(indices.len());
+        for index in &indices {
+            self.dirty.remove(index);
             if let Some(page) = self.pages.get_mut(index) {
                 page.dirty = false;
+                page.writing = true;
+                pages.push((*index, page.at, page.frame.clone()));
             }
         }
-        self.dirty -= batch.len();
-        DIRTY.fetch_sub(batch.len(), Ordering::Relaxed);
-        if !more {
+        DIRTY.fetch_sub(indices.len(), Ordering::Relaxed);
+        let (runs, rest) = core::mem::take(&mut self.runs)
+            .into_iter()
+            .partition(|run| run.block < limit);
+        self.runs = rest;
+        if time_only {
+            // The flusher records the time when it next comes by.
+            self.meta = true;
+            shared.wants.store(true, Ordering::Release);
+        } else if !more {
+            // A change made while the batch travels sets it again.
             self.meta = false;
+        }
+        Some(Batch {
+            pages,
+            runs,
+            // Until every dirty page is on the disk the file may not grow
+            // past the ones that are.
+            size: if more {
+                self.size.min(u64::from(limit) * PAGE)
+            } else {
+                self.size
+            },
+            time_only,
+            mtime: shared.mtime_hint().unwrap_or_else(time::realtime_ns),
+        })
+    }
+
+    /// Takes a batch back once its pages are on the disk and recorded in
+    /// the file, or once that failed.
+    fn end(&mut self, vol: &Volume, batch: &Batch, outcome: Result<(), Errno>) {
+        for (index, _, _) in &batch.pages {
+            if let Some(page) = self.pages.get_mut(index) {
+                page.writing = false;
+            }
         }
         match outcome {
             Ok(()) => {
-                self.on_disk = self.on_disk.max(size);
-                WRITTEN.fetch_add(batch.len(), Ordering::Relaxed);
+                if !batch.time_only {
+                    self.on_disk = self.on_disk.max(batch.size);
+                }
+                WRITTEN.fetch_add(batch.pages.len(), Ordering::Relaxed);
             }
             Err(e) => {
                 // The data stays readable while it is in memory, as it
@@ -626,28 +656,117 @@ impl Cache {
                 // are someone else's from now on.
                 self.error = Some(e);
                 if vol.disk.is_broken() {
-                    for (index, _, _) in &batch {
-                        if let Some(page) = self.pages.get(index) {
-                            core::mem::forget(page.frame.clone());
-                        }
+                    for (_, _, frame) in &batch.pages {
+                        core::mem::forget(frame.clone());
                     }
                 }
                 let mut gone = 0;
-                for run in &mine {
+                let mut dirty = 0;
+                for run in &batch.runs {
                     for index in run.block..run.block + run.len {
                         gone += usize::from(self.pages.remove(&index).is_some());
+                        dirty += usize::from(self.dirty.remove(&index));
                     }
                 }
                 PAGES.fetch_sub(gone, Ordering::Relaxed);
-                vol.fs.lock().unplace(&mine);
+                DIRTY.fetch_sub(dirty, Ordering::Relaxed);
+                vol.fs.lock().unplace(&batch.runs);
             }
         }
-        true
     }
+}
 
-    fn flush(&mut self, vol: &Volume, shared: &Shared) {
-        while self.write_back(vol, shared) {}
+/// What one write-back carries to the disk.
+struct Batch {
+    /// The pages, by index: where each goes on the device and its frame,
+    /// held so that it outlives a page that is dropped meanwhile.
+    pages: Vec<(u32, u64, Frame)>,
+    /// The reserved runs those pages fill, to map into the file.
+    runs: Vec<Run>,
+    /// The size the file has once the batch is recorded.
+    size: u64,
+    /// Nothing is recorded: see [`Cache::begin`].
+    time_only: bool,
+    mtime: u64,
+}
+
+/// Writes a batch to the disk and records it in the file. The cache is
+/// not locked meanwhile: the file is read and written while the disk
+/// works.
+fn carry(vol: &Volume, shared: &Shared, batch: &Batch) -> Result<(), Errno> {
+    if !batch.pages.is_empty() {
+        // The last block of a file that was cut is written in place only
+        // once the cut is durable.
+        loop {
+            match vol.fs.lock().settle_cut(shared.ino) {
+                Err(FsError::Busy) => sched::yield_now(),
+                settled => break settled.map_err(errno)?,
+            }
+        }
+        // In order of device block: one request per stretch.
+        let mut list: Vec<(u64, PhysAddr)> = batch
+            .pages
+            .iter()
+            .map(|(_, at, frame)| (*at, frame.addr()))
+            .collect();
+        list.sort_unstable_by_key(|(at, _)| *at);
+        transfer(&vol.disk, true, &list).map_err(|e| {
+            klog!("disk: writing inode {}: {e:?}", shared.ino);
+            Errno::EIO
+        })?;
     }
+    if batch.time_only {
+        return Ok(());
+    }
+    vol.fs
+        .lock()
+        .written(shared.ino, &batch.runs, batch.size, batch.mtime)
+        .map_err(errno)
+}
+
+/// Locks a file's cache once no write-back of the file is under way.
+/// For whoever starts one, and for whoever takes pages or reserved
+/// blocks away: a truncation, a removal.
+fn lock_settled(shared: &Shared) -> crate::sync::MutexGuard<'_, Cache> {
+    loop {
+        let guard = shared.cache.lock();
+        if !shared.writing.load(Ordering::Acquire) {
+            return guard;
+        }
+        drop(guard);
+        shared
+            .settled
+            .wait_until(|| !shared.writing.load(Ordering::Acquire));
+    }
+}
+
+/// Writes one batch of the file's dirty pages to the disk and records it
+/// in the file. Returns whether there was anything to do.
+///
+/// One at a time per file: two batches under way could carry the same
+/// page, and the older copy could reach the disk last.
+fn write_back(vol: &Volume, shared: &Shared, data_only: bool) -> bool {
+    let batch = {
+        let mut cache = lock_settled(shared);
+        let Some(batch) = cache.begin(shared, data_only) else {
+            return false;
+        };
+        shared.writing.store(true, Ordering::Release);
+        batch
+    };
+    let outcome = carry(vol, shared, &batch);
+    {
+        let mut cache = shared.cache.lock();
+        cache.end(vol, &batch, outcome);
+        shared.writing.store(false, Ordering::Release);
+    }
+    shared.settled.wake_all();
+    true
+}
+
+/// Writes back everything the file has to write.
+fn flush_file(vol: &Volume, shared: &Shared, data_only: bool) {
+    while write_back(vol, shared, data_only) {}
 }
 
 /// Frames a failed transfer leaves: freed, unless the device was given
@@ -746,14 +865,17 @@ pub fn write(
     offset: Option<u64>,
 ) -> Result<(usize, u64), Errno> {
     let mut guard = shared.cache.lock();
-    let cache = &mut *guard;
-    cache.load(vol, shared)?;
+    guard.load(vol, shared)?;
     // Appending means "at the end, whatever it is by now": the size is
     // read under the lock the write is made under.
-    let start = offset.unwrap_or(cache.size);
+    let start = offset.unwrap_or(guard.size);
     let mut pos = start;
     let mut failure = None;
+    // The file's own dirty pages were written back to make room for the
+    // step that comes next.
+    let mut made_room = false;
     while io.remaining() > 0 && failure.is_none() {
+        let cache = &mut *guard;
         let within = (pos % PAGE) as usize;
         let bytes = io.remaining().min(WRITE_STEP * PAGE_SIZE - within);
         let Some(end) = pos.checked_add(bytes as u64).filter(|end| *end <= FILE_MAX) else {
@@ -767,18 +889,25 @@ pub fn write(
             if pos > old && old % PAGE != 0 && ((old / PAGE) as u32) < first {
                 cache.settle_end(vol, shared, (old / PAGE) as u32)?;
             }
-            match cache.prepare(vol, shared, first, last, pos, end) {
-                // Each reserved run holds a block back until it is
-                // written: writing this file's back may make the room.
-                Err(Errno::ENOSPC) if cache.dirty > 0 => {
-                    cache.flush(vol, shared);
-                    cache.prepare(vol, shared, first, last, pos, end)
-                }
-                other => other,
-            }
+            cache.prepare(vol, shared, first, last, pos, end)
         })();
         let mut prepared = match prepared {
             Ok(prepared) => prepared,
+            // Each reserved run holds a block back until it is written:
+            // writing this file's back may make the room. The cache is
+            // unlocked meanwhile, which a write does nowhere else: on a
+            // full disk, what another thread appends may land between
+            // two parts of this write.
+            Err(Errno::ENOSPC)
+                if !made_room
+                    && (!cache.dirty.is_empty() || shared.writing.load(Ordering::Acquire)) =>
+            {
+                made_room = true;
+                drop(guard);
+                flush_file(vol, shared, false);
+                guard = shared.cache.lock();
+                continue;
+            }
             Err(e) => {
                 failure = Some(e);
                 break;
@@ -831,12 +960,11 @@ pub fn write(
             let mut gone = 0;
             let mut dirty = 0;
             for index in prepared.fresh.iter().filter(|index| **index >= cut) {
-                if let Some(page) = cache.pages.remove(index) {
+                if cache.pages.remove(index).is_some() {
                     gone += 1;
-                    dirty += usize::from(page.dirty);
+                    dirty += usize::from(cache.dirty.remove(index));
                 }
             }
-            cache.dirty -= dirty;
             DIRTY.fetch_sub(dirty, Ordering::Relaxed);
             PAGES.fetch_sub(gone, Ordering::Relaxed);
             if prepared.runs.iter().any(|run| run.block + run.len > cut) {
@@ -844,6 +972,7 @@ pub fn write(
             }
         }
         cache.runs.append(&mut prepared.runs);
+        made_room = false;
         if at > pos {
             pos = at;
             if pos > cache.size {
@@ -865,7 +994,8 @@ pub fn truncate(vol: &Volume, shared: &Shared, size: u64) -> Result<(), Errno> {
     if size > FILE_MAX {
         return Err(Errno::EFBIG);
     }
-    let mut guard = shared.cache.lock();
+    // Pages and reserved blocks may go: not under a write-back's feet.
+    let mut guard = lock_settled(shared);
     let cache = &mut *guard;
     cache.load(vol, shared)?;
     let old = cache.size;
@@ -906,16 +1036,18 @@ pub fn size(vol: &Volume, shared: &Shared) -> Result<u64, Errno> {
 /// Writes the file's dirty pages to the disk and records them in the
 /// file. What makes them durable is the commit the caller asks for next.
 /// Fails if any write of this file was lost since the last call.
-pub fn flush(vol: &Volume, shared: &Shared) -> Result<(), Errno> {
-    let mut cache = shared.cache.lock();
-    cache.flush(vol, shared);
+///
+/// With `data_only` what is recorded is what reading the data back
+/// needs: not the time of a change that wrote over existing bytes.
+pub fn flush(vol: &Volume, shared: &Shared, data_only: bool) -> Result<(), Errno> {
+    flush_file(vol, shared, data_only);
     ROOM.wake_all();
-    cache.error.take().map_or(Ok(()), Err)
+    shared.cache.lock().error.take().map_or(Ok(()), Err)
 }
 
 /// Forgets everything of a file that is being removed.
 pub fn discard(vol: &Volume, shared: &Shared) {
-    let mut cache = shared.cache.lock();
+    let mut cache = lock_settled(shared);
     cache.drop_from(vol, 0);
     cache.meta = false;
     ROOM.wake_all();
@@ -929,7 +1061,7 @@ pub fn flush_all(vol: &Volume, every: bool) {
         if shared.wants.swap(false, Ordering::AcqRel) || every {
             // A batch at a time: whoever writes to the file gets in
             // between two of them.
-            while shared.cache.lock().write_back(vol, &shared) {
+            while write_back(vol, &shared, false) {
                 ROOM.wake_all();
             }
         }
@@ -951,7 +1083,7 @@ fn throttle(vol: &Volume, shared: &Shared) {
                 DIRTY.load(Ordering::Relaxed) <= limit || !FLUSHER.load(Ordering::Acquire)
             });
         } else {
-            shared.cache.lock().flush(vol, shared);
+            flush_file(vol, shared, false);
         }
     }
 }
@@ -981,7 +1113,12 @@ fn trim(vol: &Volume) {
 fn tidy(vol: &Volume) {
     for shared in vol.files() {
         if let Some(cache) = shared.cache.try_lock() {
-            if cache.pages.is_empty() && cache.dirty == 0 && !cache.meta && cache.error.is_none() {
+            if cache.pages.is_empty()
+                && cache.dirty.is_empty()
+                && !shared.writing.load(Ordering::Acquire)
+                && !cache.meta
+                && cache.error.is_none()
+            {
                 vol.forget(&shared, false);
             }
         }

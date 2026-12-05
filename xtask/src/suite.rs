@@ -440,6 +440,9 @@ const TESTS: &[Test] = &[
             "ok: and reads back as written, start to end",
             "ok: and in pieces from anywhere",
             "ok: and the rest of those pages is still the file's",
+            "ok: a file changed while it is synced reads as it was written",
+            "ok: and was synced many times meanwhile",
+            "ok: and holds at the end what its copy holds",
             "churn: ok",
             "page cache: ",
         ],
@@ -606,8 +609,8 @@ fn check_image(image: &Path, program: &str) -> Result<(), String> {
             }
             files += 1;
         }
-        if files != 7 {
-            return Err(format!("the manifest lists {files} files, not 7"));
+        if files != 8 {
+            return Err(format!("the manifest lists {files} files, not 8"));
         }
     }
     if program == "files" {

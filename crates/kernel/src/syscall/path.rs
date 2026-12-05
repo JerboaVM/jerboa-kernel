@@ -599,8 +599,8 @@ pub fn fallocate(c: &Caller, fd: usize, mode: usize, offset: usize, len: usize) 
     Ok(0)
 }
 
-pub fn fsync(c: &Caller, fd: usize) -> SysResult {
-    c.process.files.get(fd)?.file.sync().map(|()| 0)
+pub fn fsync(c: &Caller, fd: usize, data_only: bool) -> SysResult {
+    c.process.files.get(fd)?.file.sync(data_only).map(|()| 0)
 }
 
 pub fn sync() -> SysResult {
