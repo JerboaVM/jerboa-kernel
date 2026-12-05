@@ -14,6 +14,28 @@ use crate::{Arch, Options, PROGRAMS, build_kernel, build_program, root};
 /// initial RAM disk for an ELF kernel there, so the generic loader device
 /// puts the file at this address and the kernel is told on its command line.
 const ARM_PAYLOAD_ADDR: u64 = 0x4800_0000;
+/// Where the memory of QEMU's ARM64 machine starts.
+const ARM_RAM_BASE: u64 = 0x4000_0000;
+/// What the kernel and the device tree are left at the start of memory
+/// when the payload has to go lower than its usual place.
+const ARM_PAYLOAD_FLOOR: u64 = 16 << 20;
+
+/// Where a payload of `size` bytes goes in an ARM64 VM of `mem_mib`: the
+/// usual address, or as high as it fits in a VM too small for that. A
+/// payload outside memory is one the kernel cannot see, and it then says
+/// only that it has no program.
+fn arm_payload_addr(mem_mib: u32, size: u64) -> Result<u64, String> {
+    let top = ARM_RAM_BASE + (u64::from(mem_mib) << 20);
+    let room = (size + 0xfff) & !0xfff;
+    let highest = top
+        .checked_sub(room)
+        .map(|at| at & !0x1f_ffff)
+        .filter(|at| *at >= ARM_RAM_BASE + ARM_PAYLOAD_FLOOR)
+        .ok_or_else(|| {
+            format!("a program of {size} bytes does not fit in a VM of {mem_mib} MiB")
+        })?;
+    Ok(highest.min(ARM_PAYLOAD_ADDR))
+}
 
 /// A VMM the suite knows how to start.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -203,14 +225,15 @@ impl Vm<'_> {
             Arch::Aarch64 => {
                 c.args(["-machine", "virt,gic-version=3"]);
                 if let Some(payload) = self.payload {
+                    let addr = arm_payload_addr(self.mem_mib, size)?;
                     c.args([
                         "-device",
                         &format!(
-                            "loader,file={},addr={ARM_PAYLOAD_ADDR:#x},force-raw=on",
+                            "loader,file={},addr={addr:#x},force-raw=on",
                             payload.display()
                         ),
                     ]);
-                    cmdline.push_str(&format!("payload={ARM_PAYLOAD_ADDR:#x},{size} "));
+                    cmdline.push_str(&format!("payload={addr:#x},{size} "));
                 }
             }
             Arch::X86_64 => {
@@ -452,5 +475,29 @@ pub fn run_command(o: &Options) -> Result<u8, String> {
             "the VM stopped without an exit status (QEMU: {:?})",
             outcome.qemu_exit
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_payload_is_placed_inside_the_memory_of_the_vm() {
+        // The usual place whenever it fits.
+        assert_eq!(arm_payload_addr(256, 1 << 20), Ok(ARM_PAYLOAD_ADDR));
+        // A VM that ends before it: lower, whole, and clear of the kernel.
+        for mem in [24u32, 64, 128, 129] {
+            let size = 3 << 20;
+            let at = arm_payload_addr(mem, size).unwrap();
+            assert!(at >= ARM_RAM_BASE + ARM_PAYLOAD_FLOOR, "{mem}: {at:#x}");
+            assert!(
+                at + size <= ARM_RAM_BASE + (u64::from(mem) << 20),
+                "{mem}: {at:#x}"
+            );
+        }
+        // One that cannot hold it says so instead of booting without it.
+        assert!(arm_payload_addr(16, 8 << 20).is_err());
+        assert!(arm_payload_addr(64, 80 << 20).is_err());
     }
 }
