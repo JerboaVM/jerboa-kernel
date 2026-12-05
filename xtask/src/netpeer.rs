@@ -2,9 +2,12 @@
 //! sends back what it is sent, and a client that checks a guest does the
 //! same.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
-use std::sync::Arc;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -20,13 +23,145 @@ pub enum Net {
     /// A card, and a port of the guest reachable from the host, which
     /// connects to it and checks that what it sends comes back.
     Serve(u16),
+    /// A card on a switch of the harness, and a second VM on it that runs
+    /// the `net` program with these arguments: `{host}` is its address.
+    Peer(&'static [&'static str]),
+}
+
+/// What a card is plugged into.
+#[derive(Clone)]
+pub enum Link {
+    /// The VMM's user network: the guest is 10.0.2.15 and the host
+    /// 10.0.2.2. `forward` is a port of the host that leads to a port of
+    /// the guest.
+    User { forward: Option<(u16, u16)> },
+    /// A switch of the harness, on a socket.
+    Switch(PathBuf),
 }
 
 /// How a VM's card is set up.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Card {
-    /// A port of the host that leads to a port of the guest.
-    pub forward: Option<(u16, u16)>,
+    pub link: Link,
+    pub mac: [u8; 6],
+    pub ip: [u8; 4],
+    /// All zeros for a network that leads nowhere else.
+    pub gateway: [u8; 4],
+}
+
+impl Card {
+    pub fn user(forward: Option<(u16, u16)>) -> Card {
+        Card {
+            link: Link::User { forward },
+            mac: GUEST_MAC,
+            ip: GUEST_IP,
+            gateway: GATEWAY,
+        }
+    }
+
+    /// The card of machine `n` on the switch at `socket`: 10.0.3.n.
+    pub fn on_switch(socket: &Path, n: u8) -> Card {
+        Card {
+            link: Link::Switch(socket.to_path_buf()),
+            mac: [0x52, 0x54, 0x00, 0x00, 0x03, n],
+            ip: [10, 0, 3, n],
+            gateway: [0; 4],
+        }
+    }
+
+    pub fn dns(&self) -> Option<&'static str> {
+        matches!(self.link, Link::User { .. }).then_some(DNS)
+    }
+}
+
+/// A switch for the cards of several VMs: each connects to the socket
+/// and sends its frames with their length before them, 32 bits, big
+/// end first, as QEMU's `stream` network and Spark's `--net-unix` do. A
+/// frame goes to the port its destination was last heard from, or to all
+/// the others.
+pub struct Switch {
+    path: PathBuf,
+}
+
+impl Switch {
+    pub fn start(path: &Path) -> Result<Switch, String> {
+        let _ = std::fs::remove_file(path);
+        let listener = UnixListener::bind(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        // Spark connects only to a socket nobody else can reach.
+        std::fs::set_permissions(
+            path,
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+        std::thread::spawn(move || {
+            type Ports = Vec<Option<Arc<Mutex<UnixStream>>>>;
+            let ports: Arc<Mutex<Ports>> = Arc::default();
+            let learned: Arc<Mutex<HashMap<[u8; 6], usize>>> = Arc::default();
+            for stream in listener.incoming().flatten() {
+                let Ok(writer) = stream.try_clone() else {
+                    continue;
+                };
+                let me = {
+                    let mut ports = ports.lock().unwrap();
+                    ports.push(Some(Arc::new(Mutex::new(writer))));
+                    ports.len() - 1
+                };
+                let (ports, learned) = (ports.clone(), learned.clone());
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    let mut frame = Vec::new();
+                    loop {
+                        let mut len = [0u8; 4];
+                        if stream.read_exact(&mut len).is_err() {
+                            break;
+                        }
+                        let n = u32::from_be_bytes(len) as usize;
+                        // No frame is longer than a card's largest segment.
+                        if !(14..=1 << 17).contains(&n) {
+                            break;
+                        }
+                        frame.resize(n, 0);
+                        if stream.read_exact(&mut frame).is_err() {
+                            break;
+                        }
+                        let dst: [u8; 6] = frame[..6].try_into().unwrap();
+                        let src: [u8; 6] = frame[6..12].try_into().unwrap();
+                        learned.lock().unwrap().insert(src, me);
+                        let known = learned.lock().unwrap().get(&dst).copied();
+                        let to: Vec<Arc<Mutex<UnixStream>>> = {
+                            let ports = ports.lock().unwrap();
+                            match known {
+                                Some(port) if dst[0] & 1 == 0 => {
+                                    ports[port].iter().cloned().collect()
+                                }
+                                _ => ports
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(i, _)| *i != me)
+                                    .filter_map(|(_, p)| p.clone())
+                                    .collect(),
+                            }
+                        };
+                        for port in to {
+                            let mut port = port.lock().unwrap();
+                            // A port that went away drops what is sent it.
+                            let _ = port.write_all(&len).and_then(|()| port.write_all(&frame));
+                        }
+                    }
+                    ports.lock().unwrap()[me] = None;
+                });
+            }
+        });
+        Ok(Switch {
+            path: path.to_path_buf(),
+        })
+    }
+}
+
+impl Drop for Switch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 /// The guest's addresses on QEMU's user network.

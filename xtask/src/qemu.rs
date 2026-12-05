@@ -144,8 +144,7 @@ pub struct Vm<'a> {
     /// What a device is to do wrong, as Spark's `--fault` takes it; empty
     /// for nothing. Only on Spark.
     pub fault: &'a str,
-    /// The network card, for a VM that has one, on the VMM's user
-    /// network: the guest is 10.0.2.15 and the host 10.0.2.2.
+    /// The network card, for a VM that has one.
     pub net: Option<crate::netpeer::Card>,
 }
 
@@ -217,36 +216,36 @@ impl Vm<'_> {
         if !self.fault.is_empty() {
             c.arg("--fault").arg(self.fault);
         }
-        if let Some(card) = self.net {
-            use crate::netpeer::{DNS, GATEWAY, GUEST_IP, GUEST_MAC};
+        if let Some(card) = &self.net {
+            use crate::netpeer::Link;
             let dotted = |ip: [u8; 4]| ip.map(|b| b.to_string()).join(".");
-            let mac = GUEST_MAC.map(|b| format!("{b:02x}")).join(":");
-            let (guest, gateway) = (dotted(GUEST_IP), dotted(GATEWAY));
-            let forwards = card.forward.map_or(String::new(), |(host, port)| {
-                format!(
-                    r#"{{"protocol":"tcp","host_addr":"127.0.0.1","host_port":{host},"guest_addr":"{guest}","guest_port":{port}}}"#
-                )
-            });
-            // Spark's own user network, with the addresses QEMU's has.
-            // "development": the tests reach the host's loopback.
-            let json = format!(
-                r#"{{"mac":"{mac}","mtu":1500,"guest_ip":"{guest}","prefix":24,"gateway":"{gateway}","dns_ip":"{DNS}","forwards":[{forwards}],"policy":{{"mode":"development"}}}}"#
-            );
-            let path = root().join("target").join("xtask").join(format!(
-                "{}-{}-net.json",
-                std::process::id(),
-                self.arch.name()
-            ));
-            std::fs::write(&path, json).map_err(|e| format!("{}: {e}", path.display()))?;
-            c.arg("--net-user").arg(&path);
-            c.args([
-                "--mac",
-                &mac,
-                "--ip",
-                &format!("{guest}/24,{gateway},1500"),
-                "--dns",
-                DNS,
-            ]);
+            let mac = card.mac.map(|b| format!("{b:02x}")).join(":");
+            let (guest, gateway) = (dotted(card.ip), dotted(card.gateway));
+            match &card.link {
+                Link::User { forward } => {
+                    let dns = card.dns().unwrap_or_default();
+                    let forwards = forward.map_or(String::new(), |(host, port)| {
+                        format!(
+                            r#"{{"protocol":"tcp","host_addr":"127.0.0.1","host_port":{host},"guest_addr":"{guest}","guest_port":{port}}}"#
+                        )
+                    });
+                    // Spark's own user network, with the addresses QEMU's
+                    // has. "development": the tests reach the host's
+                    // loopback.
+                    let json = format!(
+                        r#"{{"mac":"{mac}","mtu":1500,"guest_ip":"{guest}","prefix":24,"gateway":"{gateway}","dns_ip":"{dns}","forwards":[{forwards}],"policy":{{"mode":"development"}}}}"#
+                    );
+                    let path = self.net_file();
+                    std::fs::write(&path, json).map_err(|e| format!("{}: {e}", path.display()))?;
+                    c.arg("--net-user").arg(&path);
+                    c.args(["--ip", &format!("{guest}/24,{gateway},1500"), "--dns", dns]);
+                }
+                Link::Switch(socket) => {
+                    c.arg("--net-unix").arg(socket);
+                    c.args(["--ip", &format!("{guest}/24")]);
+                }
+            }
+            c.args(["--mac", &mac]);
         }
         c.arg("--bootargs").arg(self.cmdline("")?);
         if self.gdb {
@@ -373,16 +372,24 @@ impl Vm<'_> {
                 "virtconsole,chardev=ctl",
             ]);
         }
-        if let Some(card) = self.net {
-            let forward = card.forward.map_or(String::new(), |(host, guest)| {
-                format!(",hostfwd=tcp:127.0.0.1:{host}-:{guest}")
-            });
-            let mac = crate::netpeer::GUEST_MAC
-                .map(|b| format!("{b:02x}"))
-                .join(":");
+        if let Some(card) = &self.net {
+            use crate::netpeer::Link;
+            let netdev = match &card.link {
+                Link::User { forward } => {
+                    let forward = forward.map_or(String::new(), |(host, guest)| {
+                        format!(",hostfwd=tcp:127.0.0.1:{host}-:{guest}")
+                    });
+                    format!("user,id=net0{forward}")
+                }
+                Link::Switch(socket) => format!(
+                    "stream,id=net0,server=off,addr.type=unix,addr.path={}",
+                    socket.display()
+                ),
+            };
+            let mac = card.mac.map(|b| format!("{b:02x}")).join(":");
             c.args([
                 "-netdev",
-                &format!("user,id=net0{forward}"),
+                &netdev,
                 "-device",
                 &format!("virtio-net-pci,netdev=net0,addr=2,disable-legacy=on,mac={mac}"),
             ]);
@@ -401,16 +408,34 @@ impl Vm<'_> {
     /// Who answers the control channel: the test's host, or a plain one
     /// for a VM that only needs its card configured.
     fn control(&self) -> Option<&Host> {
-        self.control.or(self.net.map(|_| &crate::control::PLAIN))
+        self.control
+            .or(self.net.as_ref().map(|_| &crate::control::PLAIN))
     }
 
     /// Where the control channel's socket is: short, because a socket's
     /// path has little room, and this VM's own.
     fn control_socket(&self) -> PathBuf {
         std::env::temp_dir().join(format!(
-            "jk-{}-{}.ctl",
+            "jk-{}-{}-{}.ctl",
             std::process::id(),
-            self.arch.name()
+            self.arch.name(),
+            self.number()
+        ))
+    }
+
+    /// What tells this VM's files from those of another the same harness
+    /// runs at the same time: the end of its address.
+    fn number(&self) -> u8 {
+        self.net.as_ref().map_or(0, |card| card.ip[3])
+    }
+
+    /// What Spark is told about its user network.
+    fn net_file(&self) -> PathBuf {
+        root().join("target").join("xtask").join(format!(
+            "{}-{}-{}-net.json",
+            std::process::id(),
+            self.arch.name(),
+            self.number()
         ))
     }
 
@@ -427,7 +452,7 @@ impl Vm<'_> {
             Some(host) if matches!(self.vmm, Vmm::Qemu) => Some(Session::listen(
                 &self.control_socket(),
                 host,
-                self.net.is_some(),
+                self.net.as_ref(),
             )?),
             _ => None,
         };
@@ -501,11 +526,7 @@ impl Vm<'_> {
             .rev()
             .find_map(|l| l.strip_prefix("jk: exit ")?.trim().parse().ok());
         // What the VMM was told about its network, if it was a file.
-        let _ = std::fs::remove_file(root().join("target").join("xtask").join(format!(
-            "{}-{}-net.json",
-            std::process::id(),
-            self.arch.name()
-        )));
+        let _ = std::fs::remove_file(self.net_file());
         Ok(Outcome {
             console,
             heard: session.map(Session::finish).unwrap_or_default(),
@@ -557,7 +578,7 @@ pub fn run_command(o: &Options) -> Result<u8, String> {
         disks: &o.disks,
         log_writes: None,
         fault: "",
-        net: o.net.then_some(crate::netpeer::Card { forward: None }),
+        net: o.net.then(|| crate::netpeer::Card::user(None)),
         smp: o.smp,
         mem_mib: o.mem_mib,
         append: &o.append,

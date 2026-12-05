@@ -1113,6 +1113,30 @@ const TESTS: &[Test] = &[
         net: Net::Serve(7000),
         control: None,
     },
+    // Two machines on a switch: one echoes, the other is the client the
+    // host test has, and tells the first to end.
+    Test {
+        name: "net-two-machines",
+        program: "net",
+        append: "",
+        args: &["host", "{host}", "7000", "quit"],
+        smp: 2,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: false,
+        exit: 0,
+        reject: &["KERNEL PANIC", "panicked"],
+        expect: &[
+            "ok: eight megabytes go to the host and come back intact",
+            "ok: fifty connections to the host, one after another",
+            "ok: datagrams go to the host and come back",
+            "net: ok",
+        ],
+        exit_or: &[],
+        fault: "",
+        net: Net::Peer(&["echo", "7000"]),
+        control: None,
+    },
     // A device that does wrong, against the real driver. Spark is asked
     // to misbehave; the kernel must say so, or carry on, and never hang.
     //
@@ -1463,7 +1487,12 @@ pub fn run(o: &Options) -> Result<u8, String> {
                     Net::Echo => netpeer::echo()?,
                     _ => 0,
                 };
-                let host = netpeer::GATEWAY.map(|b| b.to_string()).join(".");
+                let host = match t.net {
+                    Net::Peer(_) => [10, 0, 3, 1],
+                    _ => netpeer::GATEWAY,
+                }
+                .map(|b| b.to_string())
+                .join(".");
                 argv.extend(t.args.iter().map(|a| {
                     a.replace("{port}", &port.to_string())
                         .replace("{host}", &host)
@@ -1492,17 +1521,46 @@ pub fn run(o: &Options) -> Result<u8, String> {
             }
             let on_qemu = matches!(vmm, Vmm::Qemu);
             let served = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let socket = std::env::temp_dir().join(format!("jk-{}.sw", std::process::id()));
+            let mut switch = None;
             let card = match t.net {
                 Net::None => None,
-                Net::Echo => Some(Card { forward: None }),
+                Net::Echo => Some(Card::user(None)),
                 Net::Serve(guest) => {
                     let host = netpeer::free_port()?;
                     netpeer::check_served(host, timeout, served.clone());
-                    Some(Card {
-                        forward: Some((host, guest)),
-                    })
+                    Some(Card::user(Some((host, guest))))
+                }
+                Net::Peer(_) => {
+                    switch = Some(netpeer::Switch::start(&socket)?);
+                    Some(Card::on_switch(&socket, 2))
                 }
             };
+            // The other machine of a test between two: the same kernel
+            // and program, with its own arguments.
+            let peer_args: Vec<String> = match t.net {
+                Net::Peer(args) => std::iter::once(t.program)
+                    .chain(args.iter().copied())
+                    .map(String::from)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let peer = matches!(t.net, Net::Peer(_)).then(|| Vm {
+                arch,
+                vmm: &vmm,
+                kernel: &kernel,
+                payload: payload.as_deref(),
+                disks: &[],
+                log_writes: None,
+                fault: "",
+                net: Some(Card::on_switch(&socket, 1)),
+                smp: t.smp,
+                mem_mib: t.mem_mib,
+                append: "",
+                args: &peer_args,
+                gdb: false,
+                control: None,
+            });
             let vm = Vm {
                 arch,
                 vmm: &vmm,
@@ -1519,7 +1577,14 @@ pub fn run(o: &Options) -> Result<u8, String> {
                 gdb: false,
                 control: t.control,
             };
-            let out = vm.boot(Some(timeout), |_| {});
+            let (out, peer_out) = std::thread::scope(|scope| {
+                let peer = peer
+                    .as_ref()
+                    .map(|peer| scope.spawn(|| peer.boot(Some(timeout), |_| {})));
+                let out = vm.boot(Some(timeout), |_| {});
+                (out, peer.map(|p| p.join().expect("the peer's thread")))
+            });
+            drop(switch);
             // What the guest left on its root disk, seen from the host.
             let left = match (&out, t.root) {
                 // After a device that failed, the disk is as a power cut
@@ -1570,6 +1635,19 @@ pub fn run(o: &Options) -> Result<u8, String> {
                     .or((matches!(t.net, Net::Serve(_))
                         && !served.load(std::sync::atomic::Ordering::Acquire))
                     .then(|| "the host did not get back what it sent the guest".to_string()))
+                    .or(match &peer_out {
+                        Some(Err(why)) => Some(format!("the other machine: {why}")),
+                        Some(Ok(peer))
+                            if peer.guest_exit != Some(0)
+                                || !peer.console.iter().any(|l| l.contains("net: ok")) =>
+                        {
+                            Some(format!(
+                                "the other machine did not end well:\n{}",
+                                peer.console.join("\n")
+                            ))
+                        }
+                        _ => None,
+                    })
             };
             match problem {
                 None => {

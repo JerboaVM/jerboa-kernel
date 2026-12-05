@@ -65,7 +65,11 @@ pub struct Session {
 
 impl Session {
     /// Listens on `path` and serves whoever connects as `host` says.
-    pub fn listen(path: &Path, host: &Host, card: bool) -> Result<Session, String> {
+    pub fn listen(
+        path: &Path,
+        host: &Host,
+        card: Option<&crate::netpeer::Card>,
+    ) -> Result<Session, String> {
         let _ = std::fs::remove_file(path);
         let listener = UnixListener::bind(path).map_err(|e| format!("{}: {e}", path.display()))?;
         listener
@@ -84,22 +88,20 @@ impl Session {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
-            nets: if card {
-                vec![jk_core::control::Net {
-                    mac: crate::netpeer::GUEST_MAC,
+            nets: card
+                .iter()
+                .map(|card| jk_core::control::Net {
+                    mac: card.mac,
                     prefix: 24,
-                    addr: crate::netpeer::GUEST_IP,
-                    gateway: crate::netpeer::GATEWAY,
+                    addr: card.ip,
+                    gateway: card.gateway,
                     mtu: 1500,
-                }]
-            } else {
-                Vec::new()
-            },
-            dns: if card {
-                vec![crate::netpeer::DNS.to_string()]
-            } else {
-                Vec::new()
-            },
+                })
+                .collect(),
+            dns: card
+                .and_then(|card| card.dns())
+                .map(|dns| vec![dns.to_string()])
+                .unwrap_or_default(),
             ..Config::default()
         })
         .encode();

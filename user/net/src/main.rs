@@ -2,8 +2,10 @@
 //!
 //! Without arguments everything runs over the loopback. `host ADDR PORT`
 //! adds the network card: ADDR:PORT is a service on the other side that
-//! sends back what it is sent, over TCP and over UDP. `serve PORT` waits
-//! for one connection from outside and echoes it.
+//! sends back what it is sent, over TCP and over UDP; a last argument
+//! `quit` tells that service to end. `serve PORT` waits for one
+//! connection from outside and echoes it. `echo PORT` is that service:
+//! every connection and every datagram, until a connection says `quit`.
 //!
 //! Every check prints a line; the last line is `net: ok`.
 
@@ -297,9 +299,17 @@ fn bind_rules() {
     ok("a port is one listener's, is free once given up, and an address must be the machine's");
 }
 
-fn with_host(addr: &str, port: u16) {
+fn with_host(addr: &str, port: u16, quit: bool) {
     let target: SocketAddr = format!("{addr}:{port}").parse().expect("ADDR PORT");
-    let mut c = TcpStream::connect_timeout(&target, Duration::from_secs(10)).expect("connect to the host");
+    // Another machine may still be starting: tried again for a while.
+    let start = Instant::now();
+    let mut c = loop {
+        match TcpStream::connect_timeout(&target, Duration::from_secs(10)) {
+            Ok(c) => break c,
+            Err(e) if start.elapsed() > Duration::from_secs(20) => panic!("connect to the host: {e}"),
+            Err(_) => thread::sleep(Duration::from_millis(100)),
+        }
+    };
     c.write_all(b"jerboa").unwrap();
     let mut b = [0u8; 6];
     c.read_exact(&mut b).unwrap();
@@ -339,6 +349,45 @@ fn with_host(addr: &str, port: u16) {
         assert!(buf[..n] == data[..]);
     }
     ok("datagrams go to the host and come back");
+    if quit {
+        let mut c = TcpStream::connect(target).expect("connect to say quit");
+        c.write_all(b"quit").unwrap();
+        let mut end = Vec::new();
+        c.read_to_end(&mut end).expect("the service ends");
+        assert_eq!(end, b"bye");
+    }
+}
+
+fn echo(port: u16) {
+    let l = TcpListener::bind(("0.0.0.0", port)).expect("bind");
+    let u = UdpSocket::bind(("0.0.0.0", port)).expect("bind the datagrams");
+    println!("listening on {port}");
+    thread::spawn(move || {
+        let mut buf = vec![0u8; 65536];
+        while let Ok((n, from)) = u.recv_from(&mut buf) {
+            let _ = u.send_to(&buf[..n], from);
+        }
+    });
+    let mut served = 0u32;
+    for s in l.incoming() {
+        let mut s = s.expect("accept");
+        let mut first = [0u8; 4];
+        let n = s.read(&mut first).expect("read");
+        if &first[..n] == b"quit" {
+            s.write_all(b"bye").expect("write");
+            break;
+        }
+        served += 1;
+        thread::spawn(move || {
+            let mut buf = vec![0u8; 65536];
+            let mut n = n;
+            buf[..n].copy_from_slice(&first[..n]);
+            while n != 0 && s.write_all(&buf[..n]).is_ok() {
+                n = s.read(&mut buf).unwrap_or(0);
+            }
+        });
+    }
+    println!("echoed {served} connections");
 }
 
 fn serve(port: u16) {
@@ -365,8 +414,10 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("host") => {
-            with_host(&args[2], args[3].parse().expect("PORT"));
+            let quit = args.get(4).is_some_and(|a| a == "quit");
+            with_host(&args[2], args[3].parse().expect("PORT"), quit);
         }
+        Some("echo") => echo(args[2].parse().expect("PORT")),
         Some("serve") => serve(args[2].parse().expect("PORT")),
         _ => {
             echo_small();
