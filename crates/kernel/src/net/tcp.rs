@@ -557,7 +557,11 @@ impl TcpSock {
             }
             if space == 0 {
                 if nonblock {
-                    return if sent > 0 { Ok(sent) } else { Err(Errno::EAGAIN) };
+                    return if sent > 0 {
+                        Ok(sent)
+                    } else {
+                        Err(Errno::EAGAIN)
+                    };
                 }
                 let wake = self.hub.wait(None, || {
                     let inner = self.inner.lock();
@@ -924,7 +928,10 @@ pub fn input(src: Ip4, dst: Ip4, h: &Tcp, data: Bytes) {
         let (after, recycled) = {
             let mut inner = sock.inner.lock();
             let recycle = h.flags & 0x3f == SYN
-                && inner.tcb.as_ref().is_some_and(|t| t.state() == State::TimeWait);
+                && inner
+                    .tcb
+                    .as_ref()
+                    .is_some_and(|t| t.state() == State::TimeWait);
             if recycle {
                 // A new connection on the addresses of one that is over
                 // and only waits out late segments.

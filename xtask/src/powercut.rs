@@ -367,6 +367,7 @@ pub fn trial(o: &Options, arch: Arch, steps: u64, seed: u64) -> Result<String, S
         disks: &disks,
         log_writes: Some(&log),
         fault: "",
+        net: None,
         smp: o.smp,
         mem_mib: o.mem_mib,
         append: &o.append,

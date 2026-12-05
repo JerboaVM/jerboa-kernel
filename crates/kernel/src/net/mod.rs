@@ -157,8 +157,16 @@ pub fn init(nets: &[control::Net], dns: &[String]) {
             net.addr[3],
             net.prefix,
             nic.slot(),
-            if nic.checksums() { ", checksums by the device" } else { "" },
-            if nic.segments() { ", segments cut by the device" } else { "" },
+            if nic.checksums() {
+                ", checksums by the device"
+            } else {
+                ""
+            },
+            if nic.segments() {
+                ", segments cut by the device"
+            } else {
+                ""
+            },
         );
         list.push(Iface {
             nic: nic.clone(),
@@ -233,7 +241,11 @@ pub fn route(dst: Ip4, src: Ip4) -> Result<Route, Errno> {
     let iface = &list[index];
     Ok(Route {
         via: Via::Iface(index),
-        src: if src == ANY || src[0] == 127 { iface.addr } else { src },
+        src: if src == ANY || src[0] == 127 {
+            iface.addr
+        } else {
+            src
+        },
         mtu: iface.mtu,
         segments: iface.nic.segments(),
     })
@@ -307,7 +319,11 @@ fn send_arp(index: usize, op: u16, target_mac: Mac, target_ip: Ip4) {
         op,
         sender_mac: iface.nic.mac(),
         sender_ip: iface.addr,
-        target_mac: if op == ARP_REQUEST { [0; 6] } else { target_mac },
+        target_mac: if op == ARP_REQUEST {
+            [0; 6]
+        } else {
+            target_mac
+        },
         target_ip,
     }
     .write(&mut head[ETH_LEN..]);

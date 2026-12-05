@@ -134,7 +134,13 @@ fn with_socket<T>(
 pub fn bind(c: &Caller, fd: usize, addr: usize, len: usize) -> SysResult {
     with_socket(c, fd, |_, s| {
         let (ip, port) = read_addr(addr, len)
-            .map_err(|e| if e == Errno::ENETUNREACH { Errno::EADDRNOTAVAIL } else { e })?
+            .map_err(|e| {
+                if e == Errno::ENETUNREACH {
+                    Errno::EADDRNOTAVAIL
+                } else {
+                    e
+                }
+            })?
             .ok_or(Errno::EAFNOSUPPORT)?;
         match &s.proto {
             Proto::Tcp(t) => t.bind(ip, port)?,
@@ -146,7 +152,9 @@ pub fn bind(c: &Caller, fd: usize, addr: usize, len: usize) -> SysResult {
 
 pub fn listen(c: &Caller, fd: usize, backlog: usize) -> SysResult {
     with_socket(c, fd, |_, s| {
-        s.tcp().ok_or(Errno::EOPNOTSUPP)?.listen(backlog as i32 as isize as usize)?;
+        s.tcp()
+            .ok_or(Errno::EOPNOTSUPP)?
+            .listen(backlog as i32 as isize as usize)?;
         Ok(0)
     })
 }
@@ -208,9 +216,20 @@ pub fn getpeername(c: &Caller, fd: usize, addr: usize, len_ptr: usize) -> SysRes
     })
 }
 
-pub fn sendto(c: &Caller, fd: usize, mut io: UserIo, flags: usize, addr: usize, len: usize) -> SysResult {
+pub fn sendto(
+    c: &Caller,
+    fd: usize,
+    mut io: UserIo,
+    flags: usize,
+    addr: usize,
+    len: usize,
+) -> SysResult {
     with_socket(c, fd, |file, s| {
-        let to = if addr != 0 { read_addr(addr, len)? } else { None };
+        let to = if addr != 0 {
+            read_addr(addr, len)?
+        } else {
+            None
+        };
         s.send(&mut io, to, file.nonblocking(), flags as u32)
     })
 }
@@ -229,7 +248,11 @@ pub fn recvfrom(
         if let Some(from) = read.from {
             write_addr(s.v6, from, addr, len_ptr)?;
         }
-        Ok(if flags & MSG_TRUNC != 0 { read.len } else { read.copied })
+        Ok(if flags & MSG_TRUNC != 0 {
+            read.len
+        } else {
+            read.copied
+        })
     })
 }
 
@@ -240,7 +263,11 @@ fn send_one(file: &OpenFile, s: &Socket, msg: usize, flags: u32) -> SysResult {
     let name_len = uaccess::get_u32(&raw, 8) as usize;
     let iov = uaccess::get_u64(&raw, 16) as usize;
     let iov_len = uaccess::get_u64(&raw, 24) as usize;
-    let to = if name != 0 { read_addr(name, name_len)? } else { None };
+    let to = if name != 0 {
+        read_addr(name, name_len)?
+    } else {
+        None
+    };
     let mut io = UserIo::iovec(iov, iov_len)?;
     s.send(&mut io, to, file.nonblocking(), flags)
 }
@@ -261,7 +288,11 @@ fn recv_one(file: &OpenFile, s: &Socket, msg: usize, flags: u32) -> SysResult {
     // No ancillary data is ever delivered.
     uaccess::write_u64(msg + 40, 0)?;
     uaccess::write_u32(msg + 48, if read.truncated { MSG_TRUNC } else { 0 })?;
-    Ok(if flags & MSG_TRUNC != 0 { read.len } else { read.copied })
+    Ok(if flags & MSG_TRUNC != 0 {
+        read.len
+    } else {
+        read.copied
+    })
 }
 
 pub fn sendmsg(c: &Caller, fd: usize, msg: usize, flags: usize) -> SysResult {
@@ -364,7 +395,14 @@ fn read_timeval(addr: usize, len: usize) -> Result<u64, Errno> {
     Ok(sec * 1_000_000_000 + usec * 1000)
 }
 
-pub fn setsockopt(c: &Caller, fd: usize, level: usize, name: usize, value: usize, len: usize) -> SysResult {
+pub fn setsockopt(
+    c: &Caller,
+    fd: usize,
+    level: usize,
+    name: usize,
+    value: usize,
+    len: usize,
+) -> SysResult {
     with_socket(c, fd, |_, s| {
         let int = || -> Result<i32, Errno> {
             if len < 4 {
@@ -374,10 +412,12 @@ pub fn setsockopt(c: &Caller, fd: usize, level: usize, name: usize, value: usize
         };
         match (level, name, &s.proto) {
             (SOL_SOCKET, SO_RCVTIMEO, _) => {
-                s.rcv_timeout.store(read_timeval(value, len)?, Ordering::Relaxed);
+                s.rcv_timeout
+                    .store(read_timeval(value, len)?, Ordering::Relaxed);
             }
             (SOL_SOCKET, SO_SNDTIMEO, _) => {
-                s.snd_timeout.store(read_timeval(value, len)?, Ordering::Relaxed);
+                s.snd_timeout
+                    .store(read_timeval(value, len)?, Ordering::Relaxed);
             }
             (SOL_SOCKET, SO_REUSEADDR | SO_REUSEPORT, Proto::Tcp(t)) => {
                 let on = int()? != 0;
@@ -407,7 +447,11 @@ pub fn setsockopt(c: &Caller, fd: usize, level: usize, name: usize, value: usize
             }
             // Accepted: what they ask for is how this kernel behaves, or
             // changes nothing an application in a VM can observe.
-            (SOL_SOCKET, SO_REUSEADDR | SO_REUSEPORT | SO_BROADCAST | SO_KEEPALIVE | SO_SNDBUF | SO_LINGER, _) => {
+            (
+                SOL_SOCKET,
+                SO_REUSEADDR | SO_REUSEPORT | SO_BROADCAST | SO_KEEPALIVE | SO_SNDBUF | SO_LINGER,
+                _,
+            ) => {
                 int().or_else(|e| if name == SO_LINGER { Ok(0) } else { Err(e) })?;
             }
             (IPPROTO_TCP, TCP_NODELAY, Proto::Tcp(t)) => {
@@ -449,7 +493,14 @@ pub fn setsockopt(c: &Caller, fd: usize, level: usize, name: usize, value: usize
     })
 }
 
-pub fn getsockopt(c: &Caller, fd: usize, level: usize, name: usize, value: usize, len_ptr: usize) -> SysResult {
+pub fn getsockopt(
+    c: &Caller,
+    fd: usize,
+    level: usize,
+    name: usize,
+    value: usize,
+    len_ptr: usize,
+) -> SysResult {
     with_socket(c, fd, |_, s| {
         let room = uaccess::read_u32(len_ptr)? as usize;
         let mut out = [0u8; 16];
@@ -469,8 +520,12 @@ pub fn getsockopt(c: &Caller, fd: usize, level: usize, name: usize, value: usize
             (SOL_SOCKET, SO_ERROR) => {
                 int(s.tcp().and_then(|t| t.take_error()).map_or(0, |e| e.0));
             }
-            (SOL_SOCKET, SO_ACCEPTCONN) => int(i32::from(s.tcp().is_some_and(|t| t.is_listening()))),
-            (SOL_SOCKET, SO_REUSEADDR | SO_REUSEPORT) => int(i32::from(opts.is_some_and(|o| o.reuse))),
+            (SOL_SOCKET, SO_ACCEPTCONN) => {
+                int(i32::from(s.tcp().is_some_and(|t| t.is_listening())))
+            }
+            (SOL_SOCKET, SO_REUSEADDR | SO_REUSEPORT) => {
+                int(i32::from(opts.is_some_and(|o| o.reuse)))
+            }
             (SOL_SOCKET, SO_KEEPALIVE) => int(i32::from(opts.is_some_and(|o| o.keepalive))),
             (SOL_SOCKET, SO_SNDBUF) => int(opts.map_or(212_992, |o| o.snd_buf as i32)),
             (SOL_SOCKET, SO_RCVBUF) => int(match &s.proto {
@@ -485,8 +540,12 @@ pub fn getsockopt(c: &Caller, fd: usize, level: usize, name: usize, value: usize
                 len = 8;
             }
             (SOL_SOCKET, SO_RCVTIMEO | SO_SNDTIMEO) => {
-                let ns = if name == SO_RCVTIMEO { &s.rcv_timeout } else { &s.snd_timeout }
-                    .load(Ordering::Relaxed);
+                let ns = if name == SO_RCVTIMEO {
+                    &s.rcv_timeout
+                } else {
+                    &s.snd_timeout
+                }
+                .load(Ordering::Relaxed);
                 out[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
                 out[8..].copy_from_slice(&(ns % 1_000_000_000 / 1000).to_le_bytes());
                 len = 16;
@@ -494,7 +553,9 @@ pub fn getsockopt(c: &Caller, fd: usize, level: usize, name: usize, value: usize
             (IPPROTO_TCP, TCP_NODELAY) => int(i32::from(opts.ok_or(Errno::ENOPROTOOPT)?.nodelay)),
             (IPPROTO_TCP, TCP_MAXSEG) => int(s.tcp().ok_or(Errno::ENOPROTOOPT)?.mss() as i32),
             (IPPROTO_TCP, TCP_KEEPIDLE) => int(opts.ok_or(Errno::ENOPROTOOPT)?.keep_idle as i32),
-            (IPPROTO_TCP, TCP_KEEPINTVL) => int(opts.ok_or(Errno::ENOPROTOOPT)?.keep_interval as i32),
+            (IPPROTO_TCP, TCP_KEEPINTVL) => {
+                int(opts.ok_or(Errno::ENOPROTOOPT)?.keep_interval as i32)
+            }
             (IPPROTO_TCP, TCP_KEEPCNT) => int(opts.ok_or(Errno::ENOPROTOOPT)?.keep_count as i32),
             // `struct tcp_info` is not kept: who asks gets "no such option"
             // and falls back, which beats numbers that mean nothing.

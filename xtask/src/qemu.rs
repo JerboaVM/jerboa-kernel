@@ -144,6 +144,9 @@ pub struct Vm<'a> {
     /// What a device is to do wrong, as Spark's `--fault` takes it; empty
     /// for nothing. Only on Spark.
     pub fault: &'a str,
+    /// The network card, for a VM that has one. Only on QEMU, on its
+    /// user network: the guest is 10.0.2.15 and the host 10.0.2.2.
+    pub net: Option<crate::netpeer::Card>,
 }
 
 /// What a VM did.
@@ -324,7 +327,7 @@ impl Vm<'_> {
         }
         // The control channel in slot 1, as the contract puts it, on a
         // socket the harness answers.
-        if self.control.is_some() {
+        if self.control().is_some() {
             // Slot 1 is where QEMU puts a device of its own choosing, a
             // display or a network card, unless told not to.
             c.args(["-vga", "none", "-nic", "none"]);
@@ -339,6 +342,20 @@ impl Vm<'_> {
                 "virtconsole,chardev=ctl",
             ]);
         }
+        if let Some(card) = self.net {
+            let forward = card.forward.map_or(String::new(), |(host, guest)| {
+                format!(",hostfwd=tcp:127.0.0.1:{host}-:{guest}")
+            });
+            let mac = crate::netpeer::GUEST_MAC
+                .map(|b| format!("{b:02x}"))
+                .join(":");
+            c.args([
+                "-netdev",
+                &format!("user,id=net0{forward}"),
+                "-device",
+                &format!("virtio-net-pci,netdev=net0,addr=2,disable-legacy=on,mac={mac}"),
+            ]);
+        }
         // More options for one run, such as `-trace` of a device.
         if let Ok(extra) = std::env::var("JK_QEMU_ARGS") {
             c.args(extra.split_whitespace());
@@ -348,6 +365,12 @@ impl Vm<'_> {
             c.args(["-gdb", "tcp:127.0.0.1:1234", "-S"]);
         }
         Ok(c)
+    }
+
+    /// Who answers the control channel: the test's host, or a plain one
+    /// for a VM that only needs its card configured.
+    fn control(&self) -> Option<&Host> {
+        self.control.or(self.net.map(|_| &crate::control::PLAIN))
     }
 
     /// Where the control channel's socket is: short, because a socket's
@@ -369,10 +392,12 @@ impl Vm<'_> {
     ) -> Result<Outcome, String> {
         let mut command = self.command()?;
         // Before the VMM starts: it connects as it does.
-        let mut session = match self.control {
-            Some(host) if matches!(self.vmm, Vmm::Qemu) => {
-                Some(Session::listen(&self.control_socket(), host)?)
-            }
+        let mut session = match self.control() {
+            Some(host) if matches!(self.vmm, Vmm::Qemu) => Some(Session::listen(
+                &self.control_socket(),
+                host,
+                self.net.is_some(),
+            )?),
             _ => None,
         };
         let mut child = command
@@ -495,6 +520,7 @@ pub fn run_command(o: &Options) -> Result<u8, String> {
         disks: &o.disks,
         log_writes: None,
         fault: "",
+        net: o.net.then_some(crate::netpeer::Card { forward: None }),
         smp: o.smp,
         mem_mib: o.mem_mib,
         append: &o.append,

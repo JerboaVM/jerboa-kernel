@@ -379,6 +379,11 @@ impl<P: Payload> Tcb<P> {
     /// The application read `n` bytes of what was handed over.
     pub fn consumed(&mut self, n: usize) {
         self.rcv_queued = self.rcv_queued.saturating_sub(n);
+        if self.fin_rcvd {
+            // The peer sends no more: room is of no use to it, and it may
+            // not even be there to hear of it.
+            return;
+        }
         // Tell the peer once the window it knows of has grown by a good
         // part: two segments or half the buffer.
         let free = self.cfg.rcv_buf.saturating_sub(self.rcv_queued);
@@ -820,11 +825,13 @@ impl<P: Payload> Tcb<P> {
         }
         if h.flags & RST != 0 {
             if h.seq == self.rcv_nxt {
-                self.end(Some(if self.state == State::SynRcvd {
-                    Error::Refused
-                } else {
-                    Error::Reset
-                }));
+                self.end(match self.state {
+                    State::SynRcvd => Some(Error::Refused),
+                    // Both sides had closed: nothing was lost, and the
+                    // peer forgetting first is no error.
+                    State::TimeWait => None,
+                    _ => Some(Error::Reset),
+                });
             } else {
                 // In the window but not exact: whoever sent it must
                 // prove it knows where the connection is.

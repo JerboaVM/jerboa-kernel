@@ -6,6 +6,7 @@
 //! `virt` with GICv3 on ARM64, `q35` booted through PVH on x86_64.
 
 mod control;
+mod netpeer;
 mod powercut;
 mod qemu;
 mod suite;
@@ -114,6 +115,8 @@ pub struct Options {
     pub vmm: Option<qemu::VmmKind>,
     /// Disk images, the root disk first.
     pub disks: Vec<PathBuf>,
+    /// Give the VM a network card (`run` on QEMU).
+    pub net: bool,
     pub rest: Vec<String>,
 }
 
@@ -274,6 +277,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         timeout_secs: 0,
         vmm: None,
         disks: Vec::new(),
+        net: false,
         rest: Vec::new(),
     };
     let mut it = args.iter();
@@ -289,6 +293,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--smp" => o.smp = value("--smp")?.parse().map_err(|e| format!("--smp: {e}"))?,
             "--mem" => o.mem_mib = value("--mem")?.parse().map_err(|e| format!("--mem: {e}"))?,
             "--gdb" => o.gdb = true,
+            "--net" => o.net = true,
             "--append" => o.append = value("--append")?,
             "--filter" => o.filter = Some(value("--filter")?),
             "--timeout" => {
@@ -338,6 +343,7 @@ cargo xtask <command> [options]
                               is ../spark/target/{release,debug}/spark or $JK_SPARK
   --disk IMAGE                run: attach a disk image (repeatable; first is root)
   --gdb                       run: wait for a debugger on localhost:1234
+  --net                       run: give the VM a network card (QEMU's user network)
   --timeout SECONDS           run: stop the VM after this long
   --filter TEXT               test: only the tests whose name contains TEXT";
 

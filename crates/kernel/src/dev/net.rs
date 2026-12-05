@@ -223,7 +223,9 @@ impl Nic {
                 Ok(None) => break,
                 Err(_) => {
                     rx.broken = true;
-                    crate::klog!("net: the device broke the receive queue's rules and is no longer used");
+                    crate::klog!(
+                        "net: the device broke the receive queue's rules and is no longer used"
+                    );
                     break;
                 }
             };
@@ -343,7 +345,9 @@ impl Nic {
                 Ok(None) => break,
                 Err(_) => {
                     tx.broken = true;
-                    crate::klog!("net: the device broke the send queue's rules and is no longer used");
+                    crate::klog!(
+                        "net: the device broke the send queue's rules and is no longer used"
+                    );
                     break;
                 }
             }

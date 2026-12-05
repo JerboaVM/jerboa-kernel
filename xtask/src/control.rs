@@ -42,6 +42,17 @@ pub struct Host {
     pub heard: &'static [&'static str],
 }
 
+/// The host of a VM whose test says nothing about the channel but needs
+/// what it configures.
+pub const PLAIN: Host = Host {
+    answers: true,
+    hostname: "",
+    env: &[],
+    time: 1_750_000_000,
+    steps: &[],
+    heard: &[],
+};
+
 /// A channel being served.
 pub struct Session {
     path: PathBuf,
@@ -54,7 +65,7 @@ pub struct Session {
 
 impl Session {
     /// Listens on `path` and serves whoever connects as `host` says.
-    pub fn listen(path: &Path, host: &Host) -> Result<Session, String> {
+    pub fn listen(path: &Path, host: &Host, card: bool) -> Result<Session, String> {
         let _ = std::fs::remove_file(path);
         let listener = UnixListener::bind(path).map_err(|e| format!("{}: {e}", path.display()))?;
         listener
@@ -73,6 +84,22 @@ impl Session {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
+            nets: if card {
+                vec![jk_core::control::Net {
+                    mac: crate::netpeer::GUEST_MAC,
+                    prefix: 24,
+                    addr: crate::netpeer::GUEST_IP,
+                    gateway: crate::netpeer::GATEWAY,
+                    mtu: 1500,
+                }]
+            } else {
+                Vec::new()
+            },
+            dns: if card {
+                vec![crate::netpeer::DNS.to_string()]
+            } else {
+                Vec::new()
+            },
             ..Config::default()
         })
         .encode();

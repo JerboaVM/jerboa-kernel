@@ -698,3 +698,51 @@ fn no_more_is_sent_than_whoever_sends_has_room_for() {
         "the first window: ten segments"
     );
 }
+
+#[test]
+fn reading_what_is_left_after_both_closed_says_nothing_to_the_peer() {
+    let mut n = Net::established();
+    write(&mut n.a, &pattern(50_000, 4));
+    n.a.tcb.close();
+    n.secs(1);
+    // `b` has all of it, unread, and closes too: for TCP the connection
+    // is over, and `b` forgets it at once.
+    n.b.tcb.close();
+    n.secs(1);
+    assert_eq!(n.b.tcb.state(), State::Closed);
+    assert_eq!(n.a.tcb.state(), State::TimeWait);
+    let before = n.b.sent;
+    assert_eq!(read(&mut n.b).len(), 50_000);
+    n.flush(false);
+    assert_eq!(n.b.sent, before);
+
+    // The other way round: the side that waits out late segments reads
+    // late, and must not ask the side that is gone for more.
+    let mut n = Net::established();
+    write(&mut n.b, &pattern(300_000, 4));
+    n.secs(1);
+    n.a.tcb.close();
+    n.secs(1);
+    let mut got = read(&mut n.a).len();
+    n.secs(1);
+    n.b.tcb.close();
+    n.secs(1);
+    assert_eq!(n.b.tcb.state(), State::Closed);
+    assert_eq!(n.a.tcb.state(), State::TimeWait);
+    let before = n.a.sent;
+    got += read(&mut n.a).len();
+    n.flush(true);
+    assert_eq!(got, 300_000);
+    assert_eq!(n.a.sent, before, "no window update for a peer that closed");
+    // And a reset that reaches it there ends it quietly.
+    let rst = Tcp {
+        src: 2,
+        dst: 1,
+        seq: n.a.tcb.rcv_nxt,
+        flags: RST,
+        ..Tcp::default()
+    };
+    n.a.tcb.input(&rst, Vec::new(), n.now, &mut |_| {});
+    assert_eq!(n.a.tcb.state(), State::Closed);
+    assert_eq!(n.a.tcb.error(), None);
+}

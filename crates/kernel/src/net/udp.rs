@@ -239,7 +239,10 @@ impl UdpSock {
         let inner = self.inner.lock();
         if inner.bound {
             let mut socks = SOCKS.lock();
-            if socks.get(&inner.local.1).is_some_and(|s| Arc::ptr_eq(s, self)) {
+            if socks
+                .get(&inner.local.1)
+                .is_some_and(|s| Arc::ptr_eq(s, self))
+            {
                 socks.remove(&inner.local.1);
             }
         }

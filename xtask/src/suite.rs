@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::control::{self, Host, Say};
+use crate::netpeer::{self, Card, Net};
 use crate::powercut;
 use crate::qemu::{Vm, Vmm, VmmKind};
 use crate::symbols::Symbols;
@@ -40,6 +41,8 @@ struct Test {
     /// What a device is to do wrong, as Spark's `--fault` takes it; empty
     /// for nothing. Such a test runs on Spark, which is who can.
     fault: &'static str,
+    /// What the test asks of the network.
+    net: Net,
 }
 
 const TESTS: &[Test] = &[
@@ -63,6 +66,7 @@ const TESTS: &[Test] = &[
         ],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     Test {
@@ -79,6 +83,7 @@ const TESTS: &[Test] = &[
         expect: &["1 of 1 CPUs online", "raw: ok"],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     Test {
@@ -104,6 +109,7 @@ const TESTS: &[Test] = &[
         ],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     Test {
@@ -127,6 +133,7 @@ const TESTS: &[Test] = &[
         ],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     Test {
@@ -143,6 +150,7 @@ const TESTS: &[Test] = &[
         expect: &["threads: ok"],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     Test {
@@ -166,6 +174,7 @@ const TESTS: &[Test] = &[
         ],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     Test {
@@ -182,6 +191,7 @@ const TESTS: &[Test] = &[
         expect: &["signals: ok"],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     // A signal nobody handles ends the program with 128 + its number.
@@ -199,6 +209,7 @@ const TESTS: &[Test] = &[
         expect: &["signals: sending SIGTERM to myself"],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     Test {
@@ -215,6 +226,7 @@ const TESTS: &[Test] = &[
         expect: &["signals: reading a bad address"],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     Test {
@@ -238,6 +250,7 @@ const TESTS: &[Test] = &[
         ],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     Test {
@@ -254,6 +267,7 @@ const TESTS: &[Test] = &[
         expect: &["events: ok"],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     // Every system call at its edges: wrong arguments, bad addresses,
@@ -275,6 +289,7 @@ const TESTS: &[Test] = &[
         ],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     Test {
@@ -294,6 +309,7 @@ const TESTS: &[Test] = &[
         ],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     // The clock is read through the vDSO: with every system call echoed
@@ -312,6 +328,7 @@ const TESTS: &[Test] = &[
         expect: &["clock: read 3000 times without going back"],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     Test {
@@ -328,6 +345,7 @@ const TESTS: &[Test] = &[
         expect: &["go: ok"],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     Test {
@@ -350,6 +368,7 @@ const TESTS: &[Test] = &[
         ],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     Test {
@@ -372,6 +391,7 @@ const TESTS: &[Test] = &[
         ],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     Test {
@@ -388,6 +408,7 @@ const TESTS: &[Test] = &[
         expect: &["glibc-threads: ok"],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     // The Go runtime is the test: threads, futexes, preemption by signal
@@ -413,6 +434,7 @@ const TESTS: &[Test] = &[
         ],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     Test {
@@ -429,6 +451,7 @@ const TESTS: &[Test] = &[
         expect: &["go: ok"],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     // The disk driver against a real device: interrupts, several CPUs at
@@ -450,6 +473,7 @@ const TESTS: &[Test] = &[
         ],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     Test {
@@ -466,6 +490,7 @@ const TESTS: &[Test] = &[
         expect: &["selftest disk: ok"],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     // Booting from a disk, and everything a program does with files. The
@@ -489,6 +514,7 @@ const TESTS: &[Test] = &[
         ],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     Test {
@@ -530,6 +556,7 @@ const TESTS: &[Test] = &[
         ],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     Test {
@@ -546,6 +573,7 @@ const TESTS: &[Test] = &[
         expect: &["files: ok"],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     // The control channel, with the harness as the host. What the VMM
@@ -571,6 +599,7 @@ const TESTS: &[Test] = &[
         ],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: Some(&Host {
             answers: true,
             hostname: "burrow-7",
@@ -600,6 +629,7 @@ const TESTS: &[Test] = &[
         expect: &["ctl: listening", "ctl: signal 15"],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: Some(&Host {
             answers: true,
             hostname: "",
@@ -634,6 +664,7 @@ const TESTS: &[Test] = &[
         ],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: Some(&Host {
             answers: true,
             hostname: "",
@@ -664,6 +695,7 @@ const TESTS: &[Test] = &[
         expect: &["ctl: listening", "ctl: signal 10"],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: Some(&Host {
             answers: true,
             hostname: "",
@@ -689,6 +721,7 @@ const TESTS: &[Test] = &[
         expect: &["control: no configuration from the host (Silence); not starting"],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: Some(&Host {
             answers: false,
             hostname: "",
@@ -718,6 +751,7 @@ const TESTS: &[Test] = &[
         ],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: Some(&Host {
             answers: true,
             hostname: "",
@@ -747,6 +781,7 @@ const TESTS: &[Test] = &[
         ],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: Some(&Host {
             answers: true,
             hostname: "",
@@ -775,6 +810,7 @@ const TESTS: &[Test] = &[
         ],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     // A program of 70 MiB in a VM of 64, the least Spark gives: it runs
@@ -799,6 +835,7 @@ const TESTS: &[Test] = &[
         ],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     // A file of 40 MiB in the cache of a VM of 64, and then 40 MiB of
@@ -829,6 +866,7 @@ const TESTS: &[Test] = &[
         ],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     // The page cache: files changed at random against a copy of what
@@ -860,6 +898,7 @@ const TESTS: &[Test] = &[
         ],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     Test {
@@ -876,6 +915,7 @@ const TESTS: &[Test] = &[
         expect: &["churn: ok"],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     // A queue of eight entries holds two requests, so every transfer
@@ -896,6 +936,7 @@ const TESTS: &[Test] = &[
         expect: &["churn: ok"],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     Test {
@@ -915,6 +956,7 @@ const TESTS: &[Test] = &[
         ],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     // A program that faults must end as it would on Linux, 128 + SIGSEGV,
@@ -933,6 +975,7 @@ const TESTS: &[Test] = &[
         expect: &["fatal Page"],
         exit_or: &[],
         fault: "",
+        net: Net::None,
         control: None,
     },
     // A kernel panic must say where it happened, dump the kernel's state
@@ -956,6 +999,118 @@ const TESTS: &[Test] = &[
         ],
         exit_or: &[],
         fault: "",
+        net: Net::None,
+        control: None,
+    },
+    // Sockets. Over the loopback first: the whole of TCP and UDP with no
+    // device under them.
+    Test {
+        name: "net-loopback",
+        program: "net",
+        append: "",
+        args: &[],
+        smp: 4,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: false,
+        exit: 0,
+        reject: &["KERNEL PANIC", "panicked"],
+        expect: &[
+            "ok: a connection over the loopback carries a message and its answer, then end of file",
+            "ok: a connection to a port nobody listens on is refused, waiting or not",
+            "ok: megabytes cross both ways at once, intact, each side closing its half",
+            "ok: accept, read and write say when they would wait; a read gives up after its time",
+            "ok: a peer that closes with data unread resets the connection; writing then fails",
+            "ok: three hundred connections, a hundred of them at once, each answered",
+            "ok: datagrams keep their edges, a connected socket hears only its peer",
+            "ok: an IPv6 socket listens for IPv4, and says there is no way to an IPv6 address",
+            "ok: a port is one listener's, is free once given up, and an address must be the machine's",
+            "net: ok",
+        ],
+        exit_or: &[],
+        fault: "",
+        net: Net::None,
+        control: None,
+    },
+    Test {
+        name: "net-loopback-one-cpu",
+        program: "net",
+        append: "",
+        args: &[],
+        smp: 1,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: false,
+        exit: 0,
+        reject: &["KERNEL PANIC", "panicked"],
+        expect: &["net: ok"],
+        exit_or: &[],
+        fault: "",
+        net: Net::None,
+        control: None,
+    },
+    Test {
+        name: "net-loopback-little-memory",
+        program: "net",
+        append: "",
+        args: &[],
+        smp: 2,
+        mem_mib: 64,
+        disk_mib: 0,
+        root: false,
+        exit: 0,
+        reject: &["KERNEL PANIC", "panicked"],
+        expect: &["net: ok"],
+        exit_or: &[],
+        fault: "",
+        net: Net::None,
+        control: None,
+    },
+    // Then over the card, to a service on the host that sends back what
+    // it is sent.
+    Test {
+        name: "net-host",
+        program: "net",
+        append: "",
+        args: &["host", "{host}", "{port}"],
+        smp: 4,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: false,
+        exit: 0,
+        reject: &["KERNEL PANIC", "panicked"],
+        expect: &[
+            "ok: the host answers over the card",
+            "ok: eight megabytes go to the host and come back intact",
+            "ok: fifty connections to the host, one after another",
+            "ok: datagrams go to the host and come back",
+            "net: ok",
+        ],
+        exit_or: &[],
+        fault: "",
+        net: Net::Echo,
+        control: None,
+    },
+    // And the other way: the host connects to a port of the guest.
+    Test {
+        name: "net-served",
+        program: "net",
+        append: "",
+        args: &["serve", "7000"],
+        smp: 4,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: false,
+        exit: 0,
+        reject: &["KERNEL PANIC", "panicked"],
+        expect: &[
+            "listening on 7000",
+            "ok: a connection from outside is accepted and answered",
+            "net: ok",
+        ],
+        exit_or: &[],
+        fault: "",
+        net: Net::Serve(7000),
         control: None,
     },
     // A device that does wrong, against the real driver. Spark is asked
@@ -977,6 +1132,7 @@ const TESTS: &[Test] = &[
         expect: &["no configuration from the host"],
         exit_or: &[],
         fault: "control:drop@1/1",
+        net: Net::None,
         control: None,
     },
     // It never gives back the second, which says the program is about
@@ -996,6 +1152,7 @@ const TESTS: &[Test] = &[
         expect: &["std: ok"],
         exit_or: &[],
         fault: "control:drop@2/1",
+        net: Net::None,
         control: None,
     },
     // The disk answers one request with an error, well into the program's
@@ -1018,6 +1175,7 @@ const TESTS: &[Test] = &[
         expect: &["panicked at"],
         exit_or: &[],
         fault: "disk0:ioerr@400",
+        net: Net::None,
         control: None,
     },
     // The disk completes a request the driver never made: the driver
@@ -1039,6 +1197,7 @@ const TESTS: &[Test] = &[
         expect: &["the device broke the queue's rules and is no longer used"],
         exit_or: &[134],
         fault: "disk0:head@400",
+        net: Net::None,
         control: None,
     },
 ];
@@ -1265,6 +1424,11 @@ pub fn run(o: &Options) -> Result<u8, String> {
             let vmm = match Vmm::choose(asked, arch, t.disk_mib > 0 || t.root) {
                 // Spark answers the control channel itself: what the
                 // harness would say is not said there.
+                Ok(Vmm::Spark(_)) if t.net != Net::None => {
+                    println!("SKIP  {label}: the harness sets up a network card only on QEMU");
+                    skipped += 1;
+                    continue;
+                }
                 Ok(Vmm::Spark(_)) if t.control.is_some() => {
                     println!(
                         "SKIP  {label}: the harness is the host of the control channel only on QEMU"
@@ -1300,7 +1464,15 @@ pub fn run(o: &Options) -> Result<u8, String> {
                 } else {
                     t.program.to_string()
                 });
-                argv.extend(t.args.iter().map(|a| a.to_string()));
+                let port = match t.net {
+                    Net::Echo => netpeer::echo()?,
+                    _ => 0,
+                };
+                let host = netpeer::GATEWAY.map(|b| b.to_string()).join(".");
+                argv.extend(t.args.iter().map(|a| {
+                    a.replace("{port}", &port.to_string())
+                        .replace("{host}", &host)
+                }));
                 let _ = program;
             }
             // An empty disk of the test's own, sparse, gone when it ends.
@@ -1324,6 +1496,18 @@ pub fn run(o: &Options) -> Result<u8, String> {
                 disks.push(image);
             }
             let on_qemu = matches!(vmm, Vmm::Qemu);
+            let served = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let card = match t.net {
+                Net::None => None,
+                Net::Echo => Some(Card { forward: None }),
+                Net::Serve(guest) => {
+                    let host = netpeer::free_port()?;
+                    netpeer::check_served(host, timeout, served.clone());
+                    Some(Card {
+                        forward: Some((host, guest)),
+                    })
+                }
+            };
             let vm = Vm {
                 arch,
                 vmm: &vmm,
@@ -1332,6 +1516,7 @@ pub fn run(o: &Options) -> Result<u8, String> {
                 disks: &disks,
                 log_writes: None,
                 fault: t.fault,
+                net: card,
                 smp: t.smp,
                 mem_mib: t.mem_mib,
                 append: t.append,
@@ -1387,6 +1572,9 @@ pub fn run(o: &Options) -> Result<u8, String> {
                         })
                     }))
                     .or(left.map(|e| format!("the disk afterwards: {e}")))
+                    .or((matches!(t.net, Net::Serve(_))
+                        && !served.load(std::sync::atomic::Ordering::Acquire))
+                    .then(|| "the host did not get back what it sent the guest".to_string()))
             };
             match problem {
                 None => {
