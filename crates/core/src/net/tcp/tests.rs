@@ -746,3 +746,32 @@ fn reading_what_is_left_after_both_closed_says_nothing_to_the_peer() {
     assert_eq!(n.a.tcb.state(), State::Closed);
     assert_eq!(n.a.tcb.error(), None);
 }
+
+#[test]
+fn closing_before_the_answer_to_the_syn_is_acknowledged() {
+    // Found by the fuzzer: the close left the handshake state, the
+    // SYN+ACK was never repeated and the timer sent a byte from before
+    // the first one written.
+    let mut n = Net::new(cfg(), cfg());
+    let mut answers = 0;
+    n.filter = Some(Box::new(move |_, h, _| {
+        if h.flags & (SYN | ACK) == SYN | ACK {
+            answers += 1;
+            return answers > 1;
+        }
+        true
+    }));
+    // The SYN arrives and is answered; the answer is lost.
+    n.run(100 * MS);
+    assert_eq!(n.b.tcb.state(), State::SynRcvd);
+    n.b.tcb.close();
+    n.secs(10);
+    assert_eq!(n.a.tcb.state(), State::CloseWait);
+    assert!(n.a.tcb.peer_closed());
+    assert_eq!(n.b.tcb.state(), State::FinWait2);
+    n.a.tcb.close();
+    n.secs(5);
+    assert_eq!(n.a.tcb.state(), State::Closed);
+    assert_eq!(n.b.tcb.state(), State::Closed);
+    assert_eq!(n.b.tcb.error(), None);
+}

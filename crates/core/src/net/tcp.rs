@@ -397,7 +397,11 @@ impl<P: Payload> Tcb<P> {
     pub fn close(&mut self) {
         match self.state {
             State::SynSent => self.end(None),
-            State::SynRcvd | State::Established => {
+            // Before the peer has answered the SYN+ACK the FIN waits:
+            // the answer is still owed its repeats, and the FIN's
+            // number comes after it.
+            State::SynRcvd => self.fin_queued = true,
+            State::Established => {
                 self.fin_queued = true;
                 self.state = State::FinWait1;
             }
@@ -848,7 +852,11 @@ impl<P: Payload> Tcb<P> {
         }
         if self.state == State::SynRcvd {
             if lt(self.snd_una, h.ack) && le(h.ack, self.snd_max) {
-                self.state = State::Established;
+                self.state = if self.fin_queued {
+                    State::FinWait1
+                } else {
+                    State::Established
+                };
                 self.changed = true;
                 self.snd_wnd = usize::from(h.window) << self.snd_wscale;
                 self.max_wnd = self.snd_wnd;

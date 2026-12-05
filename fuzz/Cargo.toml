@@ -58,3 +58,17 @@ path = "fuzz_targets/control.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "net_wire"
+path = "fuzz_targets/net_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "net_tcp"
+path = "fuzz_targets/net_tcp.rs"
+test = false
+doc = false
+bench = false
