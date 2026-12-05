@@ -220,6 +220,8 @@ impl Volume {
         if let Err(e) = fs.sync().and_then(|()| fs.checkpoint()) {
             klog!("file system: the last sync failed: {e:?}");
         }
+        let [reads, writes, flushes] = self.disk.counts();
+        klog!("disk: {reads} reads, {writes} writes, {flushes} flushes");
         let cache = cache::usage();
         klog!(
             "page cache: {} pages held, {} read, {} written, {} given back",
@@ -514,11 +516,11 @@ impl File for DiskFile {
         cache::write(&self.node.vol, &self.node.shared, io, offset)
     }
 
-    fn sync(&self) -> Result<(), Errno> {
+    fn sync(&self, data_only: bool) -> Result<(), Errno> {
         // This file's pages, and then everything the file system has
         // pending: the names that lead to the file are part of it.
         let flushed = if self.node.kind == S_IFREG {
-            cache::flush(&self.node.vol, &self.node.shared)
+            cache::flush(&self.node.vol, &self.node.shared, data_only)
         } else {
             Ok(())
         };

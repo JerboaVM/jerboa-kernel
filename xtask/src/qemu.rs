@@ -263,6 +263,10 @@ impl Vm<'_> {
                 ),
             ]);
         }
+        // More options for one run, such as `-trace` of a device.
+        if let Ok(extra) = std::env::var("JK_QEMU_ARGS") {
+            c.args(extra.split_whitespace());
+        }
         c.arg("-append").arg(self.cmdline(&cmdline)?);
         if self.gdb {
             c.args(["-gdb", "tcp:127.0.0.1:1234", "-S"]);

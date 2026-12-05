@@ -8,7 +8,7 @@
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU16, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
 use jk_core::block::{BlockDevice, IoError, SECTOR, check_range};
 use jk_core::virtq::Seg;
@@ -98,6 +98,8 @@ pub struct Disk {
     /// Pieces of memory a request may carry here: what the queue holds.
     pieces: usize,
     slot: u8,
+    /// Requests handed to the device: reads, writes, flushes.
+    counts: [AtomicU64; 3],
 }
 
 /// Most entries of a disk's queue: what `disk.queue=` on the command line
@@ -154,6 +156,7 @@ impl Disk {
             discard_max,
             pieces: PIECES_MAX.min(size.saturating_sub(2)).max(1),
             slot: dev.slot(),
+            counts: [const { AtomicU64::new(0) }; 3],
         });
         let handler = disk.clone();
         dev.listen(irq, Arc::new(move || handler.interrupt()));
@@ -338,6 +341,14 @@ impl Disk {
                 state.done[slot as usize] = None;
                 let tell = state.vq.queue.needs_notify();
                 drop(state);
+                if let Some(count) = match kind {
+                    T_IN => Some(0),
+                    T_OUT => Some(1),
+                    T_FLUSH => Some(2),
+                    _ => None,
+                } {
+                    self.counts[count].fetch_add(1, Ordering::Relaxed);
+                }
                 if tell {
                     self.notifier.notify();
                 }
@@ -371,6 +382,12 @@ impl Disk {
             Some(S_UNSUPPORTED) => Err(IoError::Unsupported),
             _ => Err(IoError::Device),
         }
+    }
+
+    /// Requests handed to the device since boot: reads, writes and
+    /// flushes.
+    pub fn counts(&self) -> [u64; 3] {
+        [0, 1, 2].map(|i| self.counts[i].load(Ordering::Relaxed))
     }
 
     /// Pieces of memory one request of [`Disk::begin`] may carry.
