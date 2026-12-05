@@ -821,6 +821,68 @@ fn removal(root: &Path) {
     );
 }
 
+/// A write whose data ends in memory that is not there, over a part of
+/// the file that had nothing: what arrived is in the file and the rest
+/// reads as zeros, not as what the pages held before.
+fn short_write(root: &Path) {
+    use std::os::unix::fs::FileExt;
+    // Memory that was full of something else and is free again.
+    let junk = root.join("junk");
+    fs::write(&junk, vec![0xa5u8; 4 << 20]).unwrap();
+    fs::remove_file(&junk).unwrap();
+    // Three pages of data, the last of them taken away.
+    // SAFETY: an anonymous mapping of this function's own.
+    let src = unsafe {
+        let p = mmap(
+            std::ptr::null_mut(),
+            3 * PAGE,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        assert!(p as isize != -1);
+        std::slice::from_raw_parts_mut(p.cast::<u8>(), 3 * PAGE)
+    };
+    src[..2 * PAGE].copy_from_slice(&pattern(2 * PAGE, 77));
+    // SAFETY: the last page of the mapping above; nothing refers to it.
+    assert_eq!(unsafe { munmap(src.as_mut_ptr().add(2 * PAGE).cast(), PAGE) }, 0);
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(root.join("short"))
+        .unwrap();
+    f.set_len(8 * PAGE as u64).unwrap();
+    // From 100 bytes into the data: the second page of the file gets all
+    // but its last 100 bytes, and the third nothing.
+    // SAFETY: the kernel is given a range that ends in unmapped memory,
+    // which is the point; nothing here reads it.
+    let asked = unsafe { std::slice::from_raw_parts(src.as_ptr().add(100), 3 * PAGE - 100) };
+    let wrote = f.write_at(asked, PAGE as u64);
+    check(
+        "a write that runs into unmapped memory writes what came before it",
+        matches!(wrote, Ok(n) if n == 2 * PAGE - 100),
+    );
+    let mut back = vec![0xffu8; 8 * PAGE];
+    f.read_exact_at(&mut back, 0).unwrap();
+    let end = PAGE + 2 * PAGE - 100;
+    check(
+        "and the file holds that and zeros everywhere else",
+        back[..PAGE].iter().all(|b| *b == 0)
+            && back[PAGE..end] == src[100..2 * PAGE]
+            && back[end..].iter().all(|b| *b == 0),
+    );
+    // The same once it has been to the disk and back.
+    f.sync_all().unwrap();
+    check(
+        "and its length did not change",
+        f.metadata().unwrap().len() == 8 * PAGE as u64,
+    );
+    fs::remove_file(root.join("short")).unwrap();
+}
+
 fn errors(root: &Path) {
     check(
         "a missing file is not found",
@@ -988,6 +1050,7 @@ fn main() {
     names(&root);
     removal(&root);
     errors(&root);
+    short_write(&root);
     attributes(&root);
     threads(&root);
     // For whoever reads the disk after the VM is gone.

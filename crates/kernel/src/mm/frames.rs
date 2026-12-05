@@ -62,14 +62,20 @@ pub fn init(boot: &BootInfo) {
 
 /// Allocates `2^order` contiguous frames, zeroed.
 pub fn alloc(order: usize) -> Option<PhysAddr> {
-    let t = table();
-    let idx = t.buddy.lock().alloc(order)?;
-    ALLOCATED.fetch_add(1 << order, Ordering::Relaxed);
-    let pa = PhysAddr::from_pfn(t.base + idx);
+    let pa = alloc_stale(order)?;
     for i in 0..1usize << order {
         jk_hal::frame::zero(PhysAddr(pa.0 + (i * PAGE_SIZE) as u64));
     }
     Some(pa)
+}
+
+/// Allocates `2^order` contiguous frames that hold whatever their last
+/// owner left in them.
+fn alloc_stale(order: usize) -> Option<PhysAddr> {
+    let t = table();
+    let idx = t.buddy.lock().alloc(order)?;
+    ALLOCATED.fetch_add(1 << order, Ordering::Relaxed);
+    Some(PhysAddr::from_pfn(t.base + idx))
 }
 
 /// Frees frames from [`alloc`]. Panics on a double free or a wrong order:
@@ -108,11 +114,23 @@ impl Frame {
     /// the kernel itself, which needs some to give memory back: lists
     /// of pages to evict, requests to the disk.
     pub fn alloc() -> Option<Frame> {
+        let frame = Frame::alloc_stale()?;
+        jk_hal::frame::zero(frame.0);
+        Some(frame)
+    }
+
+    /// As [`Frame::alloc`], but the frame holds what its last owner left
+    /// in it: for a page that is about to be written from end to end,
+    /// by the disk or from the application's memory, where zeros would
+    /// be written only to be written over. Whoever asks answers for
+    /// nobody seeing the page before that, and for what is done with it
+    /// if the data does not all come.
+    pub fn alloc_stale() -> Option<Frame> {
         let (total, used) = usage();
         if total - used <= reserve(total) {
             return None;
         }
-        let pa = alloc(0)?;
+        let pa = alloc_stale(0)?;
         let t = table();
         t.refs[pa.pfn() - t.base].store(1, Ordering::Release);
         Some(Frame(pa))

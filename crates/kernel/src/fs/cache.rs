@@ -432,7 +432,9 @@ impl Cache {
         self.make_room(index..index + run.len, run.len as usize);
         let mut got: Vec<(u64, Frame)> = Vec::new();
         for i in 0..run.len {
-            match Frame::alloc() {
+            // The disk writes each of them whole, or the read fails and
+            // none is kept.
+            match Frame::alloc_stale() {
                 Some(frame) => got.push((run.physical + u64::from(i), frame)),
                 None => break,
             }
@@ -534,10 +536,19 @@ impl Cache {
                     for i in 0..run.len {
                         let page = run.block + i;
                         let start = u64::from(page) * PAGE;
-                        let frame = Frame::alloc().ok_or(Errno::ENOMEM)?;
                         // A page the write covers only in part keeps the
-                        // rest of what the file has there.
+                        // rest of what the file has there, or zeros. One
+                        // it covers whole is not zeroed first: the cache
+                        // stays locked until the data is in it, and
+                        // `write` drops the page, or zeroes what is left
+                        // of it, if the data does not all come.
                         let whole = pos <= start && end >= start + PAGE;
+                        let frame = if whole {
+                            Frame::alloc_stale()
+                        } else {
+                            Frame::alloc()
+                        }
+                        .ok_or(Errno::ENOMEM)?;
                         if !run.new && start < self.on_disk {
                             if whole {
                                 blind.push(page);
@@ -1237,8 +1248,12 @@ pub fn write(
                     at += arrived;
                     // Part of a piece may have been copied before the
                     // fault: past the end of the file that must not
-                    // stay, because what follows the end is zeros.
-                    let keep = at.max(cache.size);
+                    // stay, because what follows the end is zeros. A
+                    // page made for this write to fill whole was not
+                    // zeroed when it was made, and the file had nothing
+                    // there: all the copy did not reach is zeros.
+                    let made_whole = off == 0 && n == PAGE_SIZE && prepared.fresh.contains(&index);
+                    let keep = if made_whole { at } else { at.max(cache.size) };
                     let start = u64::from(index) * PAGE;
                     if keep < start + PAGE {
                         let used = keep.saturating_sub(start) as usize;

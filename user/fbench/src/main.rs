@@ -3,7 +3,8 @@
 //! Each line is one workload and one number. The program works in the
 //! directory given as its first argument (default `/work`), needs about
 //! 500 MiB there, and removes what it made. The second argument scales
-//! the sizes in percent (default 100).
+//! the sizes in percent (default 100). With a third, whatever it is,
+//! only the first workload runs.
 //!
 //! Not a test: the suite does not run it. It uses nothing but the
 //! standard library, so the same binary runs on any kernel that runs
@@ -80,6 +81,12 @@ fn main() {
     }
     f.sync_all().unwrap();
     rate("sequential write, 1 MiB calls, fsync at the end", big_mib * MIB, start);
+    // With a third argument, that is all: one workload alone, for whoever
+    // counts what the VMM did during it.
+    if std::env::args().nth(3).is_some() {
+        println!("fbench: done");
+        return;
+    }
 
     // The same in pages: the cost of a call matters.
     let small = root.join("small");
@@ -104,17 +111,25 @@ fn main() {
     rate("sequential read of the large file, 1 MiB calls", big_mib * MIB, start);
     std::hint::black_box(sum);
 
-    // A file that is in memory, twice: the second time is timed.
+    // A file that is in memory: read once to bring it, then timed over
+    // enough passes that the clock's grain and one stray interrupt do
+    // not decide the figure.
     let warm = sized(32).min(small_mib);
-    for round in 0..2 {
-        let start = Instant::now();
+    const PASSES: usize = 16;
+    let mut start = Instant::now();
+    for round in 0..=PASSES {
+        if round == 1 {
+            start = Instant::now();
+        }
         for i in 0..warm {
             s.read_exact_at(&mut buf, (i * MIB) as u64).unwrap();
         }
-        if round == 1 {
-            rate("read of a file in memory, 1 MiB calls", warm * MIB, start);
-        }
     }
+    rate(
+        "read of a file in memory, 1 MiB calls",
+        PASSES * warm * MIB,
+        start,
+    );
 
     // Pages read from all over a file in memory.
     let pages = small_mib * 256;
