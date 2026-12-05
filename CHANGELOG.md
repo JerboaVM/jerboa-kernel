@@ -226,12 +226,12 @@ yet: what follows is the part that exists.
 - The test driver starts VMs on Spark as well as on QEMU (`--vmm`), and
   attaches disks (`--disk`).
 
-Verified on an Apple Silicon Mac: `cargo test -p jk-core` (90 passed) and
+Verified on an Apple Silicon Mac: `cargo test -p jk-core` (107 passed) and
 `cargo test -p burrow` (5 passed); the randomized crash tests with 700 seeds
 (`BURROW_SOAK=700 cargo test -p jk-core burrow`, 29 passed in 388 s; soaks
 of 150 and 400 seeds each found a bug that the default run did not, both
 fixed and described in `burrow/tests.rs`); `cargo xtask test` and `cargo
-xtask test --release` (59 passed, 3 skipped: glibc on x86_64), where the
+xtask test --release` (81 passed, 3 skipped: glibc on x86_64), where the
 tests with a disk run on QEMU for x86_64 (TCG) and on Spark for ARM64
 (HVF); and the whole ARM64 suite on Spark, `cargo xtask test --arch aarch64
 --vmm spark` (31 passed, also with `--release`), which B2 had left
@@ -254,13 +254,29 @@ change to checksums the crash bench ran with 200 seeds
 (`BURROW_SOAK=200 cargo test -p jk-core burrow`, 34 passed in 81 s), and
 leaving out either the block's or the inode's checksum at commit fails
 twelve tests. The file benchmark ran fifteen times on each kernel on the
-same QEMU: the new kernel is faster in nine of twelve workloads, among
-them every write that ends in one `fsync` (+12% and +86% sequential, 22%
-random) and the write with `fdatasync` each (4%); it was 2.3 times slower
-appending with `fsync` each, 27% slower in `stat` and 2.8 times slower
-removing files. Run again after the journal's small transactions: 29%
-slower appending, 25% in `stat`, 2.9 times removing
-(`docs/benchmarks/b3-storage.md`).
+same QEMU: the new kernel is faster in eleven of twelve workloads, among
+them every write measured: the ones that end in one `fsync` (+17% and
++105% sequential, 25% random), the write with `fdatasync` each (2%) and
+the append with `fsync` each (4%); it is 1.7 times slower removing files
+(`docs/benchmarks/b3-storage.md`). The append was 2.3 times slower and
+then 29%: its transaction now carries the bytes the file grows by, so one
+flush makes it durable, and the page travels with the journal. A crash at
+any instant of it leaves the file as it was or grown with what was
+written, on the host's bench (`an_append_made_durable...`, where each of
+seven changes to the rules fails) and under the kernel (`cargo xtask
+powercut --release 300` with seeds 21 to 23, and 1500 steps with seed
+21: 23,104 disks at 9,719 instants; with the kernel made to forget the
+rule that keeps the journal's copy from coming back over newer bytes,
+seeds 21 and 22 fail). `stat` was 25% slower and is 11% faster; removing
+was 2.9 times slower.
+
+The power-cut workload now makes half of its appends short and half of
+its rewrites through a shared mapping made durable with `msync`; an
+`msync` that syncs nothing fails seeds 21 and 22. Booting a program from
+the disk takes the same time with the loader that maps it as with the
+one that read it whole, to the 10 ms the test driver reports
+(`disk-hello` 0.03 s and `disk-files` 0.16 s, twelve runs each on QEMU
+with HVF).
 
 - The control channel of the contract (`control.md`), on the virtio console
   in slot 1: `HELLO`, `CONFIG` (time, host name and environment applied;
@@ -285,10 +301,10 @@ Spark and with hardware virtualization, and a device that returns errors
 or breaks the queue's rules against the real driver (the queue's part is
 tested on the host).
 
-Known limits: an append made durable with `fsync` costs two flushes of the
-device where the C kernel makes one, because the data is flushed before
-the transaction that grows the file (24 µs of its 108 on the development
-machine); a write on a full disk that has to
+Known limits: an append longer than about 400 bytes, or one that crosses
+into a new block, made durable with `fsync` costs two flushes of the
+device, because the data is flushed before the transaction that grows
+the file; a write on a full disk that has to
 write the file's own pages back to make room unlocks the file meanwhile,
 so another thread's append can land between two parts of it.
 

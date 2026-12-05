@@ -23,46 +23,57 @@ the local build of `jerboa/kernel` (`PLATFORM=virt`).
 
 | Workload | C kernel | New kernel | |
 |---|---:|---:|---|
-| Sequential write, 1 MiB calls, `fsync` at the end | 3,355 MiB/s (3,319–3,399) | 3,877 MiB/s (3,756–3,912) | +16% |
-| Sequential write, 4 KiB calls, `fsync` at the end | 1,648 MiB/s (1,624–1,678) | 3,166 MiB/s (3,093–3,213) | +92% |
-| Sequential read of a 384 MiB file, 1 MiB calls | 5,401 MiB/s (5,260–5,480) | 10,703 MiB/s (10,379–10,880) | +98% |
-| Read of a file in memory, 1 MiB calls | 20,107 MiB/s (19,196–20,515) | 25,277 MiB/s (24,225–25,628) | +26% |
-| Random read, 4 KiB, file in memory | 1,447 ns (1,431–1,510) | 402 ns (394–715) | 3.6 times faster |
-| Random write, 4 KiB, `fsync` at the end | 2,894 ns (2,790–3,009) | 2,203 ns (2,146–2,253) | 24% faster |
-| Random write, 4 KiB, `fdatasync` each | 53.9 µs (52.7–55.7) | 51.9 µs (51.0–54.3) | 4% faster |
-| Append 128 bytes, `fsync` each | 84.0 µs (81.3–114.3) | 108.5 µs (105.9–140.7) | **29% slower** |
-| Create a 4 KiB file, `sync` at the end | 11.6 µs (11.3–19.3) | 6.7 µs (6.6–7.6) | 42% faster |
-| `stat` a file | 749 ns (718–771) | 940 ns (926–980) | **25% slower** |
-| Open, read and close a 4 KiB file | 9,930 ns (9,815–10,000) | 1,868 ns (1,861–1,912) | 5.3 times faster |
-| Remove a file, `sync` at the end | 1,530 ns (1,289–1,587) | 4,501 ns (4,416–5,140) | **2.9 times slower** |
+| Sequential write, 1 MiB calls, `fsync` at the end | 3,265 MiB/s (2,644–3,313) | 3,807 MiB/s (3,214–3,868) | +17% |
+| Sequential write, 4 KiB calls, `fsync` at the end | 1,618 MiB/s (1,385–1,675) | 3,317 MiB/s (3,020–3,387) | +105% |
+| Sequential read of a 384 MiB file, 1 MiB calls | 5,294 MiB/s (1,989–5,337) | 10,348 MiB/s (6,511–10,478) | +95% |
+| Read of a file in memory, 1 MiB calls | 20,319 MiB/s (19,652–20,694) | 27,881 MiB/s (25,618–28,823) | +37% |
+| Random read, 4 KiB, file in memory | 1,461 ns (1,441–1,515) | 406 ns (398–430) | 3.6 times faster |
+| Random write, 4 KiB, `fsync` at the end | 2,906 ns (2,809–3,109) | 2,190 ns (2,167–2,524) | 25% faster |
+| Random write, 4 KiB, `fdatasync` each | 53.8 µs (52.0–60.8) | 52.5 µs (50.3–56.2) | 2% faster |
+| Append 128 bytes, `fsync` each | 84.7 µs (81.6–90.6) | 81.1 µs (78.3–198.5) | 4% faster |
+| Create a 4 KiB file, `sync` at the end | 11.6 µs (11.3–19.6) | 5.6 µs (5.6–6.3) | 51% faster |
+| `stat` a file | 756 ns (734–796) | 671 ns (663–679) | 11% faster |
+| Open, read and close a 4 KiB file | 10,000 ns (9,869–10,400) | 1,616 ns (1,591–1,639) | 6.2 times faster |
+| Remove a file, `sync` at the end | 1,559 ns (1,329–1,639) | 2,633 ns (2,547–2,673) | **1.7 times slower** |
 
 The exit criterion of B3 is to beat the C kernel in sequential and random
-writes. It is met on this machine for the four write workloads that end in
-one `fsync` and for the write made durable with `fdatasync`; it is not met
-for the append made durable with `fsync`, which is 29% slower.
+writes. It is met on this machine for every write workload measured: the
+four that end in one `fsync`, the write made durable with `fdatasync` and
+the append made durable with `fsync`. The last two are within a few
+percent, less than the spread between runs: what is measured there is the
+flush of the host. One run of the fifteen took 198 µs per append on the
+new kernel; the next lowest was under 90.
 
 ## Where the new kernel is slower, and why
 
-- **Append and `fsync`.** It was 2.3 times slower (191.8 µs) and the
-  first explanation given here, the second flush, was wrong: taking that
-  flush out saved 9 µs. A trace of QEMU showed where the time went, the
-  write of the journal: 90 µs for three blocks against 10 µs for the
-  data block. The host alone shows the same with no VM: `pwrite` of
-  12 KiB at a place of the image file not written before takes 80 to
-  200 µs on this Mac, and 2 µs at a place written before; the journal
-  moved to a new place with every transaction. Transactions of a few
-  bytes are now one sector, eight to a block (`docs/BURROW.md`), and the
-  append costs 108.5 µs. What is left is the second flush, which is the
-  promise that a file never shows bytes the application did not write
-  (guarantee 4): the data is flushed before the transaction that grows
-  the file. With it taken out, which breaks that promise and is not
-  what ships, the append takes 88 µs. One flush would be enough if the
-  record carried a hash of the bytes it uncovers, verified at replay,
-  and writes over those bytes waited for the next record; not made.
-- **`stat`.** 0.2 µs more per call. Not profiled in the VM; on the host
-  the file system's part (look up a name and read its inode) is 0.5 µs.
-- **Remove.** Unlinking a file with nobody using it puts it on the list of
-  removed files and takes it off again, two more inode writes than needed.
+- **Remove.** 1.1 µs more per file. On the host the file system's part of
+  unlinking and freeing a file is 1.3 µs and its share of the `sync` 0.5;
+  what the kernel adds around them (the walk of the path, the pages of
+  the file, the list of files to free) was not profiled in the VM.
+
+## Where it was slower, and what was done
+
+- **Append and `fsync`.** It was 2.3 times slower (191.8 µs), then 29%
+  (108.5 µs) once transactions of a few bytes took one sector instead of
+  three blocks: a trace of QEMU had shown 90 µs for the journal's three
+  blocks, because a write to a place of the image file the host has not
+  written before takes 80 to 200 µs on this Mac against 2 µs at a place
+  written before, and the journal moved on with every transaction. What
+  was left was a second flush, the promise that a file never shows bytes
+  the application did not write: the data was flushed before the
+  transaction that grows the file. Now the transaction carries the bytes
+  the file grows by, so there is one flush, and the page and the sector
+  of journal travel together (`docs/BURROW.md`). With one flush and the
+  two writes one after the other it took 95 µs; together, 81.
+- **`stat`.** It was 25% slower (940 ns). Every read of an inode walked
+  the extent tree of the inode file to find its block; the place of each
+  block is now remembered. On the host, looking a name up and reading its
+  inode went from 582 ns to 265.
+- **Remove.** It was 2.9 times slower (4.5 µs). Besides the above, the
+  root block was encoded three times per file (a count, the head of two
+  lists) and is now written once per transaction; and removing a name
+  walked its whole directory block and cleared the whole free stretch it
+  joined. On the host, 3.9 µs to 1.3.
 
 ## What the measurements changed
 
@@ -80,6 +91,12 @@ Each line is a commit, with the figure of this benchmark before and after.
   `fdatasync` each 135 µs to 52 µs.
 - A transaction of a few bytes took three blocks of the journal; it
   takes one sector. Append with `fsync` each 191.8 µs to 108.5 µs.
+- A short append is carried by its transaction: one flush, and the page
+  sent with the journal. 108.5 µs to 81.1 µs.
+- The place of each block of inodes is remembered, the root block is
+  written once per transaction, and a name is removed without walking or
+  clearing more of its block than it held. `stat` 940 ns to 671; remove
+  4.5 µs to 2.6.
 - A `sync` wrote each file in a transfer of its own. Create 29.6 µs to
   6.9 µs.
 - The benchmark hung in 4 of 25 runs: a request that waited for room in

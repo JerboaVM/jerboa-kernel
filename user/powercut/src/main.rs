@@ -25,6 +25,43 @@ use model::{LEDGER, LEDGER_LEN, LEDGER_MAGIC, Model, NOISE, NOISE_SEED, Step, fi
 
 unsafe extern "C" {
     fn sync();
+    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+    fn msync(addr: *mut u8, len: usize, flags: i32) -> i32;
+    fn munmap(addr: *mut u8, len: usize) -> i32;
+}
+
+const PROT_READ_WRITE: i32 = 3;
+const MAP_SHARED: i32 = 1;
+const MS_SYNC: i32 = 4;
+
+/// Writes `data` over the start of the file through a shared mapping
+/// and makes it durable with `msync`.
+fn rewrite_mapped(file: &File, data: &[u8]) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let failed = || std::io::Error::last_os_error();
+    // SAFETY: a new mapping of `data.len()` bytes of a file at least
+    // that long; it is written inside its bounds and unmapped here.
+    unsafe {
+        let map = mmap(
+            std::ptr::null_mut(),
+            data.len(),
+            PROT_READ_WRITE,
+            MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        );
+        if map as isize == -1 {
+            return Err(failed());
+        }
+        std::ptr::copy_nonoverlapping(data.as_ptr(), map, data.len());
+        if msync(map, data.len(), MS_SYNC) != 0 {
+            return Err(failed());
+        }
+        if munmap(map, data.len()) != 0 {
+            return Err(failed());
+        }
+    }
+    Ok(())
 }
 
 fn stream(seed: u64, from: u64, to: u64) -> Vec<u8> {
@@ -64,9 +101,18 @@ fn run(dir: &Path, steps: u64, seed: u64) -> std::io::Result<()> {
                 file.sync_all()?;
             }
             Step::Rewrite { name, seed } => {
-                let file = OpenOptions::new().write(true).open(dir.join(name))?;
-                file.write_all_at(&stream(*seed, 0, model.files[name].len), 0)?;
-                file.sync_data()?;
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(dir.join(name))?;
+                let data = stream(*seed, 0, model.files[name].len);
+                // Half of them through a mapping of the file.
+                if seed % 2 == 1 && !data.is_empty() {
+                    rewrite_mapped(&file, &data)?;
+                } else {
+                    file.write_all_at(&data, 0)?;
+                    file.sync_data()?;
+                }
             }
             Step::Rename { from, to } => {
                 fs::rename(dir.join(from), dir.join(to))?;

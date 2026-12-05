@@ -59,7 +59,8 @@ pub enum Step {
     Create { name: String, seed: u64, len: u64 },
     /// More of the file's stream at its end. `fsync` of the file.
     Append { name: String, to: u64 },
-    /// Another stream over the same length. `fdatasync`.
+    /// Another stream over the same length. `fdatasync`, or `msync` of a
+    /// shared mapping when the seed is odd.
     Rewrite { name: String, seed: u64 },
     /// A new name. `fsync` of the directory.
     Rename { from: String, to: String },
