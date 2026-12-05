@@ -26,6 +26,7 @@ unsafe extern "C" {
     fn munmap(addr: *mut c_void, len: usize) -> i32;
     fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
     fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
+    fn mremap(addr: *mut c_void, old: usize, new: usize, flags: i32, ...) -> *mut c_void;
 }
 
 const EFAULT: i32 = 14;
@@ -34,6 +35,9 @@ const PROT_WRITE: i32 = 2;
 const MAP_SHARED: i32 = 1;
 const MAP_PRIVATE: i32 = 2;
 const MADV_DONTNEED: i32 = 4;
+const MAP_ANONYMOUS: i32 = 0x20;
+const MAP_FIXED: i32 = 0x10;
+const MREMAP_MAYMOVE: i32 = 1;
 const PAGE: usize = 4096;
 
 /// Maps `len` bytes of `f` from `offset`.
@@ -347,6 +351,59 @@ fn mapped(root: &Path) {
     );
     // SAFETY: as above.
     unsafe { munmap(m.as_mut_ptr().cast(), len) };
+
+    // A mapping made longer goes on being the file, where it is if there
+    // is room and somewhere else if there is not; a page the program
+    // changed keeps the change.
+    // SAFETY: mappings this program makes and gives up here.
+    unsafe {
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&f);
+        let rw = PROT_READ | PROT_WRITE;
+        // Memory right after the mapping, so that it cannot grow in place.
+        let area = mmap(
+            std::ptr::null_mut(),
+            8 * PAGE,
+            rw,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        let m = mmap(area, 4 * PAGE, rw, MAP_PRIVATE | MAP_FIXED, fd, PAGE as i64);
+        assert!(area as isize != -1 && m == area);
+        let bytes = m.cast::<u8>();
+        *bytes.add(PAGE + 3) = !data[2 * PAGE + 3];
+        let first = *bytes;
+        let stay = mremap(m, 4 * PAGE, 64 * PAGE, 0);
+        let moved = mremap(m, 4 * PAGE, 64 * PAGE, MREMAP_MAYMOVE);
+        let ok =
+            stay as isize == -1 && moved as isize != -1 && moved != m && first == data[PAGE] && {
+                let all = std::slice::from_raw_parts(moved.cast::<u8>(), 64 * PAGE);
+                all[PAGE + 3] == !data[2 * PAGE + 3]
+                    && all[..PAGE + 3] == data[PAGE..2 * PAGE + 3]
+                    && all[PAGE + 4..] == data[2 * PAGE + 4..65 * PAGE]
+            };
+        check("a mapping of a file moved and made longer", ok);
+        // In place: nothing follows it where it went.
+        let grown = mremap(moved, 64 * PAGE, 80 * PAGE, MREMAP_MAYMOVE);
+        let ok = grown as isize != -1 && {
+            let all = std::slice::from_raw_parts(grown.cast::<u8>(), 80 * PAGE);
+            all[PAGE + 3] == !data[2 * PAGE + 3] && all[64 * PAGE..] == data[65 * PAGE..81 * PAGE]
+        };
+        // A page that was only read moved as the page cache's own: a
+        // write to it now must still not reach the file.
+        *grown.cast::<u8>() = !data[PAGE];
+        let mut byte = [0u8; 1];
+        f.read_exact_at(&mut byte, PAGE as u64).unwrap();
+        let ok = ok && byte[0] == data[PAGE] && *grown.cast::<u8>() == !data[PAGE];
+        check("and made longer again", ok);
+        let less = mremap(grown, 80 * PAGE, 2 * PAGE, 0);
+        check(
+            "and shorter",
+            less == grown && *less.cast::<u8>().add(PAGE + 3) == !data[2 * PAGE + 3],
+        );
+        munmap(less, 2 * PAGE);
+        munmap(area, 8 * PAGE);
+    }
 
     // A file that ends in the middle of a page: zeros to the end of it.
     let short = root.join("mapped-short");

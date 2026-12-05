@@ -124,8 +124,9 @@ yet: what follows is the part that exists.
   the first write. A shared read-only mapping follows what is written to
   the file. `read` into, and `write` from, memory that is a mapping not
   yet touched works, the mapping of the same file included. Before, a
-  mapping was a copy of the whole range made at `mmap`. Changed with it:
-  `mremap` of a file mapping is `EFAULT` (it moved the copy before).
+  mapping was a copy of the whole range made at `mmap`. `mremap` moves
+  and resizes a mapping of a file, which goes on being the file as far
+  as it now reaches (before, the part added was zeros).
   Verified by `cargo xtask test --filter disk-files` on both
   architectures; four mutations of the fault path (a kernel fault that
   sleeps, no second copy after the page is brought, the cache's frame

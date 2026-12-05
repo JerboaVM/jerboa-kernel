@@ -209,8 +209,8 @@ copy fails, the caller lets go of what it holds, brings the page
 that copies with a sleeping lock held, and does this itself; every other
 copy gets it from `uaccess`.
 
-Not done: a shared mapping that can be written (refused with `ENODEV`),
-`mremap` of a file mapping (`EFAULT`), and `SIGBUS` for a page wholly past
+Not done: a shared mapping that can be written (refused with `ENODEV`)
+and `SIGBUS` for a page wholly past
 the end of the file (it reads as zeros).
 
 **The program itself** is mapped the same way: each segment of the file

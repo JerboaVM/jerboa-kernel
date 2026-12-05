@@ -101,7 +101,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `mmap` | 9 | 222 | partial | anonymous memory and files; a shared mapping of a file that can be written is ENODEV; past the end of the file a page is zeros, not SIGBUS |
 | `munmap` | 11 | 215 | full |  |
 | `mprotect` | 10 | 226 | full |  |
-| `mremap` | 25 | 216 | partial | anonymous mappings; MREMAP_DONTUNMAP is refused |
+| `mremap` | 25 | 216 | partial | anonymous memory and files; MREMAP_DONTUNMAP is refused |
 | `madvise` | 28 | 233 | partial | MADV_DONTNEED and MADV_FREE release the pages; other advice is accepted without effect |
 | `mincore` | 27 | 232 | partial | reports every mapped page as resident |
 | `mlock` | 149 | 228 | stub | accepted: memory is never swapped |

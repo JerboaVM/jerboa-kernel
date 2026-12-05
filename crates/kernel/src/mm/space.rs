@@ -93,7 +93,18 @@ struct Mapping {
 impl Mapping {
     /// The mapping that starts `skip` bytes into this one.
     fn tail(&self, skip: usize) -> Mapping {
-        let backing = match &self.backing {
+        Mapping {
+            end: self.end,
+            perm: self.perm,
+            backing: self.backing.after(skip),
+        }
+    }
+}
+
+impl Backing {
+    /// What backs the memory `skip` bytes into a mapping backed by this.
+    fn after(&self, skip: usize) -> Backing {
+        match self {
             Backing::Anonymous => Backing::Anonymous,
             Backing::Payload { addr, len } => Backing::Payload {
                 addr: PhysAddr(addr.0 + skip as u64),
@@ -113,11 +124,60 @@ impl Mapping {
                 len: len.saturating_sub(skip),
                 shared: *shared,
             },
-        };
-        Mapping {
-            end: self.end,
-            perm: self.perm,
-            backing,
+        }
+    }
+
+    /// The same for a mapping of `size` bytes that is resized to
+    /// `new_size`: memory stays memory, and a file goes on being the
+    /// file for as far as the mapping now reaches. `None` for what cannot
+    /// be resized: a mapping only part of which is a file, or the
+    /// kernel's own pages.
+    fn resized(&self, size: usize, new_size: usize) -> Option<Backing> {
+        match self {
+            Backing::Anonymous => Some(Backing::Anonymous),
+            Backing::File {
+                node,
+                offset,
+                len,
+                shared,
+            } if *len >= size => {
+                offset.checked_add(new_size as u64)?;
+                Some(Backing::File {
+                    node: node.clone(),
+                    offset: *offset,
+                    len: new_size,
+                    shared: *shared,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a mapping of `size` bytes backed by this and one backed by
+    /// `next` right after it are one mapping in two pieces.
+    fn continues(&self, size: usize, next: &Backing) -> bool {
+        match (self, next) {
+            (Backing::Anonymous, Backing::Anonymous) => true,
+            (
+                Backing::File {
+                    node,
+                    offset,
+                    len,
+                    shared,
+                },
+                Backing::File {
+                    node: next_node,
+                    offset: next_offset,
+                    shared: next_shared,
+                    ..
+                },
+            ) => {
+                Arc::ptr_eq(node, next_node)
+                    && shared == next_shared
+                    && *len == size
+                    && offset.checked_add(size as u64) == Some(*next_offset)
+            }
+            _ => false,
         }
     }
 }
@@ -356,11 +416,16 @@ impl AddressSpace {
             .filter(|e| *e <= USER_END)
             .ok_or(Errno::EINVAL)?;
         let mut inner = self.inner.lock();
-        // The whole old range must be one piece of anonymous memory.
-        let (_, m) = inner.find(old).ok_or(Errno::EFAULT)?;
-        if m.end < old_end || !matches!(m.backing, Backing::Anonymous) {
+        // The whole old range must be one piece, of memory or of a file.
+        let (start, m) = inner.find(old).ok_or(Errno::EFAULT)?;
+        if m.end < old_end {
             return Err(Errno::EFAULT);
         }
+        let backing = m
+            .backing
+            .after(old - start)
+            .resized(old_len, new_len)
+            .ok_or(Errno::EFAULT)?;
         let perm = m.perm;
         if let Some(target) = fixed {
             if target % PAGE_SIZE != 0
@@ -374,7 +439,7 @@ impl AddressSpace {
                 return Err(Errno::EINVAL);
             }
             inner.remove(target, target + new_len);
-            inner.relocate(old, old_len.min(new_len), target, new_len, perm)?;
+            inner.relocate(old, old_len.min(new_len), target, new_len, perm, backing)?;
             if old_len > new_len {
                 inner.remove(old + new_len, old_end);
             }
@@ -394,7 +459,7 @@ impl AddressSpace {
                 Mapping {
                     end: old + new_len,
                     perm,
-                    backing: Backing::Anonymous,
+                    backing: backing.after(old_len),
                 },
             );
             inner.merge(old_end);
@@ -405,7 +470,7 @@ impl AddressSpace {
             return Err(Errno::ENOMEM);
         }
         let target = inner.find_gap(new_len).ok_or(Errno::ENOMEM)?;
-        inner.relocate(old, old_len, target, new_len, perm)?;
+        inner.relocate(old, old_len, target, new_len, perm, backing)?;
         Ok(target)
     }
 
@@ -762,6 +827,7 @@ impl Inner {
         new: usize,
         new_len: usize,
         perm: Perm,
+        backing: Backing,
     ) -> Result<(), Errno> {
         self.split(old);
         self.split(old + len);
@@ -778,7 +844,7 @@ impl Inner {
             Mapping {
                 end: new + new_len,
                 perm,
-                backing: Backing::Anonymous,
+                backing,
             },
         );
         let mut pages = alloc::vec::Vec::new();
@@ -788,6 +854,16 @@ impl Inner {
         for (va, pa) in pages {
             let frame = Frame::from_raw(pa);
             let to = new + (va - old);
+            // A frame that is somebody else's as well, the page cache's
+            // or another address space's, stays read-only: a write must
+            // fault to get its own.
+            let prot = prot.map(|prot| {
+                if frame.refs() > 1 {
+                    prot.without(Prot::WRITE)
+                } else {
+                    prot
+                }
+            });
             match prot {
                 Some(prot) => match self.table.map(to, frame.addr(), prot) {
                     Ok(()) => {
@@ -840,23 +916,25 @@ impl Inner {
     }
 
     /// Joins the mapping that starts at `at` with the one that ends there
-    /// when both are anonymous and have the same permissions, so that a
-    /// program that maps or protects page by page does not leave one
-    /// mapping per page behind.
+    /// when they have the same permissions and are both anonymous, or one
+    /// file where the first leaves off, so that a program that maps or
+    /// protects page by page does not leave one mapping per page behind.
     fn merge(&mut self, at: usize) {
         let Some(next) = self.mappings.get(&at).cloned() else {
             return;
         };
-        let Some((_, prev)) = self.mappings.range_mut(..at).next_back() else {
+        let Some((start, prev)) = self.mappings.range_mut(..at).next_back() else {
             return;
         };
         if prev.end == at
             && prev.perm == next.perm
-            && matches!(
-                (&prev.backing, &next.backing),
-                (Backing::Anonymous, Backing::Anonymous)
-            )
+            && prev.backing.continues(at - *start, &next.backing)
         {
+            if let (Backing::File { len, .. }, Backing::File { len: more, .. }) =
+                (&mut prev.backing, &next.backing)
+            {
+                *len += *more;
+            }
             prev.end = next.end;
             self.mappings.remove(&at);
         }

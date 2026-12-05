@@ -432,6 +432,8 @@ const TESTS: &[Test] = &[
             "ok: a read into a mapping of the file read from",
             "ok: a write from a mapping onto the file it maps",
             "ok: a shared mapping follows the file",
+            "ok: a mapping of a file moved and made longer",
+            "ok: and shorter",
             "ok: four threads read one mapping",
             "ok: a rename replaces what had the name",
             "ok: an open file outlives its name",

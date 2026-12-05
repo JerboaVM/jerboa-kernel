@@ -137,7 +137,7 @@ syscalls! {
     Mmap, "mmap", Some(9), Some(222), Partial, "anonymous memory and files; a shared mapping of a file that can be written is ENODEV; past the end of the file a page is zeros, not SIGBUS";
     Munmap, "munmap", Some(11), Some(215), Full, "";
     Mprotect, "mprotect", Some(10), Some(226), Full, "";
-    Mremap, "mremap", Some(25), Some(216), Partial, "anonymous mappings; MREMAP_DONTUNMAP is refused";
+    Mremap, "mremap", Some(25), Some(216), Partial, "anonymous memory and files; MREMAP_DONTUNMAP is refused";
     Madvise, "madvise", Some(28), Some(233), Partial, "MADV_DONTNEED and MADV_FREE release the pages; other advice is accepted without effect";
     Mincore, "mincore", Some(27), Some(232), Partial, "reports every mapped page as resident";
     Mlock, "mlock", Some(149), Some(228), Stub, "accepted: memory is never swapped";
