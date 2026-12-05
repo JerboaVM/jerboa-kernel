@@ -131,6 +131,14 @@ yet: what follows is the part that exists.
   sleeps, no second copy after the page is brought, the cache's frame
   mapped writable, a copy under the cache's lock that waits) each fail
   it. Not run on Linux, where the program is meant to pass as it is.
+- A program on disk is mapped, not read: it starts with its headers and
+  takes its pages from the page cache as it runs. A program of 70 MiB
+  runs in a VM of 64 (`cargo xtask test --filter disk-large-program`,
+  both architectures); with the segments read whole it does not start.
+  Leaving out the zeros after a segment's last file bytes fails that test
+  and `disk-hello`; leaving them out only for a page that is read before
+  it is written fails no test, and is a gap. The time to start was not
+  measured. Not run on Linux.
 - Boot from disk: without a program in memory, the kernel runs the file
   named by the first argument. Changes are committed every five seconds
   and when the VM stops in an orderly way.
@@ -240,6 +248,6 @@ the cache holds is given back by the cache's own threads,
 not by an allocation that fails, so a program that asks for more than
 half of memory faster than the flusher runs can be refused it.
 
-Not done: a shared mapping of a file that can be written (refused), demand
-paging of a program from disk, and the control channel. Measured against the C
+Not done: a shared mapping of a file that can be written (refused) and the
+control channel. Measured against the C
 kernel on one machine and one monitor only: ARM64 on QEMU with HVF.

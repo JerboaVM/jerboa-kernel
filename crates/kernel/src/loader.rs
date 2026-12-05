@@ -186,8 +186,22 @@ pub fn load(
                     .map(Place::Fixed(start), end - start, perm, backing)
                     .map_err(LoadError::Map)?;
             }
-            // Without a page cache a file cannot back a mapping: the
-            // segment is read whole into memory of its own.
+            // The file's pages, from the page cache, as they are touched.
+            // A program linked so that its file and its memory do not
+            // line up page by page cannot be mapped: it is read whole.
+            Image::File { node, .. }
+                if s.offset >= lead as u64 && (s.offset - lead as u64) % PAGE_SIZE as u64 == 0 =>
+            {
+                let backing = Backing::File {
+                    node: node.clone(),
+                    offset: s.offset - lead as u64,
+                    len: lead + s.file_size as usize,
+                    shared: false,
+                };
+                space
+                    .map(Place::Fixed(start), end - start, perm, backing)
+                    .map_err(LoadError::Map)?;
+            }
             Image::File { .. } => {
                 space
                     .map(
