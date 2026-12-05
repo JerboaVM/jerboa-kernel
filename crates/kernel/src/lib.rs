@@ -86,6 +86,12 @@ fn parse_cmdline(cmdline: &str) -> Options {
             options.selftest_disk = true;
         } else if word == "aslr=off" {
             options.aslr = false;
+        } else if let Some(entries) = word.strip_prefix("disk.queue=") {
+            // `disk.queue=N`: disks use a queue of at most N entries, for
+            // tests of a queue that is full most of the time.
+            if let Ok(entries) = entries.parse() {
+                dev::blk::limit_queue(entries);
+            }
         } else if let Some(seconds) = word.strip_prefix("time=") {
             options.time = seconds.parse().ok();
         }

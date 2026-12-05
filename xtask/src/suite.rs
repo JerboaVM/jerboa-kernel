@@ -456,6 +456,22 @@ const TESTS: &[Test] = &[
         reject: &["FAIL"],
         expect: &["churn: ok"],
     },
+    // A queue of eight entries holds two requests, so every transfer
+    // finds it full: a request that waits for room must be woken when
+    // the device gives entries back, and a thread must not wait for room
+    // that its own uncollected requests hold. Both once hung a write.
+    Test {
+        name: "disk-churn-narrow-queue",
+        program: "churn",
+        append: "disk.queue=8",
+        args: &["/work", "24"],
+        smp: 4,
+        disk_mib: 0,
+        root: true,
+        exit: 0,
+        reject: &["FAIL"],
+        expect: &["churn: ok"],
+    },
     Test {
         name: "disk-no-such-program",
         program: "",

@@ -8,6 +8,7 @@
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU16, Ordering};
 
 use jk_core::block::{BlockDevice, IoError, SECTOR, check_range};
 use jk_core::virtq::Seg;
@@ -99,6 +100,19 @@ pub struct Disk {
     slot: u8,
 }
 
+/// Most entries of a disk's queue: what `disk.queue=` on the command line
+/// lowers.
+static QUEUE_LIMIT: AtomicU16 = AtomicU16::new(jk_core::virtq::MAX_SIZE);
+
+/// Makes disks started from here on use a queue of at most `entries`
+/// entries. A request takes at least three, so nothing below four is
+/// accepted.
+pub fn limit_queue(entries: u16) {
+    if entries >= 4 {
+        QUEUE_LIMIT.store(entries, Ordering::Relaxed);
+    }
+}
+
 /// A request handed to the device and not yet collected.
 #[must_use = "a request must be waited for: its buffers are the device's until then"]
 pub struct Ticket(u16);
@@ -114,7 +128,7 @@ impl Disk {
         } else {
             0
         };
-        let (vq, irq) = dev.queue(0, jk_core::virtq::MAX_SIZE)?;
+        let (vq, irq) = dev.queue(0, QUEUE_LIMIT.load(Ordering::Relaxed))?;
         // A request takes at least two entries of the queue.
         let size = vq.queue.size() as usize;
         let requests = (size / 2).max(1);
@@ -197,6 +211,11 @@ impl Disk {
             for &slot in &finished[..count] {
                 self.waiters[slot as usize].wake_all();
             }
+            // A finished request gave its entries of the queue back, and
+            // a request may be waiting for exactly those.
+            if count > 0 {
+                self.room.wake_all();
+            }
             if broken {
                 klog!(
                     "disk in slot {}: the device broke the queue's rules and is no longer used",
@@ -215,16 +234,42 @@ impl Disk {
     /// Hands a request to the device, waiting for room in the queue. The
     /// memory of a [`Payload::Data`] is the device's until [`Disk::wait`]
     /// returns for the ticket.
+    ///
+    /// Not for a thread that holds tickets: the room it waits for may be
+    /// what it holds. That is what [`Disk::offer`] is for.
     fn submit(&self, kind: u32, sector: u64, payload: Payload) -> Result<Ticket, IoError> {
-        let wanted = match payload {
-            Payload::None => 2,
-            Payload::Pieces(pieces) if pieces.is_empty() || pieces.len() > self.pieces => {
-                return Err(IoError::OutOfRange);
+        loop {
+            if let Some(ticket) = self.offer(kind, sector, payload)? {
+                return Ok(ticket);
             }
+            let wanted = Self::entries(payload);
+            self.room.wait_until(|| {
+                let state = self.state.lock();
+                state.broken
+                    || (usize::from(state.vq.queue.free()) >= wanted && !state.free.is_empty())
+            });
+        }
+    }
+
+    /// Entries of the queue a request takes: header, payload and status.
+    fn entries(payload: Payload) -> usize {
+        match payload {
+            Payload::None => 2,
             Payload::Pieces(pieces) => 2 + pieces.len(),
             _ => 3,
-        };
-        loop {
+        }
+    }
+
+    /// Hands a request to the device if the queue has room for it now:
+    /// `None` if it has not.
+    fn offer(&self, kind: u32, sector: u64, payload: Payload) -> Result<Option<Ticket>, IoError> {
+        if let Payload::Pieces(pieces) = payload {
+            if pieces.is_empty() || pieces.len() > self.pieces {
+                return Err(IoError::OutOfRange);
+            }
+        }
+        let wanted = Self::entries(payload);
+        {
             let mut state = self.state.lock();
             if state.broken {
                 return Err(IoError::Device);
@@ -296,15 +341,10 @@ impl Disk {
                 if tell {
                     self.notifier.notify();
                 }
-                return Ok(Ticket(slot));
+                return Ok(Some(Ticket(slot)));
             }
-            drop(state);
-            self.room.wait_until(|| {
-                let state = self.state.lock();
-                state.broken
-                    || (usize::from(state.vq.queue.free()) >= wanted && !state.free.is_empty())
-            });
         }
+        Ok(None)
     }
 
     /// Waits for a request and says how it ended.
@@ -321,8 +361,10 @@ impl Disk {
             // because the device may still write to them.
             status.is_some() || state.broken
         });
+        // Everyone who waits for room looks again: they do not all wait
+        // for the same amount of it.
         if status.is_some() {
-            self.room.wake_one();
+            self.room.wake_all();
         }
         match status {
             Some(S_OK) => Ok(()),
@@ -341,12 +383,16 @@ impl Disk {
     /// lengths in bytes, whole sectors each. The memory is the device's
     /// until [`Disk::finish`] returns for the ticket, and for good if
     /// that fails and [`Disk::is_broken`]: it must then never be freed.
+    ///
+    /// Returns `None` if the queue has no room now. A caller that holds
+    /// tickets finishes one and tries again, since the room it lacks may
+    /// be its own; one that holds none calls [`Disk::wait_for_room`].
     pub fn begin(
         &self,
         write: bool,
         sector: u64,
         pieces: &[(u64, u32)],
-    ) -> Result<Ticket, IoError> {
+    ) -> Result<Option<Ticket>, IoError> {
         let mut len = 0usize;
         for &(_, piece) in pieces {
             if piece as usize % SECTOR != 0 {
@@ -358,11 +404,21 @@ impl Disk {
         if write && self.read_only {
             return Err(IoError::ReadOnly);
         }
-        self.submit(
+        self.offer(
             if write { T_OUT } else { T_IN },
             sector,
             Payload::Pieces(pieces),
         )
+    }
+
+    /// Waits until a request of [`Disk::begin`] with `pieces` pieces may
+    /// find room. For a caller that holds no ticket.
+    pub fn wait_for_room(&self, pieces: usize) {
+        self.room.wait_until(|| {
+            let state = self.state.lock();
+            state.broken
+                || (usize::from(state.vq.queue.free()) >= 2 + pieces && !state.free.is_empty())
+        });
     }
 
     /// Waits for a request of [`Disk::begin`] and says how it ended.

@@ -231,9 +231,30 @@ fn transfer(disk: &Disk, write: bool, pages: &[(u64, PhysAddr)]) -> Result<(), I
                 break;
             }
         }
-        match disk.begin(write, start * SECTORS, &pieces[..count]) {
-            Ok(ticket) => tickets.push_back(ticket),
-            Err(e) => failed = Some(e),
+        loop {
+            match disk.begin(write, start * SECTORS, &pieces[..count]) {
+                Ok(Some(ticket)) => {
+                    tickets.push_back(ticket);
+                    break;
+                }
+                // No room in the queue. Some of it may be held by the
+                // requests made here, so one of them is finished before
+                // waiting: a thread that waited for room with requests of
+                // its own uncollected could wait for itself.
+                Ok(None) => match tickets.pop_front() {
+                    Some(ticket) => {
+                        if let Err(e) = disk.finish(ticket) {
+                            failed = Some(e);
+                            break;
+                        }
+                    }
+                    None => disk.wait_for_room(count),
+                },
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
         }
         i = j;
     }
