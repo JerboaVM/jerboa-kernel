@@ -7,8 +7,10 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use crate::control::{Host, Session};
 use crate::symbols::Symbols;
 use crate::{Arch, Options, PROGRAMS, build_kernel, build_program, root};
+use jk_core::control::ToHost;
 
 /// Where the test payload is placed in guest memory on ARM64. QEMU loads no
 /// initial RAM disk for an ELF kernel there, so the generic loader device
@@ -136,6 +138,9 @@ pub struct Vm<'a> {
     pub append: &'a str,
     pub args: &'a [String],
     pub gdb: bool,
+    /// The host's end of the control channel, for a VM that has one.
+    /// Only on QEMU: Spark answers its own.
+    pub control: Option<&'a Host>,
 }
 
 /// What a VM did.
@@ -146,6 +151,8 @@ pub struct Outcome {
     pub guest_exit: Option<i32>,
     /// QEMU's own exit status; `None` when it was killed.
     pub qemu_exit: Option<i32>,
+    /// What the kernel said on the control channel.
+    pub heard: Vec<ToHost>,
     pub timed_out: bool,
     pub elapsed: Duration,
 }
@@ -306,6 +313,23 @@ impl Vm<'_> {
                 ),
             ]);
         }
+        // The control channel in slot 1, as the contract puts it, on a
+        // socket the harness answers.
+        if self.control.is_some() {
+            // Slot 1 is where QEMU puts a device of its own choosing, a
+            // display or a network card, unless told not to.
+            c.args(["-vga", "none", "-nic", "none"]);
+            // A message for each queue, as the contract's machine has:
+            // QEMU's own count would leave the second queue without.
+            c.args([
+                "-device",
+                "virtio-serial-pci,addr=1,disable-legacy=on,vectors=4",
+                "-chardev",
+                &format!("socket,id=ctl,path={}", self.control_socket().display()),
+                "-device",
+                "virtconsole,chardev=ctl",
+            ]);
+        }
         // More options for one run, such as `-trace` of a device.
         if let Ok(extra) = std::env::var("JK_QEMU_ARGS") {
             c.args(extra.split_whitespace());
@@ -317,6 +341,16 @@ impl Vm<'_> {
         Ok(c)
     }
 
+    /// Where the control channel's socket is: short, because a socket's
+    /// path has little room, and this VM's own.
+    fn control_socket(&self) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "jk-{}-{}.ctl",
+            std::process::id(),
+            self.arch.name()
+        ))
+    }
+
     /// Boots the VM and returns when it stops or `timeout` passes. `echo`
     /// receives each console line as it arrives.
     pub fn boot(
@@ -325,6 +359,13 @@ impl Vm<'_> {
         mut echo: impl FnMut(&str),
     ) -> Result<Outcome, String> {
         let mut command = self.command()?;
+        // Before the VMM starts: it connects as it does.
+        let mut session = match self.control {
+            Some(host) if matches!(self.vmm, Vmm::Qemu) => {
+                Some(Session::listen(&self.control_socket(), host)?)
+            }
+            _ => None,
+        };
         let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -374,6 +415,9 @@ impl Vm<'_> {
                 },
             };
             let Some(line) = line else { break };
+            if let Some(session) = &mut session {
+                session.line(&line);
+            }
             echo(&line);
             console.push(line);
         }
@@ -393,6 +437,7 @@ impl Vm<'_> {
             .find_map(|l| l.strip_prefix("jk: exit ")?.trim().parse().ok());
         Ok(Outcome {
             console,
+            heard: session.map(Session::finish).unwrap_or_default(),
             guest_exit,
             qemu_exit: if timed_out { None } else { status.code() },
             timed_out,
@@ -445,6 +490,7 @@ pub fn run_command(o: &Options) -> Result<u8, String> {
         append: &o.append,
         args: &argv,
         gdb: o.gdb,
+        control: None,
     };
     if o.gdb {
         eprintln!("xtask: the VM waits for a debugger. In another terminal:");

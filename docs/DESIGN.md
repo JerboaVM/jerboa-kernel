@@ -306,12 +306,46 @@ the `legacy` VMM profile exists for the C kernel. This is a deliberate
 break, invisible to users: the daemon speaks whichever the image's kernel
 needs.
 
+The channel is the virtio console in PCI slot 1. Its format (frames of
+`u32` length, `u8` type and a body) is parsed in `jk-core::control`, on the
+host's tests and under a fuzzer; `dev/port.rs` moves the bytes and
+`control.rs` in the kernel decides what they mean.
+
+- A machine without the device runs as before: program and environment
+  from the command line, the status on the console.
+- With the device, the kernel says `HELLO` before the program is loaded and
+  waits five seconds for `CONFIG`. Without an answer, or with one it cannot
+  read, it does not start the program and powers off with status 124:
+  running with half a configuration is worse than not running.
+- From `CONFIG` it takes the wall-clock time, the host name (`uname`) and
+  the environment, which replaces key by key what the command line gave.
+  Interfaces, mounts and DNS servers are read and reported on the console
+  as not set up until the kernel has a network (B4) and mounts (B5).
+- `READY` goes out when the program has its first thread, and `EXIT` with
+  the whole 32-bit status after the disk has settled, just before the power
+  goes off.
+- `SIGNAL` raises that signal on the program. A message type the kernel
+  does not know is skipped if its bit 7 is set, as the contract says.
+- A frame that breaks the format after the program started closes the
+  channel and is said on the console; the program goes on, and its status
+  is then only on the console. The host cannot stop a program by sending
+  garbage, and cannot make the kernel allocate more than one frame
+  (64 KiB).
+
+The driver negotiates no virtio features. With `EVENT_IDX` the device has
+to say again where it wants the next notification after each one it takes;
+Spark's console does not, and the second message would never be seen.
+
 ### Shutdown and exit status
 
 One path: `SHUTDOWN` on the control channel, the signal to the application,
-the grace period, sync, `EXIT` with the full 32-bit status, power off. Until
-the channel exists (B3), the kernel prints `jk: exit N` before it powers
-off, which is what the test suite reads.
+the grace period, sync, `EXIT` with the full 32-bit status, power off.
+`SHUTDOWN` is acknowledged at once with its identifier. If the program is
+still there when the grace period ends it is killed, and the status is 137
+as it would be on Linux. A `SHUTDOWN` that arrives before the program has
+started is kept and applied when it has. The kernel also prints
+`jk: exit N` before it powers off, for a machine without the channel and
+for a person reading the console.
 
 ## Testing
 

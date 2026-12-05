@@ -262,7 +262,25 @@ removing files. Run again after the journal's small transactions: 29%
 slower appending, 25% in `stat`, 2.9 times removing
 (`docs/benchmarks/b3-storage.md`).
 
-Not verified: x86_64 on
+- The control channel of the contract (`control.md`), on the virtio console
+  in slot 1: `HELLO`, `CONFIG` (time, host name and environment applied;
+  interfaces, mounts and DNS read and reported as not set up until B4 and
+  B5), `READY`, `SHUTDOWN` with its acknowledgement and grace period,
+  `SIGNAL`, and `EXIT` with the 32-bit status. A host that does not answer
+  in five seconds, or answers with something else, means the program is
+  not started (status 124). Garbage after the start closes the channel and
+  the program goes on. A machine without the device behaves as before.
+  The format has its own tests and a fuzz target (`control`, 2.7 million
+  runs clean). Seven tests per architecture play the host's part over a
+  socket of QEMU, and each of ten changes to the kernel (environment, time
+  or host name not applied, no `READY`, no `EXIT`, no acknowledgement, no
+  kill after the grace period, signal not raised, no time limit for
+  `CONFIG`, a bad frame skipped) fails at least one of them. On Spark,
+  which speaks the host's part itself, every ARM64 test with a disk now
+  runs through the handshake.
+
+Not verified: `SHUTDOWN` and `SIGNAL` against Spark (the tests script
+them only on QEMU), `LOG` (not sent), x86_64 on
 Spark and with hardware virtualization, and a device that returns errors
 or breaks the queue's rules against the real driver (the queue's part is
 tested on the host).
@@ -274,5 +292,5 @@ machine); a write on a full disk that has to
 write the file's own pages back to make room unlocks the file meanwhile,
 so another thread's append can land between two parts of it.
 
-Not done: the control channel. Measured against the C
+Measured against the C
 kernel on one machine and one monitor only: ARM64 on QEMU with HVF.

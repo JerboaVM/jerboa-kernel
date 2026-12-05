@@ -383,14 +383,17 @@ pub fn uname(buf: usize) -> SysResult {
     let mut out = [0u8; 65 * 6];
     let fields = [
         "Linux",
-        "jerboa",
+        crate::control::hostname().unwrap_or("jerboa"),
         "6.6.0-jerboa",
         concat!("Jerboa kernel ", env!("CARGO_PKG_VERSION")),
         arch::NAME,
         "(none)",
     ];
     for (i, field) in fields.iter().enumerate() {
-        out[i * 65..i * 65 + field.len()].copy_from_slice(field.as_bytes());
+        // A name longer than a field holds is cut: the last byte stays
+        // the terminator.
+        let len = field.len().min(64);
+        out[i * 65..i * 65 + len].copy_from_slice(&field.as_bytes()[..len]);
     }
     uaccess::write(buf, &out)?;
     Ok(0)

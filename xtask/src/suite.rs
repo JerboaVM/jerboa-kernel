@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use crate::control::{self, Host, Say};
 use crate::powercut;
 use crate::qemu::{Vm, Vmm, VmmKind};
 use crate::symbols::Symbols;
@@ -31,6 +32,8 @@ struct Test {
     reject: &'static [&'static str],
     /// Lines the console must contain, in this order.
     expect: &'static [&'static str],
+    /// The host's end of the control channel, for a test of it.
+    control: Option<&'static Host>,
 }
 
 const TESTS: &[Test] = &[
@@ -52,6 +55,7 @@ const TESTS: &[Test] = &[
             "arg: two",
             "raw: ok",
         ],
+        control: None,
     },
     Test {
         name: "raw-hello-one-cpu",
@@ -65,6 +69,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &[],
         expect: &["1 of 1 CPUs online", "raw: ok"],
+        control: None,
     },
     Test {
         name: "std-hello",
@@ -87,6 +92,7 @@ const TESTS: &[Test] = &[
             "float: 671.462947",
             "std: ok",
         ],
+        control: None,
     },
     Test {
         name: "std-threads",
@@ -107,6 +113,7 @@ const TESTS: &[Test] = &[
             "ok: 400 short-lived threads come and go",
             "threads: ok",
         ],
+        control: None,
     },
     Test {
         name: "std-threads-one-cpu",
@@ -120,6 +127,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &[],
         expect: &["threads: ok"],
+        control: None,
     },
     Test {
         name: "std-signals",
@@ -140,6 +148,7 @@ const TESTS: &[Test] = &[
             "ok: with SA_RESTART the read goes on and gets the byte",
             "signals: ok",
         ],
+        control: None,
     },
     Test {
         name: "std-signals-one-cpu",
@@ -153,6 +162,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &[],
         expect: &["signals: ok"],
+        control: None,
     },
     // A signal nobody handles ends the program with 128 + its number.
     Test {
@@ -167,6 +177,7 @@ const TESTS: &[Test] = &[
         exit: 143,
         reject: &[],
         expect: &["signals: sending SIGTERM to myself"],
+        control: None,
     },
     Test {
         name: "std-signals-segv",
@@ -180,6 +191,7 @@ const TESTS: &[Test] = &[
         exit: 139,
         reject: &[],
         expect: &["signals: reading a bad address"],
+        control: None,
     },
     Test {
         name: "std-events",
@@ -200,6 +212,7 @@ const TESTS: &[Test] = &[
             "ok: select: both ends are ready",
             "events: ok",
         ],
+        control: None,
     },
     Test {
         name: "std-events-one-cpu",
@@ -213,6 +226,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &[],
         expect: &["events: ok"],
+        control: None,
     },
     // Every system call at its edges: wrong arguments, bad addresses,
     // limits. The program prints each check; one line says how many failed.
@@ -231,6 +245,7 @@ const TESTS: &[Test] = &[
             "ok: layout: the stack and the mappings move from boot to boot",
             "checks, 0 failed",
         ],
+        control: None,
     },
     Test {
         name: "std-conform-fixed-layout",
@@ -247,6 +262,7 @@ const TESTS: &[Test] = &[
             "ok: layout: aslr=off puts the stack and the mappings where they always were",
             "checks, 0 failed",
         ],
+        control: None,
     },
     // The clock is read through the vDSO: with every system call echoed
     // on the console, none of them may be a clock call.
@@ -262,6 +278,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &["clock_gettime(", "gettimeofday("],
         expect: &["clock: read 3000 times without going back"],
+        control: None,
     },
     Test {
         name: "go-vdso",
@@ -275,6 +292,7 @@ const TESTS: &[Test] = &[
         exit: 7,
         reject: &["clock_gettime(", "gettimeofday("],
         expect: &["go: ok"],
+        control: None,
     },
     Test {
         name: "glibc-hello",
@@ -294,6 +312,7 @@ const TESTS: &[Test] = &[
             "GREETING=hola",
             "glibc: ok",
         ],
+        control: None,
     },
     Test {
         name: "glibc-threads",
@@ -313,6 +332,7 @@ const TESTS: &[Test] = &[
             "ok: a robust mutex reports that its owner died",
             "glibc-threads: ok",
         ],
+        control: None,
     },
     Test {
         name: "glibc-threads-one-cpu",
@@ -326,6 +346,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &[],
         expect: &["glibc-threads: ok"],
+        control: None,
     },
     // The Go runtime is the test: threads, futexes, preemption by signal
     // on an alternate stack, epoll and the garbage collector.
@@ -348,6 +369,7 @@ const TESTS: &[Test] = &[
             "ok: a nil dereference becomes a recoverable panic",
             "go: ok",
         ],
+        control: None,
     },
     Test {
         name: "go-hello-one-cpu",
@@ -361,6 +383,7 @@ const TESTS: &[Test] = &[
         exit: 7,
         reject: &[],
         expect: &["go: ok"],
+        control: None,
     },
     // The disk driver against a real device: interrupts, several CPUs at
     // once, flush and discard. On ARM64 it runs on Spark.
@@ -379,6 +402,7 @@ const TESTS: &[Test] = &[
             "disk 0: slot 8, 64 MiB",
             "selftest disk: ok (131072 sectors",
         ],
+        control: None,
     },
     Test {
         name: "disk-one-cpu",
@@ -392,6 +416,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &["FAIL"],
         expect: &["selftest disk: ok"],
+        control: None,
     },
     // Booting from a disk, and everything a program does with files. The
     // host then checks the image and reads what the guest left in it.
@@ -412,6 +437,7 @@ const TESTS: &[Test] = &[
             "arg 1: one",
             "std: ok",
         ],
+        control: None,
     },
     Test {
         name: "disk-files",
@@ -450,6 +476,7 @@ const TESTS: &[Test] = &[
             "ok: appends from four threads never overlap",
             "files: ok",
         ],
+        control: None,
     },
     Test {
         name: "disk-files-one-cpu",
@@ -463,6 +490,201 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &["FAIL"],
         expect: &["files: ok"],
+        control: None,
+    },
+    // The control channel, with the harness as the host. What the VMM
+    // configures reaches the program: the environment over what the
+    // command line gave, the host name and the time.
+    Test {
+        name: "control-config",
+        program: "ctl",
+        append: "env.GREETING=old env.KEEP=yes",
+        args: &[],
+        smp: 2,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: false,
+        exit: 3,
+        reject: &["FAIL", "control:"],
+        expect: &[
+            "env GREETING=hola",
+            "env KEEP=yes",
+            "env ADDED=by the host",
+            "host burrow-7",
+            "clock 10000000xx",
+        ],
+        control: Some(&Host {
+            answers: true,
+            hostname: "burrow-7",
+            env: &[("GREETING", "hola"), ("ADDED", "by the host")],
+            time: 1_000_000_000,
+            steps: &[],
+            heard: &[
+                "Hello { version: 1, features: 1, kernel: \"Jerboa kernel",
+                "Ready",
+                "Exit(3)",
+            ],
+        }),
+    },
+    // An orderly stop: acknowledged, the signal to the program, and the
+    // status the program chose to end with.
+    Test {
+        name: "control-shutdown",
+        program: "ctl",
+        append: "",
+        args: &["term"],
+        smp: 2,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: false,
+        exit: 7,
+        reject: &["FAIL", "control:", "still running"],
+        expect: &["ctl: listening", "ctl: signal 15"],
+        control: Some(&Host {
+            answers: true,
+            hostname: "",
+            env: &[],
+            time: 1_000_000_000,
+            steps: &[(
+                "ctl: listening",
+                Say::Shutdown {
+                    id: 77,
+                    grace_ms: 20_000,
+                    signal: 15,
+                },
+            )],
+            heard: &["Ready", "ShutdownAck(77)", "Exit(7)"],
+        }),
+    },
+    // A program that does not heed it ends when the grace does.
+    Test {
+        name: "control-shutdown-ignored",
+        program: "ctl",
+        append: "",
+        args: &["deaf"],
+        smp: 2,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: false,
+        exit: 137,
+        reject: &["FAIL", "control:"],
+        expect: &[
+            "ctl: listening",
+            "still running 300 ms after the host asked it to stop",
+        ],
+        control: Some(&Host {
+            answers: true,
+            hostname: "",
+            env: &[],
+            time: 1_000_000_000,
+            steps: &[(
+                "ctl: listening",
+                Say::Shutdown {
+                    id: 1,
+                    grace_ms: 300,
+                    signal: 15,
+                },
+            )],
+            heard: &["Ready", "ShutdownAck(1)", "Exit(137)"],
+        }),
+    },
+    Test {
+        name: "control-signal",
+        program: "ctl",
+        append: "",
+        args: &["usr1"],
+        smp: 2,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: false,
+        exit: 0,
+        reject: &["FAIL", "control:"],
+        expect: &["ctl: listening", "ctl: signal 10"],
+        control: Some(&Host {
+            answers: true,
+            hostname: "",
+            env: &[],
+            time: 1_000_000_000,
+            steps: &[("ctl: listening", Say::Signal(10))],
+            heard: &["Ready", "Exit(0)"],
+        }),
+    },
+    // A host that never answers: the program is not started with half a
+    // configuration.
+    Test {
+        name: "control-silence",
+        program: "ctl",
+        append: "",
+        args: &[],
+        smp: 2,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: false,
+        exit: 124,
+        reject: &["FAIL", "ctl: listening"],
+        expect: &["control: no configuration from the host (Silence); not starting"],
+        control: Some(&Host {
+            answers: false,
+            hostname: "",
+            env: &[],
+            time: 0,
+            steps: &[],
+            heard: &["Hello"],
+        }),
+    },
+    // A host that says something that is not the protocol: the channel
+    // closes, and the program goes on as it was.
+    Test {
+        name: "control-garbage",
+        program: "ctl",
+        append: "",
+        args: &["nap"],
+        smp: 2,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: false,
+        exit: 3,
+        reject: &["FAIL", "PANIC"],
+        expect: &[
+            "ctl: listening",
+            "control: channel closed (Protocol); the program goes on",
+            "ctl: still here",
+        ],
+        control: Some(&Host {
+            answers: true,
+            hostname: "",
+            env: &[],
+            time: 1_000_000_000,
+            // A frame of a type nobody knows and nobody may ignore.
+            steps: &[("ctl: listening", Say::Raw(&[3, 0, 0, 0, 0x55, 1, 2]))],
+            heard: &["Ready"],
+        }),
+    },
+    // A length no frame may have.
+    Test {
+        name: "control-garbage-length",
+        program: "ctl",
+        append: "",
+        args: &["nap"],
+        smp: 2,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: false,
+        exit: 3,
+        reject: &["FAIL", "PANIC"],
+        expect: &[
+            "ctl: listening",
+            "control: channel closed (Protocol); the program goes on",
+            "ctl: still here",
+        ],
+        control: Some(&Host {
+            answers: true,
+            hostname: "",
+            env: &[],
+            time: 1_000_000_000,
+            steps: &[("ctl: listening", Say::Raw(&[0xff, 0xff, 0xff, 0xff, 0x10]))],
+            heard: &["Ready"],
+        }),
     },
     // The page a program's data ends in, read before it is written:
     // zeros after the data, though the file has ones there.
@@ -481,6 +703,7 @@ const TESTS: &[Test] = &[
             "ok: memory after the data, read first, is zeros",
             "raw-bss: ok",
         ],
+        control: None,
     },
     // A program of 70 MiB in a VM of 64, the least Spark gives: it runs
     // only if its pages are
@@ -502,6 +725,7 @@ const TESTS: &[Test] = &[
             "ok: memory the file does not hold is zeros",
             "large: ok",
         ],
+        control: None,
     },
     // A file of 40 MiB in the cache of a VM of 64, and then 40 MiB of
     // memory asked for at once: the cache has to give its pages up when
@@ -525,6 +749,7 @@ const TESTS: &[Test] = &[
             "ok: the file is whole after that",
             "pressure: ok",
         ],
+        control: None,
     },
     // The page cache: files changed at random against a copy of what
     // they must hold, and a file larger than the cache may keep. The host
@@ -553,6 +778,7 @@ const TESTS: &[Test] = &[
             "churn: ok",
             "page cache: ",
         ],
+        control: None,
     },
     Test {
         name: "disk-churn-one-cpu",
@@ -566,6 +792,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &["FAIL"],
         expect: &["churn: ok"],
+        control: None,
     },
     // A queue of eight entries holds two requests, so every transfer
     // finds it full: a request that waits for room must be woken when
@@ -583,6 +810,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &["FAIL"],
         expect: &["churn: ok"],
+        control: None,
     },
     Test {
         name: "disk-no-such-program",
@@ -599,6 +827,7 @@ const TESTS: &[Test] = &[
             "disk 0 holds no file system",
             "cannot run /bin/missing: ENOENT",
         ],
+        control: None,
     },
     // A program that faults must end as it would on Linux, 128 + SIGSEGV,
     // and take the VM down with it instead of hanging.
@@ -614,6 +843,7 @@ const TESTS: &[Test] = &[
         exit: 139,
         reject: &[],
         expect: &["fatal Page"],
+        control: None,
     },
     // A kernel panic must say where it happened, dump the kernel's state
     // and stop the VM with a failure instead of hanging.
@@ -634,6 +864,7 @@ const TESTS: &[Test] = &[
             "  at 0x",
             "jk: exit 255",
         ],
+        control: None,
     },
 ];
 
@@ -847,6 +1078,15 @@ pub fn run(o: &Options) -> Result<u8, String> {
         }) {
             let label = format!("{:8} {}", arch.name(), t.name);
             let vmm = match Vmm::choose(o.vmm, arch, t.disk_mib > 0 || t.root) {
+                // Spark answers the control channel itself: what the
+                // harness would say is not said there.
+                Ok(Vmm::Spark(_)) if t.control.is_some() => {
+                    println!(
+                        "SKIP  {label}: the harness is the host of the control channel only on QEMU"
+                    );
+                    skipped += 1;
+                    continue;
+                }
                 Ok(vmm) => vmm,
                 Err(why) => {
                     println!("SKIP  {label}: {why}");
@@ -911,6 +1151,7 @@ pub fn run(o: &Options) -> Result<u8, String> {
                 append: t.append,
                 args: &argv,
                 gdb: false,
+                control: t.control,
             };
             let out = vm.boot(Some(timeout), |_| {});
             // What the guest left on its root disk, seen from the host.
@@ -947,6 +1188,11 @@ pub fn run(o: &Options) -> Result<u8, String> {
             } else {
                 missing(&out.console, t.expect)
                     .map(|want| format!("console lacks {want:?}"))
+                    .or(t.control.and_then(|host| {
+                        control::missing(&out.heard, host.heard).map(|want| {
+                            format!("the host did not hear {want:?}, but {:?}", out.heard)
+                        })
+                    }))
                     .or(left.map(|e| format!("the disk afterwards: {e}")))
             };
             match problem {

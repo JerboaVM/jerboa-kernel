@@ -5,6 +5,7 @@
 //! machines started here are the ones of the VMM contract (`../contract`):
 //! `virt` with GICv3 on ARM64, `q35` booted through PVH on x86_64.
 
+mod control;
 mod powercut;
 mod qemu;
 mod suite;
@@ -91,6 +92,7 @@ pub const PROGRAMS: &[(&str, Kind)] = &[
     ("powercut", Kind::Musl),
     ("large", Kind::Musl),
     ("pressure", Kind::Musl),
+    ("ctl", Kind::Musl),
     ("hello-glibc", Kind::Glibc),
     ("threads-glibc", Kind::Glibc),
     ("go-hello", Kind::Go),

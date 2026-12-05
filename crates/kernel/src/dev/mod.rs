@@ -14,6 +14,7 @@ use crate::klog;
 
 pub mod blk;
 pub mod pci;
+pub mod port;
 pub mod selftest;
 pub mod virtio;
 
@@ -65,6 +66,7 @@ pub fn disks() -> &'static [Arc<blk::Disk>] {
 /// driven is reported and left alone.
 pub fn init(boot: &BootInfo) {
     let mut disks = Vec::new();
+    let mut control = false;
     if let Some(host) = boot.pci {
         let bus: &'static pci::Bus =
             alloc::boxed::Box::leak(alloc::boxed::Box::new(pci::Bus::new(host)));
@@ -89,6 +91,15 @@ pub fn init(boot: &BootInfo) {
                         disks.push(disk);
                     }
                     Err(e) => klog!("virtio-blk in slot {slot}: {e:?}"),
+                },
+                // The control channel is the first console device, and
+                // the only one: the contract puts no other.
+                virtio::TYPE_CONSOLE if !control => match port::Port::start(bus, function) {
+                    Ok(port) => {
+                        control = true;
+                        crate::control::attach(port);
+                    }
+                    Err(e) => klog!("virtio-console in slot {slot}: {e:?}"),
                 },
                 // Drivers of later phases.
                 _ => {}

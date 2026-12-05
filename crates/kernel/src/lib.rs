@@ -18,6 +18,7 @@ use jk_hal::sync::Once;
 use jk_hal::{TrapFrame, cpu, power, println};
 
 pub mod arch;
+pub mod control;
 pub mod debug;
 pub mod dev;
 pub mod fs;
@@ -171,6 +172,35 @@ pub fn secondary_main() -> ! {
 /// Mounts the root disk, finds the program and starts its first thread.
 fn start_program(payload: Option<loader::Image>) {
     let options = OPTIONS.get().expect("options are parsed at boot");
+    // What the VMM says the program runs with. A machine with the
+    // channel and a host that does not answer does not start: running
+    // with half a configuration is worse than not running.
+    let config = match control::configure() {
+        Ok(config) => config,
+        Err(e) => {
+            klog!("control: no configuration from the host ({e:?}); not starting");
+            shutdown(124);
+        }
+    };
+    let mut env = options.env.clone();
+    if let Some(config) = &config {
+        if config.boot_time_ns != 0 {
+            time::set_realtime(config.boot_time_ns);
+        }
+        // Key by key over what the command line gave.
+        for (key, value) in &config.env {
+            env.retain(|pair| pair.split_once('=').map_or(pair.as_str(), |(k, _)| k) != key);
+            env.push(alloc::format!("{key}={value}"));
+        }
+        if !config.nets.is_empty() || !config.mounts.is_empty() || !config.dns.is_empty() {
+            klog!(
+                "control: {} interfaces, {} mounts and {} DNS servers asked for and not set up: this kernel has no network or mounts yet",
+                config.nets.len(),
+                config.mounts.len(),
+                config.dns.len()
+            );
+        }
+    }
     fs::disk::mount_root();
     // The program is the one the boot loader put in memory, or else the
     // file the first argument names.
@@ -206,7 +236,7 @@ fn start_program(payload: Option<loader::Image>) {
     let space = mm::AddressSpace::new(layout).expect("no memory for the program's address space");
     let mut seed = [0u8; 16];
     random::fill(&mut seed);
-    let start = match loader::load(&space, image, &args, &options.env, seed) {
+    let start = match loader::load(&space, image, &args, &env, seed) {
         Ok(start) => start,
         Err(e) => {
             klog!("cannot run {name}: {e:?}");
@@ -216,6 +246,7 @@ fn start_program(payload: Option<loader::Image>) {
     let pid = sched::new_tid();
     let process = process::Process::new(pid, &name, space);
     process.sigreturn.store(start.sigreturn, Ordering::Relaxed);
+    let running = process.clone();
     let frame = TrapFrame::new_user(start.entry, start.sp);
     let main = sched::spawn(
         sched::Spawn {
@@ -227,6 +258,7 @@ fn start_program(payload: Option<loader::Image>) {
         move || jk_hal::thread::enter_user(&frame),
     );
     assert!(main.is_some(), "no memory for the program's first thread");
+    control::started(&running);
 }
 
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
@@ -244,6 +276,7 @@ pub fn shutdown(code: i32) -> ! {
     // What the program wrote and never synced is written now: an orderly
     // end loses nothing.
     fs::disk::settle();
+    control::exit(code);
     // The line the host reads the exit status from where the machine has no
     // way to carry it (ARM64 without the control channel).
     println!("jk: exit {code}");

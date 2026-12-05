@@ -503,7 +503,6 @@ fn shared(root: &Path) {
         .write(true)
         .open(&path)
         .unwrap();
-    let fd = std::os::fd::AsRawFd::as_raw_fd(&f);
     let m = map(&f, len, PROT_READ | PROT_WRITE, MAP_SHARED, 0);
     // In a page that was read first, in one that was not, and across
     // two.
