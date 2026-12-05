@@ -172,8 +172,10 @@ impl Fs {
         )?;
         self.root.inode_file.body = root.encode_root();
         self.root.inode_file.size += BLOCK as u64;
-        self.root.inode_file.blocks += 1;
-        self.root.inodes += INODES_PER_BLOCK;
+        // Counters read from the disk are not trusted to leave room: a
+        // damaged one must not turn into a panic.
+        self.root.inode_file.blocks = self.root.inode_file.blocks.saturating_add(1);
+        self.root.inodes = self.root.inodes.saturating_add(INODES_PER_BLOCK);
         self.root.free_head = first;
         self.store_root()
     }
@@ -440,7 +442,7 @@ impl Fs {
                 )?;
                 inode.body = root.encode_root();
                 inode.size += BLOCK as u64;
-                inode.blocks += 1;
+                inode.blocks = inode.blocks.saturating_add(1);
                 self.iput(dir, &inode)?;
                 self.dirs
                     .get_mut(&dir)
@@ -655,7 +657,7 @@ impl Fs {
         self.dir_add(dir, name, ino, (mode >> 12) as u8)?;
         self.update(dir, |parent| {
             if is_dir {
-                parent.nlink += 1;
+                parent.nlink = parent.nlink.saturating_add(1);
             }
             parent.mtime = now_ns;
             parent.ctime = now_ns;
@@ -726,7 +728,7 @@ impl Fs {
             fs.need_headroom()?;
             fs.dir_add(dir, name, ino, (inode.mode >> 12) as u8)?;
             fs.update(ino, |inode| {
-                inode.nlink += 1;
+                inode.nlink = inode.nlink.saturating_add(1);
                 inode.ctime = now_ns;
             })?;
             fs.update(dir, |parent| {
@@ -753,7 +755,7 @@ impl Fs {
         self.iput(ino, &inode)?;
         self.update(dir, |parent| {
             if was_dir {
-                parent.nlink -= 1;
+                parent.nlink = parent.nlink.saturating_sub(1);
             }
             parent.mtime = now_ns;
             parent.ctime = now_ns;
@@ -861,8 +863,8 @@ impl Fs {
             fs.dir_remove(old_dir, old_name)?;
             fs.dir_add(new_dir, new_name, source.ino, source.kind)?;
             if moves_dir {
-                fs.update(old_dir, |d| d.nlink -= 1)?;
-                fs.update(new_dir, |d| d.nlink += 1)?;
+                fs.update(old_dir, |d| d.nlink = d.nlink.saturating_sub(1))?;
+                fs.update(new_dir, |d| d.nlink = d.nlink.saturating_add(1))?;
             }
             fs.update(source.ino, |inode| {
                 if moves_dir {
@@ -938,7 +940,7 @@ impl Fs {
             },
         )?;
         inode.body = root.encode_root();
-        inode.blocks += u64::from(len);
+        inode.blocks = inode.blocks.saturating_add(u64::from(len));
         // The transaction now points at data the device may still hold in
         // its cache: it must be flushed before the journal is written.
         self.txn_data = true;
@@ -1279,7 +1281,7 @@ impl Fs {
                     let mut root = fs.extent_root(&inode)?;
                     let freed = fs.tree_truncate(&mut root, ino, keep as u32, false)?;
                     inode.body = root.encode_root();
-                    inode.blocks -= freed;
+                    inode.blocks = inode.blocks.saturating_sub(freed);
                 }
                 if size % BLOCK as u64 != 0 {
                     fs.cut.insert(ino);

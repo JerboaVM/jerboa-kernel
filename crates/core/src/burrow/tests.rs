@@ -1759,6 +1759,37 @@ fn damage_anywhere_in_the_metadata_is_an_error_never_a_panic() {
     );
 }
 
+/// Found by the fuzzer (`fuzz/seeds/burrow/parent-with-no-links`): a
+/// directory whose link count the disk says is zero lost one more when a
+/// directory inside it was removed, and the subtraction overflowed.
+#[test]
+fn a_link_count_that_is_too_low_on_disk_is_not_a_panic() {
+    let dev = mem(128);
+    let mut fs = new_fs(&dev);
+    let dir = fs
+        .create(ROOT_INODE, b"d", S_IFDIR | 0o755, 0, 0, 0, 1)
+        .unwrap();
+    fs.create(dir, b"sub", S_IFDIR | 0o755, 0, 0, 0, 1).unwrap();
+    fs.sync().unwrap();
+    fs.checkpoint().unwrap();
+    let first = fs.superblock().data_start() as usize;
+    drop(fs);
+    let mut image = vec![0u8; 128 * BLOCK];
+    dev.read(0, &mut image).unwrap();
+    // The first block of the inode file holds the first inodes.
+    assert!(dir < INODES_PER_BLOCK);
+    let at = first * BLOCK + dir as usize * INODE_SIZE;
+    put_u32(&mut image, at + 4, 0);
+    reseal_inode(dir, &mut image[at..at + INODE_SIZE]);
+
+    let mut fs = Fs::mount(Arc::new(MemDisk::from_bytes(image))).unwrap();
+    assert_eq!(fs.getattr(dir).unwrap().nlink, 0);
+    let gone = fs.unlink(dir, b"sub", true, 2).unwrap();
+    fs.release(gone.ino).unwrap();
+    assert_eq!(fs.getattr(dir).unwrap().nlink, 0);
+    assert_eq!(fs.lookup(dir, b"sub").unwrap(), None);
+}
+
 fn reseal_inode(ino: u32, raw: &mut [u8]) {
     let crc = crc32c(crc32c(0, &ino.to_le_bytes()), &raw[..252]);
     put_u32(raw, 252, crc);
