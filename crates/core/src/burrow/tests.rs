@@ -1790,6 +1790,36 @@ fn a_link_count_that_is_too_low_on_disk_is_not_a_panic() {
     assert_eq!(fs.lookup(dir, b"sub").unwrap(), None);
 }
 
+/// Found by the fuzzer (`fuzz/seeds/burrow/no-inodes-in-use`): the root
+/// block said that no inode was in use, and freeing one took the count
+/// below zero.
+#[test]
+fn a_count_of_inodes_that_is_too_low_on_disk_is_not_a_panic() {
+    let dev = mem(128);
+    let mut fs = new_fs(&dev);
+    let ino = fs
+        .create(ROOT_INODE, b"f", S_IFREG | 0o644, 0, 0, 0, 1)
+        .unwrap();
+    fs.sync().unwrap();
+    fs.checkpoint().unwrap();
+    drop(fs);
+    let mut image = vec![0u8; 128 * BLOCK];
+    dev.read(0, &mut image).unwrap();
+    let root = &mut image[ROOT_BLOCK as usize * BLOCK..][..BLOCK];
+    assert_eq!(get_u32(root, 12), 2, "the root directory and the file");
+    put_u32(root, 12, 0);
+    seal(root);
+
+    let mut fs = Fs::mount(Arc::new(MemDisk::from_bytes(image))).unwrap();
+    // More in use than there are, as the disk tells it.
+    let _ = fs.stats();
+    let gone = fs.unlink(ROOT_INODE, b"f", false, 2).unwrap();
+    assert_eq!(gone.ino, ino);
+    fs.release(ino).unwrap();
+    assert_eq!(fs.lookup(ROOT_INODE, b"f").unwrap(), None);
+    fs.sync().unwrap();
+}
+
 fn reseal_inode(ino: u32, raw: &mut [u8]) {
     let crc = crc32c(crc32c(0, &ino.to_le_bytes()), &raw[..252]);
     put_u32(raw, 252, crc);

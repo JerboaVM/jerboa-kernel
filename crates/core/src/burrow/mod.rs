@@ -478,7 +478,12 @@ impl Fs {
             free_blocks: self.alloc.free() + waiting,
             inodes: u64::from(self.root.inodes)
                 .max(u64::from(self.root.live_inodes) + self.alloc.free()),
-            free_inodes: u64::from(self.root.inodes - self.root.live_inodes - 2)
+            free_inodes: u64::from(
+                self.root
+                    .inodes
+                    .saturating_sub(self.root.live_inodes)
+                    .saturating_sub(2),
+            ) + self.alloc.free()
                 + self.alloc.free(),
         }
     }

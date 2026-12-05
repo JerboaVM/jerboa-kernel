@@ -171,7 +171,7 @@ impl Fs {
             },
         )?;
         self.root.inode_file.body = root.encode_root();
-        self.root.inode_file.size += BLOCK as u64;
+        self.root.inode_file.size = self.root.inode_file.size.saturating_add(BLOCK as u64);
         // Counters read from the disk are not trusted to leave room: a
         // damaged one must not turn into a panic.
         self.root.inode_file.blocks = self.root.inode_file.blocks.saturating_add(1);
@@ -191,7 +191,7 @@ impl Fs {
             return Err(FsError::Corrupt("the list of free inodes holds one in use"));
         }
         self.root.free_head = free.next;
-        self.root.live_inodes += 1;
+        self.root.live_inodes = self.root.live_inodes.saturating_add(1);
         let generation = self.root.next_generation;
         self.root.next_generation = generation.wrapping_add(1);
         self.store_root()?;
@@ -201,7 +201,8 @@ impl Fs {
     fn free_inode(&mut self, ino: u32) -> Result<(), FsError> {
         self.iput(ino, &Inode::free(self.root.free_head, 0))?;
         self.root.free_head = ino;
-        self.root.live_inodes -= 1;
+        // A count from the disk, like the others: it may be too low.
+        self.root.live_inodes = self.root.live_inodes.saturating_sub(1);
         self.store_root()
     }
 
@@ -441,7 +442,7 @@ impl Fs {
                     },
                 )?;
                 inode.body = root.encode_root();
-                inode.size += BLOCK as u64;
+                inode.size = inode.size.saturating_add(BLOCK as u64);
                 inode.blocks = inode.blocks.saturating_add(1);
                 self.iput(dir, &inode)?;
                 self.dirs
