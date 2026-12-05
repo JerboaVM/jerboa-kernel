@@ -16,6 +16,7 @@ pub mod block;
 pub mod buddy;
 pub mod burrow;
 pub mod chacha;
+pub mod control;
 pub mod elf;
 pub mod fdt;
 pub mod layout;
