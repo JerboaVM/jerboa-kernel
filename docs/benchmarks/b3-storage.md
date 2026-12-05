@@ -51,8 +51,8 @@ for the append made durable with `fsync`.
   A flush on this machine takes about 40 µs. One flush would be enough if
   the transaction carried a checksum of the bytes it uncovers, verified at
   replay; that is a change of the journal's format and is not made.
-- **`stat`.** 0.2 µs more per call: the path is resolved and the inode
-  decoded from its block on every call. No name or attribute cache yet.
+- **`stat`.** 0.2 µs more per call. Not profiled in the VM; on the host
+  the file system's part (look up a name and read its inode) is 0.5 µs.
 - **Remove.** Unlinking a file with nobody using it puts it on the list of
   removed files and takes it off again, two more inode writes than needed.
 
@@ -78,8 +78,9 @@ Each line is a commit, with the figure of this benchmark before and after.
 
 ## Not measured
 
-- Spark. Its flush costs about 3 ms on this machine against 40 µs on
-  QEMU, so the two cannot be compared across monitors, and the C kernel's
+- Spark. Its flush is the durable one the contract asks for
+  (`F_FULLFSYNC`) and costs about 3 ms on this machine against 40 µs for
+  QEMU's `fsync`, so figures do not compare across monitors, and the C kernel's
   `fsync` fails there with `EIO` after a large write (reported in
   `contract/kernel-requests.md`).
 - x86_64: only TCG is available on the development machine.
