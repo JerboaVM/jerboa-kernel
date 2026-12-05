@@ -34,6 +34,9 @@ struct Test {
     expect: &'static [&'static str],
     /// The host's end of the control channel, for a test of it.
     control: Option<&'static Host>,
+    /// Other statuses that are as good as `exit`, where which of them it
+    /// is depends on something the test does not decide.
+    exit_or: &'static [i32],
     /// What a device is to do wrong, as Spark's `--fault` takes it; empty
     /// for nothing. Such a test runs on Spark, which is who can.
     fault: &'static str,
@@ -58,6 +61,7 @@ const TESTS: &[Test] = &[
             "arg: two",
             "raw: ok",
         ],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -73,6 +77,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &[],
         expect: &["1 of 1 CPUs online", "raw: ok"],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -97,6 +102,7 @@ const TESTS: &[Test] = &[
             "float: 671.462947",
             "std: ok",
         ],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -119,6 +125,7 @@ const TESTS: &[Test] = &[
             "ok: 400 short-lived threads come and go",
             "threads: ok",
         ],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -134,6 +141,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &[],
         expect: &["threads: ok"],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -156,6 +164,7 @@ const TESTS: &[Test] = &[
             "ok: with SA_RESTART the read goes on and gets the byte",
             "signals: ok",
         ],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -171,6 +180,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &[],
         expect: &["signals: ok"],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -187,6 +197,7 @@ const TESTS: &[Test] = &[
         exit: 143,
         reject: &[],
         expect: &["signals: sending SIGTERM to myself"],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -202,6 +213,7 @@ const TESTS: &[Test] = &[
         exit: 139,
         reject: &[],
         expect: &["signals: reading a bad address"],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -224,6 +236,7 @@ const TESTS: &[Test] = &[
             "ok: select: both ends are ready",
             "events: ok",
         ],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -239,6 +252,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &[],
         expect: &["events: ok"],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -259,6 +273,7 @@ const TESTS: &[Test] = &[
             "ok: layout: the stack and the mappings move from boot to boot",
             "checks, 0 failed",
         ],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -277,6 +292,7 @@ const TESTS: &[Test] = &[
             "ok: layout: aslr=off puts the stack and the mappings where they always were",
             "checks, 0 failed",
         ],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -294,6 +310,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &["clock_gettime(", "gettimeofday("],
         expect: &["clock: read 3000 times without going back"],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -309,6 +326,7 @@ const TESTS: &[Test] = &[
         exit: 7,
         reject: &["clock_gettime(", "gettimeofday("],
         expect: &["go: ok"],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -330,6 +348,7 @@ const TESTS: &[Test] = &[
             "GREETING=hola",
             "glibc: ok",
         ],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -351,6 +370,7 @@ const TESTS: &[Test] = &[
             "ok: a robust mutex reports that its owner died",
             "glibc-threads: ok",
         ],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -366,6 +386,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &[],
         expect: &["glibc-threads: ok"],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -390,6 +411,7 @@ const TESTS: &[Test] = &[
             "ok: a nil dereference becomes a recoverable panic",
             "go: ok",
         ],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -405,6 +427,7 @@ const TESTS: &[Test] = &[
         exit: 7,
         reject: &[],
         expect: &["go: ok"],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -425,6 +448,7 @@ const TESTS: &[Test] = &[
             "disk 0: slot 8, 64 MiB",
             "selftest disk: ok (131072 sectors",
         ],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -440,6 +464,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &["FAIL"],
         expect: &["selftest disk: ok"],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -462,6 +487,7 @@ const TESTS: &[Test] = &[
             "arg 1: one",
             "std: ok",
         ],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -502,6 +528,7 @@ const TESTS: &[Test] = &[
             "ok: appends from four threads never overlap",
             "files: ok",
         ],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -517,6 +544,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &["FAIL"],
         expect: &["files: ok"],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -541,6 +569,7 @@ const TESTS: &[Test] = &[
             "host burrow-7",
             "clock 10000000xx",
         ],
+        exit_or: &[],
         fault: "",
         control: Some(&Host {
             answers: true,
@@ -569,6 +598,7 @@ const TESTS: &[Test] = &[
         exit: 7,
         reject: &["FAIL", "control:", "still running"],
         expect: &["ctl: listening", "ctl: signal 15"],
+        exit_or: &[],
         fault: "",
         control: Some(&Host {
             answers: true,
@@ -602,6 +632,7 @@ const TESTS: &[Test] = &[
             "ctl: listening",
             "still running 300 ms after the host asked it to stop",
         ],
+        exit_or: &[],
         fault: "",
         control: Some(&Host {
             answers: true,
@@ -631,6 +662,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &["FAIL", "control:"],
         expect: &["ctl: listening", "ctl: signal 10"],
+        exit_or: &[],
         fault: "",
         control: Some(&Host {
             answers: true,
@@ -655,6 +687,7 @@ const TESTS: &[Test] = &[
         exit: 124,
         reject: &["FAIL", "ctl: listening"],
         expect: &["control: no configuration from the host (Silence); not starting"],
+        exit_or: &[],
         fault: "",
         control: Some(&Host {
             answers: false,
@@ -683,6 +716,7 @@ const TESTS: &[Test] = &[
             "control: channel closed (Protocol); the program goes on",
             "ctl: still here",
         ],
+        exit_or: &[],
         fault: "",
         control: Some(&Host {
             answers: true,
@@ -711,6 +745,7 @@ const TESTS: &[Test] = &[
             "control: channel closed (Protocol); the program goes on",
             "ctl: still here",
         ],
+        exit_or: &[],
         fault: "",
         control: Some(&Host {
             answers: true,
@@ -738,6 +773,7 @@ const TESTS: &[Test] = &[
             "ok: memory after the data, read first, is zeros",
             "raw-bss: ok",
         ],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -761,6 +797,7 @@ const TESTS: &[Test] = &[
             "ok: memory the file does not hold is zeros",
             "large: ok",
         ],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -790,6 +827,7 @@ const TESTS: &[Test] = &[
             "ok: and the file is whole after that",
             "pressure: ok",
         ],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -820,6 +858,7 @@ const TESTS: &[Test] = &[
             "churn: ok",
             "page cache: ",
         ],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -835,6 +874,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &["FAIL"],
         expect: &["churn: ok"],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -854,6 +894,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &["FAIL"],
         expect: &["churn: ok"],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -872,6 +913,7 @@ const TESTS: &[Test] = &[
             "disk 0 holds no file system",
             "cannot run /bin/missing: ENOENT",
         ],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -889,6 +931,7 @@ const TESTS: &[Test] = &[
         exit: 139,
         reject: &[],
         expect: &["fatal Page"],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -911,6 +954,7 @@ const TESTS: &[Test] = &[
             "  at 0x",
             "jk: exit 255",
         ],
+        exit_or: &[],
         fault: "",
         control: None,
     },
@@ -931,6 +975,7 @@ const TESTS: &[Test] = &[
         exit: 124,
         reject: &[],
         expect: &["no configuration from the host"],
+        exit_or: &[],
         fault: "control:drop@1/1",
         control: None,
     },
@@ -949,12 +994,16 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &[],
         expect: &["std: ok"],
+        exit_or: &[],
         fault: "control:drop@2/1",
         control: None,
     },
     // The disk answers one request with an error, well into the program's
     // work: the program is told (and this one gives up, status 134), the
     // disk goes on being used, and what is left on it is consistent.
+    // Which request it is differs between architectures: a write of the
+    // flusher's, which the kernel reports and the next sync returns, or
+    // one of the sync itself.
     Test {
         name: "fault-disk-one-error",
         program: "churn",
@@ -966,14 +1015,16 @@ const TESTS: &[Test] = &[
         root: true,
         exit: 134,
         reject: &["KERNEL PANIC", "no longer used"],
-        expect: &["disk: writing", "panicked at"],
+        expect: &["panicked at"],
+        exit_or: &[],
         fault: "disk0:ioerr@400",
         control: None,
     },
     // The disk completes a request the driver never made: the driver
     // says so and stops using the device, every request after that
-    // fails, and the kernel stands. The program dies of a page it cannot
-    // read (status 135).
+    // fails, and the kernel stands. The program gives up when it is told
+    // (status 134), or dies of a page of its own it cannot read while it
+    // does (135): which, depends on what was in memory.
     Test {
         name: "fault-disk-breaks-the-queue",
         program: "churn",
@@ -986,6 +1037,7 @@ const TESTS: &[Test] = &[
         exit: 135,
         reject: &["KERNEL PANIC"],
         expect: &["the device broke the queue's rules and is no longer used"],
+        exit_or: &[134],
         fault: "disk0:head@400",
         control: None,
     },
@@ -1304,7 +1356,9 @@ pub fn run(o: &Options) -> Result<u8, String> {
             let out = out?;
             let problem = if out.timed_out {
                 Some(format!("no exit after {} s", timeout.as_secs()))
-            } else if out.guest_exit != Some(t.exit) {
+            } else if out.guest_exit != Some(t.exit)
+                && !out.guest_exit.is_some_and(|code| t.exit_or.contains(&code))
+            {
                 Some(format!(
                     "exit status {:?}, expected {}",
                     out.guest_exit, t.exit
