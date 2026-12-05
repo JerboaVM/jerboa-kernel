@@ -334,7 +334,10 @@ host's tests and under a fuzzer; `dev/port.rs` moves the bytes and
 
 The driver negotiates no virtio features. With `EVENT_IDX` the device has
 to say again where it wants the next notification after each one it takes;
-Spark's console does not, and the second message would never be seen.
+Spark's console did not, and the second message was never seen. Spark
+does now, and the driver was run against it with `EVENT_IDX` negotiated
+(a shutdown asked for and answered), but a message every so often gains
+nothing from it, and without it a device with that mistake still works.
 
 ### Shutdown and exit status
 
