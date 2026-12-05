@@ -10,7 +10,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 - **partial**: works for the common cases; the note says what is missing.
 - **stub**: accepted and answered with a fixed result; the note says which.
 
-154 calls: 94 full, 48 partial, 12 stubs.
+172 calls: 101 full, 59 partial, 12 stubs.
 
 | Call | x86_64 | ARM64 | Level | Note |
 |---|---|---|---|---|
@@ -97,6 +97,24 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `timerfd_create` | 283 | 85 | partial | CLOCK_REALTIME and CLOCK_MONOTONIC (and their aliases) |
 | `timerfd_settime` | 286 | 86 | partial | TFD_TIMER_CANCEL_ON_SET has no effect: the wall clock is never stepped |
 | `timerfd_gettime` | 287 | 87 | full |  |
+| `socket` | 41 | 198 | partial | TCP and UDP over IPv4; an AF_INET6 socket takes the IPv4 addresses written as IPv6 (::, ::1, ::ffff:a.b.c.d) and no other; Unix sockets of the three kinds; no raw sockets, no netlink |
+| `socketpair` | 53 | 199 | partial | AF_UNIX |
+| `bind` | 49 | 200 | partial | one UDP socket per port; a TCP port somebody listens on is taken whatever SO_REUSEADDR says |
+| `listen` | 50 | 201 | full |  |
+| `accept` | 43 | 202 | full |  |
+| `accept4` | 288 | 242 | full |  |
+| `connect` | 42 | 203 | full |  |
+| `getsockname` | 51 | 204 | full |  |
+| `getpeername` | 52 | 205 | full |  |
+| `sendto` | 44 | 206 | partial | MSG_DONTWAIT and MSG_NOSIGNAL; MSG_MORE, MSG_OOB and MSG_ZEROCOPY are accepted without effect; a datagram larger than the MTU is refused, not fragmented |
+| `recvfrom` | 45 | 207 | partial | MSG_PEEK, MSG_DONTWAIT, MSG_WAITALL and MSG_TRUNC; no out-of-band data |
+| `sendmsg` | 46 | 211 | partial | as sendto; ancillary data is ignored, and refused on a Unix socket: descriptors and credentials are not passed |
+| `recvmsg` | 47 | 212 | partial | as recvfrom; no ancillary data is delivered |
+| `sendmmsg` | 307 | 269 | partial | as sendmsg |
+| `recvmmsg` | 299 | 243 | partial | as recvmsg; the timeout is not looked at |
+| `shutdown` | 48 | 210 | full |  |
+| `setsockopt` | 54 | 208 | partial | SO_REUSEADDR, SO_KEEPALIVE, SO_SNDBUF, SO_RCVBUF, SO_LINGER, SO_RCVTIMEO, TCP_NODELAY, TCP_CORK and the TCP_KEEP* options act; SO_SNDTIMEO, SO_BROADCAST and every IP, IPv6 and other TCP option are accepted without effect |
+| `getsockopt` | 55 | 209 | partial | the options setsockopt acts on, SO_ERROR, SO_TYPE, SO_DOMAIN, SO_PROTOCOL, SO_ACCEPTCONN and TCP_MAXSEG; TCP_INFO is refused; other IP and TCP options read as 0 |
 | `brk` | 12 | 214 | full |  |
 | `mmap` | 9 | 222 | partial | anonymous memory and files |
 | `munmap` | 11 | 215 | full |  |

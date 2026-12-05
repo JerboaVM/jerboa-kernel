@@ -133,7 +133,8 @@ syscalls! {
     TimerfdSettime, "timerfd_settime", Some(286), Some(86), Partial, "TFD_TIMER_CANCEL_ON_SET has no effect: the wall clock is never stepped";
     TimerfdGettime, "timerfd_gettime", Some(287), Some(87), Full, "";
     // Sockets.
-    Socket, "socket", Some(41), Some(198), Partial, "TCP and UDP over IPv4; an AF_INET6 socket takes the IPv4 addresses written as IPv6 (::, ::1, ::ffff:a.b.c.d) and no other; no raw sockets, no netlink";
+    Socket, "socket", Some(41), Some(198), Partial, "TCP and UDP over IPv4; an AF_INET6 socket takes the IPv4 addresses written as IPv6 (::, ::1, ::ffff:a.b.c.d) and no other; Unix sockets of the three kinds; no raw sockets, no netlink";
+    Socketpair, "socketpair", Some(53), Some(199), Partial, "AF_UNIX";
     Bind, "bind", Some(49), Some(200), Partial, "one UDP socket per port; a TCP port somebody listens on is taken whatever SO_REUSEADDR says";
     Listen, "listen", Some(50), Some(201), Full, "";
     Accept, "accept", Some(43), Some(202), Full, "";
@@ -143,7 +144,7 @@ syscalls! {
     Getpeername, "getpeername", Some(52), Some(205), Full, "";
     Sendto, "sendto", Some(44), Some(206), Partial, "MSG_DONTWAIT and MSG_NOSIGNAL; MSG_MORE, MSG_OOB and MSG_ZEROCOPY are accepted without effect; a datagram larger than the MTU is refused, not fragmented";
     Recvfrom, "recvfrom", Some(45), Some(207), Partial, "MSG_PEEK, MSG_DONTWAIT, MSG_WAITALL and MSG_TRUNC; no out-of-band data";
-    Sendmsg, "sendmsg", Some(46), Some(211), Partial, "as sendto; ancillary data is ignored";
+    Sendmsg, "sendmsg", Some(46), Some(211), Partial, "as sendto; ancillary data is ignored, and refused on a Unix socket: descriptors and credentials are not passed";
     Recvmsg, "recvmsg", Some(47), Some(212), Partial, "as recvfrom; no ancillary data is delivered";
     Sendmmsg, "sendmmsg", Some(307), Some(269), Partial, "as sendmsg";
     Recvmmsg, "recvmmsg", Some(299), Some(243), Partial, "as recvmsg; the timeout is not looked at";

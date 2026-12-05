@@ -308,6 +308,11 @@ impl Locked<'_> {
         }
     }
 
+    /// What `stat` reports as the device of the volume's files.
+    pub fn dev(&self) -> u64 {
+        self.vol.dev
+    }
+
     /// Follows `path` from directory `start`. `follow` says whether a
     /// symbolic link in the last position is followed.
     pub fn walk(&mut self, start: u32, path: &[u8], follow: bool) -> Result<Found, Errno> {

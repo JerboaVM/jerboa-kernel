@@ -93,7 +93,10 @@ fn megabytes(n: usize) {
     let at_server = server.join().unwrap();
     let at_client = reader.join().unwrap();
     assert_eq!(at_server.len(), size);
-    assert!(at_server == to_server, "what the server got is what was sent");
+    assert!(
+        at_server == to_server,
+        "what the server got is what was sent"
+    );
     assert!(at_client == pattern(size / 2, 7), "and what the client got");
     ok("megabytes cross both ways at once, intact, each side closing its half");
 }
@@ -122,12 +125,19 @@ fn timeouts_and_nonblocking() {
             Err(e) => panic!("accept: {e}"),
         }
     };
-    c.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    c.set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
     let start = Instant::now();
     let e = c.read(&mut [0u8; 8]).expect_err("nothing was sent");
-    assert!(matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut), "{e}");
+    assert!(
+        matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+        "{e}"
+    );
     let waited = start.elapsed();
-    assert!(waited >= Duration::from_millis(100) && waited < Duration::from_secs(2), "{waited:?}");
+    assert!(
+        waited >= Duration::from_millis(100) && waited < Duration::from_secs(2),
+        "{waited:?}"
+    );
     c.set_nonblocking(true).unwrap();
     let e = c.read(&mut [0u8; 8]).expect_err("nothing was sent");
     assert_eq!(e.kind(), ErrorKind::WouldBlock);
@@ -250,7 +260,10 @@ fn udp() {
     let (n, from) = b.recv_from(&mut buf).unwrap();
     assert_eq!((&buf[..n], from), (&b"back"[..], addr_a));
     a.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
-    assert!(a.recv(&mut buf).is_err(), "the stranger's datagram was not kept");
+    assert!(
+        a.recv(&mut buf).is_err(),
+        "the stranger's datagram was not kept"
+    );
     let e = UdpSocket::bind(addr_b).expect_err("the port is taken");
     assert_eq!(e.kind(), ErrorKind::AddrInUse);
     // The largest datagram the loopback takes.
@@ -281,7 +294,8 @@ fn ipv6_names_for_ipv4() {
     }
     let peers = server.join().unwrap();
     assert!(peers.iter().all(|p| p.is_ipv6()), "{peers:?}");
-    let e = TcpStream::connect("[2001:db8::1]:80").expect_err("there is no IPv6 beyond this machine");
+    let e =
+        TcpStream::connect("[2001:db8::1]:80").expect_err("there is no IPv6 beyond this machine");
     assert_eq!(e.raw_os_error(), Some(101), "{e}");
     ok("an IPv6 socket listens for IPv4, and says there is no way to an IPv6 address");
 }
@@ -299,6 +313,118 @@ fn bind_rules() {
     ok("a port is one listener's, is free once given up, and an address must be the machine's");
 }
 
+/// `struct epoll_event`: packed on x86_64 only, as Linux defines it.
+#[cfg_attr(target_arch = "x86_64", repr(C, packed))]
+#[cfg_attr(not(target_arch = "x86_64"), repr(C))]
+#[derive(Clone, Copy, Default)]
+struct EpollEvent {
+    events: u32,
+    data: u64,
+}
+
+unsafe extern "C" {
+    fn epoll_create1(flags: i32) -> i32;
+    fn epoll_ctl(ep: i32, op: i32, fd: i32, event: *mut EpollEvent) -> i32;
+    fn epoll_wait(ep: i32, events: *mut EpollEvent, max: i32, timeout: i32) -> i32;
+}
+
+/// A server as event loops write it: one thread, every socket
+/// non-blocking, and epoll saying which one has something.
+fn event_loop() {
+    use std::os::fd::AsRawFd;
+    const EPOLLIN: u32 = 1;
+    const EPOLLOUT: u32 = 4;
+    const EPOLLRDHUP: u32 = 0x2000;
+    let (l, addr) = listener();
+    l.set_nonblocking(true).unwrap();
+    let ep = unsafe { epoll_create1(0) };
+    assert!(ep >= 0);
+    let add = |fd: i32, events: u32, data: u64| {
+        let mut e = EpollEvent { events, data };
+        assert_eq!(unsafe { epoll_ctl(ep, 1, fd, &mut e) }, 0);
+    };
+    add(l.as_raw_fd(), EPOLLIN, u64::MAX);
+    let wait = |timeout: i32| {
+        let mut events = [EpollEvent::default(); 16];
+        let n = unsafe { epoll_wait(ep, events.as_mut_ptr(), 16, timeout) };
+        assert!(n >= 0);
+        events[..n as usize].to_vec()
+    };
+    assert!(wait(0).is_empty(), "nobody connected yet");
+    let clients = 20usize;
+    let size = 100_000usize;
+    let workers: Vec<_> = (0..clients)
+        .map(|i| {
+            thread::spawn(move || {
+                let mut c = TcpStream::connect(addr).expect("connect");
+                let data = pattern(size, i as u8);
+                c.write_all(&data).unwrap();
+                c.shutdown(Shutdown::Write).unwrap();
+                let mut back = Vec::new();
+                c.read_to_end(&mut back).unwrap();
+                assert!(back == data, "client {i}");
+            })
+        })
+        .collect();
+    // What each connection still has to send back.
+    let mut conns: Vec<Option<(TcpStream, Vec<u8>, bool)>> = Vec::new();
+    let mut open = 0usize;
+    let mut accepted = 0usize;
+    while accepted < clients || open > 0 {
+        for e in wait(5000) {
+            let (events, data) = (e.events, e.data);
+            if data == u64::MAX {
+                while let Ok((s, _)) = l.accept() {
+                    s.set_nonblocking(true).unwrap();
+                    add(
+                        s.as_raw_fd(),
+                        EPOLLIN | EPOLLOUT | EPOLLRDHUP,
+                        conns.len() as u64,
+                    );
+                    conns.push(Some((s, Vec::new(), false)));
+                    accepted += 1;
+                    open += 1;
+                }
+                continue;
+            }
+            let slot = &mut conns[data as usize];
+            let Some((s, pending, done)) = slot else {
+                continue;
+            };
+            if events & (EPOLLIN | EPOLLRDHUP) != 0 {
+                let mut buf = [0u8; 16384];
+                loop {
+                    match s.read(&mut buf) {
+                        Ok(0) => {
+                            *done = true;
+                            break;
+                        }
+                        Ok(n) => pending.extend_from_slice(&buf[..n]),
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(e) => panic!("read: {e}"),
+                    }
+                }
+            }
+            while !pending.is_empty() {
+                match s.write(pending) {
+                    Ok(n) => drop(pending.drain(..n)),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("write: {e}"),
+                }
+            }
+            if *done && pending.is_empty() {
+                // Closing takes the socket out of the set.
+                *slot = None;
+                open -= 1;
+            }
+        }
+    }
+    for w in workers {
+        w.join().unwrap();
+    }
+    ok("one thread serves twenty connections with epoll");
+}
+
 fn with_host(addr: &str, port: u16, quit: bool) {
     let target: SocketAddr = format!("{addr}:{port}").parse().expect("ADDR PORT");
     // Another machine may still be starting: tried again for a while.
@@ -306,7 +432,9 @@ fn with_host(addr: &str, port: u16, quit: bool) {
     let mut c = loop {
         match TcpStream::connect_timeout(&target, Duration::from_secs(10)) {
             Ok(c) => break c,
-            Err(e) if start.elapsed() > Duration::from_secs(20) => panic!("connect to the host: {e}"),
+            Err(e) if start.elapsed() > Duration::from_secs(20) => {
+                panic!("connect to the host: {e}")
+            }
             Err(_) => thread::sleep(Duration::from_millis(100)),
         }
     };
@@ -349,6 +477,15 @@ fn with_host(addr: &str, port: u16, quit: bool) {
         assert!(buf[..n] == data[..]);
     }
     ok("datagrams go to the host and come back");
+    if let Ok(servers) = std::env::var("EXPECT_DNS") {
+        // What a resolver reads to know whom to ask.
+        let conf = std::fs::read_to_string("/etc/resolv.conf").expect("/etc/resolv.conf");
+        assert_eq!(conf, format!("nameserver {servers}\n"));
+        let meta = std::fs::metadata("/etc/resolv.conf").unwrap();
+        assert_eq!(meta.len(), conf.len() as u64);
+        assert!(meta.permissions().readonly());
+        ok("the name servers are the ones the host gave");
+    }
     if quit {
         let mut c = TcpStream::connect(target).expect("connect to say quit");
         c.write_all(b"quit").unwrap();
@@ -426,6 +563,7 @@ fn main() {
             timeouts_and_nonblocking();
             reset_and_pipe();
             many_connections();
+            event_loop();
             udp();
             ipv6_names_for_ipv4();
             bind_rules();

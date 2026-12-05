@@ -187,6 +187,7 @@ fn call(sys: Sys, a: [usize; 6], c: &Caller) -> SysResult {
         Sys::Umask => Ok(c.process.umask.swap(a[0] as u32 & 0o777, Ordering::Relaxed) as usize),
         // Sockets.
         Sys::Socket => net::socket(c, a[0], a[1], a[2]),
+        Sys::Socketpair => net::socketpair(c, a[0], a[1], a[2], a[3]),
         Sys::Bind => net::bind(c, a[0], a[1], a[2]),
         Sys::Listen => net::listen(c, a[0], a[1]),
         Sys::Accept => net::accept(c, a[0], a[1], a[2], 0),

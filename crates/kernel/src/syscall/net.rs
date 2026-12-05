@@ -1,5 +1,6 @@
 //! Sockets.
 
+use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use jk_core::abi::errno::Errno;
@@ -10,14 +11,19 @@ use crate::fs::{O_CLOEXEC, O_NONBLOCK, O_RDWR, OpenFile};
 use crate::net::socket::{MSG_TRUNC, Proto, Socket};
 use crate::net::tcp::TcpSock;
 use crate::net::udp::UdpSock;
+use crate::net::unix::{Kind, Name, UnixSock};
 use crate::net::{ANY, LOCALHOST};
 use crate::uaccess::{self, UserIo};
 
 const AF_UNSPEC: u16 = 0;
+const AF_UNIX: u16 = 1;
 const AF_INET: u16 = 2;
 const AF_INET6: u16 = 10;
 const SOCK_STREAM: usize = 1;
 const SOCK_DGRAM: usize = 2;
+const SOCK_SEQPACKET: usize = 5;
+/// The room for a name in `struct sockaddr_un`.
+const UN_PATH: usize = 108;
 const IN_LEN: usize = 16;
 const IN6_LEN: usize = 28;
 /// `struct msghdr`.
@@ -28,7 +34,30 @@ const MMSG_MAX: usize = 1024;
 
 type Addr = (Ip4, u16);
 
+fn unix_kind(kind: usize, protocol: usize) -> Result<Kind, Errno> {
+    if protocol != 0 && protocol != usize::from(AF_UNIX) {
+        return Err(Errno::EPROTONOSUPPORT);
+    }
+    match kind & 0xf {
+        SOCK_STREAM => Ok(Kind::Stream),
+        SOCK_DGRAM => Ok(Kind::Dgram),
+        SOCK_SEQPACKET => Ok(Kind::SeqPacket),
+        _ => Err(Errno::ESOCKTNOSUPPORT),
+    }
+}
+
 pub fn socket(c: &Caller, domain: usize, kind: usize, protocol: usize) -> SysResult {
+    if domain as u16 == AF_UNIX {
+        let flags = kind as u32 & (O_NONBLOCK | O_CLOEXEC);
+        return c.process.files.install(
+            OpenFile::new(
+                UnixSock::new(unix_kind(kind, protocol)?),
+                (flags & O_NONBLOCK) | O_RDWR,
+            ),
+            flags & O_CLOEXEC != 0,
+            0,
+        );
+    }
     let v6 = match domain as u16 {
         AF_INET => false,
         AF_INET6 => true,
@@ -46,6 +75,101 @@ pub fn socket(c: &Caller, domain: usize, kind: usize, protocol: usize) -> SysRes
         flags & O_CLOEXEC != 0,
         0,
     )
+}
+
+pub fn socketpair(
+    c: &Caller,
+    domain: usize,
+    kind: usize,
+    protocol: usize,
+    fds: usize,
+) -> SysResult {
+    if domain as u16 != AF_UNIX {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    let flags = kind as u32 & (O_NONBLOCK | O_CLOEXEC);
+    let (a, b) = UnixSock::pair(unix_kind(kind, protocol)?);
+    let files = &c.process.files;
+    let status = (flags & O_NONBLOCK) | O_RDWR;
+    let cloexec = flags & O_CLOEXEC != 0;
+    let a = files.install(OpenFile::new(a, status), cloexec, 0)?;
+    let b = match files.install(OpenFile::new(b, status), cloexec, 0) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = files.close(a);
+            return Err(e);
+        }
+    };
+    let mut out = [0u8; 8];
+    out[..4].copy_from_slice(&(a as u32).to_le_bytes());
+    out[4..].copy_from_slice(&(b as u32).to_le_bytes());
+    if let Err(e) = uaccess::write(fds, &out) {
+        // Nothing may stay open that the program never learned about.
+        let _ = files.close(a);
+        let _ = files.close(b);
+        return Err(e);
+    }
+    Ok(0)
+}
+
+/// The name in a `struct sockaddr_un`: the bytes after the family, as
+/// they are for an abstract name and up to the first zero for a path.
+fn read_unix(addr: usize, len: usize) -> Result<Vec<u8>, Errno> {
+    if !(2..=2 + UN_PATH).contains(&len) {
+        return Err(Errno::EINVAL);
+    }
+    let mut raw = [0u8; 2 + UN_PATH];
+    if UserIo::buffer(addr, len).take(&mut raw[..len])? != len {
+        return Err(Errno::EFAULT);
+    }
+    if u16::from_le_bytes([raw[0], raw[1]]) != AF_UNIX {
+        return Err(Errno::EAFNOSUPPORT);
+    }
+    let name = &raw[2..len];
+    Ok(match name.first() {
+        // No name at all: Linux would choose one, and nothing here asks.
+        None => return Err(Errno::EINVAL),
+        Some(0) => name.to_vec(),
+        Some(_) => name.split(|b| *b == 0).next().unwrap_or(name).to_vec(),
+    })
+}
+
+/// What a name written by the application finds a socket by. With
+/// `create`, the file of a path is made; without, it is looked up.
+fn unix_name(c: &Caller, written: &[u8], create: bool) -> Result<Name, Errno> {
+    if written[0] == 0 {
+        return Ok(Name::Abstract(written[1..].to_vec()));
+    }
+    if crate::fs::disk::root().is_none() {
+        return Ok(Name::Path(written.to_vec()));
+    }
+    let (dev, ino) = if create {
+        super::path::socket_create(c, written)?
+    } else {
+        super::path::socket_find(c, written)?
+    };
+    Ok(Name::Node(dev, ino))
+}
+
+/// Writes a Unix socket's address where the application asked: the
+/// family alone for a socket without a name.
+fn write_unix(from: Option<&[u8]>, addr: usize, len_ptr: usize) -> Result<(), Errno> {
+    if addr == 0 || len_ptr == 0 {
+        return Ok(());
+    }
+    let room = uaccess::read_u32(len_ptr)? as usize;
+    let mut raw = [0u8; 3 + UN_PATH];
+    raw[..2].copy_from_slice(&AF_UNIX.to_le_bytes());
+    let len = match from {
+        None => 2,
+        Some(name) => {
+            raw[2..2 + name.len()].copy_from_slice(name);
+            // A path ends in a zero that counts; an abstract name does not.
+            2 + name.len() + usize::from(name[0] != 0)
+        }
+    };
+    uaccess::write(addr, &raw[..len.min(room)])?;
+    uaccess::write_u32(len_ptr, len as u32)
 }
 
 /// Reads a socket address. `Ok(None)` for `AF_UNSPEC`.
@@ -116,23 +240,50 @@ fn write_addr(v6: bool, from: Addr, addr: usize, len_ptr: usize) -> Result<(), E
     uaccess::write_u32(len_ptr, len as u32)
 }
 
+/// A socket of either family.
+#[derive(Clone, Copy)]
+enum Sock<'a> {
+    Inet(&'a Socket),
+    Unix(&'a UnixSock),
+}
+
 /// Runs `f` on the socket behind `fd`.
 fn with_socket<T>(
     c: &Caller,
     fd: usize,
-    f: impl FnOnce(&OpenFile, &Socket) -> Result<T, Errno>,
+    f: impl FnOnce(&OpenFile, Sock) -> Result<T, Errno>,
 ) -> Result<T, Errno> {
     let file = c.process.files.get(fd)?;
-    let socket = file
-        .file
-        .as_any()
-        .downcast_ref::<Socket>()
-        .ok_or(Errno::ENOTSOCK)?;
-    f(&file, socket)
+    let any = file.file.as_any();
+    let sock = match any.downcast_ref::<Socket>() {
+        Some(s) => Sock::Inet(s),
+        None => Sock::Unix(any.downcast_ref::<UnixSock>().ok_or(Errno::ENOTSOCK)?),
+    };
+    f(&file, sock)
 }
 
 pub fn bind(c: &Caller, fd: usize, addr: usize, len: usize) -> SysResult {
-    with_socket(c, fd, |_, s| {
+    with_socket(c, fd, |_, sock| {
+        let s = match sock {
+            Sock::Inet(s) => s,
+            Sock::Unix(u) => {
+                if u.is_bound() {
+                    return Err(Errno::EINVAL);
+                }
+                let written = read_unix(addr, len)?;
+                let name = unix_name(c, &written, true).map_err(|e| {
+                    // A path that leads nowhere is the caller's error; a
+                    // name that is taken is an address in use.
+                    if e == Errno::EEXIST {
+                        Errno::EADDRINUSE
+                    } else {
+                        e
+                    }
+                })?;
+                u.bind(name, written)?;
+                return Ok(0);
+            }
+        };
         let (ip, port) = read_addr(addr, len)
             .map_err(|e| {
                 if e == Errno::ENETUNREACH {
@@ -151,7 +302,14 @@ pub fn bind(c: &Caller, fd: usize, addr: usize, len: usize) -> SysResult {
 }
 
 pub fn listen(c: &Caller, fd: usize, backlog: usize) -> SysResult {
-    with_socket(c, fd, |_, s| {
+    with_socket(c, fd, |_, sock| {
+        let s = match sock {
+            Sock::Inet(s) => s,
+            Sock::Unix(u) => {
+                u.listen(backlog as i32 as isize as usize)?;
+                return Ok(0);
+            }
+        };
         s.tcp()
             .ok_or(Errno::EOPNOTSUPP)?
             .listen(backlog as i32 as isize as usize)?;
@@ -164,7 +322,24 @@ pub fn accept(c: &Caller, fd: usize, addr: usize, len_ptr: usize, flags: usize) 
     if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
         return Err(Errno::EINVAL);
     }
-    with_socket(c, fd, |file, s| {
+    with_socket(c, fd, |file, sock| {
+        let s = match sock {
+            Sock::Inet(s) => s,
+            Sock::Unix(u) => {
+                let child = u.accept(file.nonblocking())?;
+                let peer = child.remote().ok().flatten();
+                let new = c.process.files.install(
+                    OpenFile::new(child, (flags & O_NONBLOCK) | O_RDWR),
+                    flags & O_CLOEXEC != 0,
+                    0,
+                )?;
+                if let Err(e) = write_unix(peer.as_ref().map(|a| a.as_slice()), addr, len_ptr) {
+                    let _ = c.process.files.close(new);
+                    return Err(e);
+                }
+                return Ok(new);
+            }
+        };
         let listener = s.tcp().ok_or(Errno::EOPNOTSUPP)?;
         let child = listener.accept(file.nonblocking())?;
         let peer = child.remote().unwrap_or((ANY, 0));
@@ -183,7 +358,19 @@ pub fn accept(c: &Caller, fd: usize, addr: usize, len_ptr: usize, flags: usize) 
 }
 
 pub fn connect(c: &Caller, fd: usize, addr: usize, len: usize) -> SysResult {
-    with_socket(c, fd, |file, s| {
+    with_socket(c, fd, |file, sock| {
+        let s = match sock {
+            Sock::Inet(s) => s,
+            Sock::Unix(u) => {
+                if len >= 2 && u16::from_le_bytes(uaccess::read::<2>(addr)?) == AF_UNSPEC {
+                    u.disconnect()?;
+                    return Ok(0);
+                }
+                let written = read_unix(addr, len)?;
+                u.connect(&unix_name(c, &written, false)?, file.nonblocking())?;
+                return Ok(0);
+            }
+        };
         let to = read_addr(addr, len)?;
         match (&s.proto, to) {
             (Proto::Tcp(t), Some((ip, port))) => t.connect(ip, port, file.nonblocking())?,
@@ -196,7 +383,14 @@ pub fn connect(c: &Caller, fd: usize, addr: usize, len: usize) -> SysResult {
 }
 
 pub fn getsockname(c: &Caller, fd: usize, addr: usize, len_ptr: usize) -> SysResult {
-    with_socket(c, fd, |_, s| {
+    with_socket(c, fd, |_, sock| {
+        let s = match sock {
+            Sock::Inet(s) => s,
+            Sock::Unix(u) => {
+                let local = u.local();
+                return write_unix(local.as_ref().map(|a| a.as_slice()), addr, len_ptr).map(|()| 0);
+            }
+        };
         let local = match &s.proto {
             Proto::Tcp(t) => t.local(),
             Proto::Udp(u) => u.local(),
@@ -206,7 +400,14 @@ pub fn getsockname(c: &Caller, fd: usize, addr: usize, len_ptr: usize) -> SysRes
 }
 
 pub fn getpeername(c: &Caller, fd: usize, addr: usize, len_ptr: usize) -> SysResult {
-    with_socket(c, fd, |_, s| {
+    with_socket(c, fd, |_, sock| {
+        let s = match sock {
+            Sock::Inet(s) => s,
+            Sock::Unix(u) => {
+                let peer = u.remote()?;
+                return write_unix(peer.as_ref().map(|a| a.as_slice()), addr, len_ptr).map(|()| 0);
+            }
+        };
         let peer = match &s.proto {
             Proto::Tcp(t) => t.remote(),
             Proto::Udp(u) => u.remote(),
@@ -224,7 +425,18 @@ pub fn sendto(
     addr: usize,
     len: usize,
 ) -> SysResult {
-    with_socket(c, fd, |file, s| {
+    with_socket(c, fd, |file, sock| {
+        let s = match sock {
+            Sock::Inet(s) => s,
+            Sock::Unix(u) => {
+                let to = if addr != 0 {
+                    Some(unix_name(c, &read_unix(addr, len)?, false)?)
+                } else {
+                    None
+                };
+                return u.send(&mut io, to.as_ref(), flags as u32, file.nonblocking());
+            }
+        };
         let to = if addr != 0 {
             read_addr(addr, len)?
         } else {
@@ -242,7 +454,22 @@ pub fn recvfrom(
     addr: usize,
     len_ptr: usize,
 ) -> SysResult {
-    with_socket(c, fd, |file, s| {
+    with_socket(c, fd, |file, sock| {
+        let s = match sock {
+            Sock::Inet(s) => s,
+            Sock::Unix(u) => {
+                let flags = flags as u32;
+                let read = u.recv(&mut io, flags, file.nonblocking())?;
+                if u.kind != Kind::Stream {
+                    write_unix(read.from.as_ref().map(|a| a.as_slice()), addr, len_ptr)?;
+                }
+                return Ok(if flags & MSG_TRUNC != 0 {
+                    read.len
+                } else {
+                    read.copied
+                });
+            }
+        };
         let flags = flags as u32;
         let read = s.recv(&mut io, file.nonblocking(), flags)?;
         if let Some(from) = read.from {
@@ -257,28 +484,62 @@ pub fn recvfrom(
 }
 
 /// One message of `sendmsg`: returns the bytes sent.
-fn send_one(file: &OpenFile, s: &Socket, msg: usize, flags: u32) -> SysResult {
+fn send_one(c: &Caller, file: &OpenFile, s: Sock, msg: usize, flags: u32) -> SysResult {
     let raw = uaccess::read::<MSGHDR>(msg)?;
     let name = uaccess::get_u64(&raw, 0) as usize;
     let name_len = uaccess::get_u32(&raw, 8) as usize;
     let iov = uaccess::get_u64(&raw, 16) as usize;
     let iov_len = uaccess::get_u64(&raw, 24) as usize;
+    let mut io = UserIo::iovec(iov, iov_len)?;
+    let s = match s {
+        Sock::Inet(s) => s,
+        Sock::Unix(u) => {
+            // Descriptors and credentials do not travel: saying so beats
+            // a peer that waits for a descriptor that never comes.
+            if uaccess::get_u64(&raw, 40) != 0 && uaccess::get_u64(&raw, 32) != 0 {
+                return Err(Errno::EOPNOTSUPP);
+            }
+            let to = if name != 0 {
+                Some(unix_name(c, &read_unix(name, name_len)?, false)?)
+            } else {
+                None
+            };
+            return u.send(&mut io, to.as_ref(), flags, file.nonblocking());
+        }
+    };
     let to = if name != 0 {
         read_addr(name, name_len)?
     } else {
         None
     };
-    let mut io = UserIo::iovec(iov, iov_len)?;
     s.send(&mut io, to, file.nonblocking(), flags)
 }
 
 /// One message of `recvmsg`: returns the bytes received.
-fn recv_one(file: &OpenFile, s: &Socket, msg: usize, flags: u32) -> SysResult {
+fn recv_one(_: &Caller, file: &OpenFile, s: Sock, msg: usize, flags: u32) -> SysResult {
     let raw = uaccess::read::<MSGHDR>(msg)?;
     let name = uaccess::get_u64(&raw, 0) as usize;
     let iov = uaccess::get_u64(&raw, 16) as usize;
     let iov_len = uaccess::get_u64(&raw, 24) as usize;
     let mut io = UserIo::iovec(iov, iov_len)?;
+    let s = match s {
+        Sock::Inet(s) => s,
+        Sock::Unix(u) => {
+            let read = u.recv(&mut io, flags, file.nonblocking())?;
+            match &read.from {
+                Some(from) if name != 0 => write_unix(Some(from.as_slice()), name, msg + 8)?,
+                _ => uaccess::write_u32(msg + 8, 0)?,
+            }
+            uaccess::write_u64(msg + 40, 0)?;
+            let cut = read.len > read.copied;
+            uaccess::write_u32(msg + 48, if cut { MSG_TRUNC } else { 0 })?;
+            return Ok(if flags & MSG_TRUNC != 0 && u.kind != Kind::Stream {
+                read.len
+            } else {
+                read.copied
+            });
+        }
+    };
     let read = s.recv(&mut io, file.nonblocking(), flags)?;
     match read.from {
         // The length of the name is a field of the message itself.
@@ -296,11 +557,11 @@ fn recv_one(file: &OpenFile, s: &Socket, msg: usize, flags: u32) -> SysResult {
 }
 
 pub fn sendmsg(c: &Caller, fd: usize, msg: usize, flags: usize) -> SysResult {
-    with_socket(c, fd, |file, s| send_one(file, s, msg, flags as u32))
+    with_socket(c, fd, |file, s| send_one(c, file, s, msg, flags as u32))
 }
 
 pub fn recvmsg(c: &Caller, fd: usize, msg: usize, flags: usize) -> SysResult {
-    with_socket(c, fd, |file, s| recv_one(file, s, msg, flags as u32))
+    with_socket(c, fd, |file, s| recv_one(c, file, s, msg, flags as u32))
 }
 
 /// `sendmmsg` and `recvmmsg`: one message after another until one cannot
@@ -311,13 +572,13 @@ fn many(
     vec: usize,
     count: usize,
     flags: usize,
-    one: fn(&OpenFile, &Socket, usize, u32) -> SysResult,
+    one: fn(&Caller, &OpenFile, Sock, usize, u32) -> SysResult,
 ) -> SysResult {
     with_socket(c, fd, |file, s| {
         let mut done = 0;
         for i in 0..count.min(MMSG_MAX) {
             let msg = vec + i * MMSGHDR;
-            match one(file, s, msg, flags as u32) {
+            match one(c, file, s, msg, flags as u32) {
                 Ok(n) => uaccess::write_u32(msg + MSGHDR, n as u32)?,
                 Err(e) if done == 0 => return Err(e),
                 Err(_) => break,
@@ -334,13 +595,24 @@ pub fn sendmmsg(c: &Caller, fd: usize, vec: usize, count: usize, flags: usize) -
 
 pub fn recvmmsg(c: &Caller, fd: usize, vec: usize, count: usize, flags: usize) -> SysResult {
     // After the first message the rest are taken only if they are there.
-    many(c, fd, vec, count, flags, |file, s, msg, flags| {
-        recv_one(file, s, msg, flags)
-    })
+    many(c, fd, vec, count, flags, recv_one)
 }
 
 pub fn shutdown(c: &Caller, fd: usize, how: usize) -> SysResult {
-    with_socket(c, fd, |_, s| {
+    with_socket(c, fd, |_, sock| {
+        let s = match sock {
+            Sock::Inet(s) => s,
+            Sock::Unix(u) => {
+                let (read, write) = match how {
+                    0 => (true, false),
+                    1 => (false, true),
+                    2 => (true, true),
+                    _ => return Err(Errno::EINVAL),
+                };
+                u.shutdown(read, write)?;
+                return Ok(0);
+            }
+        };
         let (read, write) = match how {
             0 => (true, false),
             1 => (false, true),
@@ -369,6 +641,7 @@ const SO_RCVBUF: usize = 8;
 const SO_KEEPALIVE: usize = 9;
 const SO_LINGER: usize = 13;
 const SO_REUSEPORT: usize = 15;
+const SO_PEERCRED: usize = 17;
 const SO_RCVTIMEO: usize = 20;
 const SO_SNDTIMEO: usize = 21;
 const SO_ACCEPTCONN: usize = 30;
@@ -403,7 +676,27 @@ pub fn setsockopt(
     value: usize,
     len: usize,
 ) -> SysResult {
-    with_socket(c, fd, |_, s| {
+    with_socket(c, fd, |_, sock| {
+        let s = match sock {
+            Sock::Inet(s) => s,
+            Sock::Unix(u) => {
+                match (level, name) {
+                    (SOL_SOCKET, SO_RCVTIMEO) => {
+                        u.rcv_timeout
+                            .store(read_timeval(value, len)?, Ordering::Relaxed);
+                    }
+                    (SOL_SOCKET, SO_SNDTIMEO) => {
+                        u.snd_timeout
+                            .store(read_timeval(value, len)?, Ordering::Relaxed);
+                    }
+                    // The sizes are the kernel's own; credentials are
+                    // never passed, so asking for them changes nothing.
+                    (SOL_SOCKET, _) => {}
+                    _ => return Err(Errno::ENOPROTOOPT),
+                }
+                return Ok(0);
+            }
+        };
         let int = || -> Result<i32, Errno> {
             if len < 4 {
                 return Err(Errno::EINVAL);
@@ -501,7 +794,52 @@ pub fn getsockopt(
     value: usize,
     len_ptr: usize,
 ) -> SysResult {
-    with_socket(c, fd, |_, s| {
+    with_socket(c, fd, |_, sock| {
+        let s = match sock {
+            Sock::Inet(s) => s,
+            Sock::Unix(u) => {
+                let room = uaccess::read_u32(len_ptr)? as usize;
+                let mut out = [0u8; 16];
+                let mut len = 4;
+                let mut int = |v: i32| out[..4].copy_from_slice(&v.to_le_bytes());
+                match (level, name) {
+                    (SOL_SOCKET, SO_TYPE) => int(match u.kind {
+                        Kind::Stream => SOCK_STREAM,
+                        Kind::Dgram => SOCK_DGRAM,
+                        Kind::SeqPacket => SOCK_SEQPACKET,
+                    } as i32),
+                    (SOL_SOCKET, SO_DOMAIN) => int(i32::from(AF_UNIX)),
+                    (SOL_SOCKET, SO_ACCEPTCONN) => int(i32::from(u.is_listening())),
+                    (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => int(212_992),
+                    (SOL_SOCKET, SO_PEERCRED) => {
+                        // One user and, without `fork`, one process: the
+                        // peer is this one.
+                        if u.kind != Kind::Dgram {
+                            u.remote()?;
+                        }
+                        out[..4].copy_from_slice(&(c.process.pid as u32).to_le_bytes());
+                        len = 12;
+                    }
+                    (SOL_SOCKET, SO_RCVTIMEO | SO_SNDTIMEO) => {
+                        let ns = if name == SO_RCVTIMEO {
+                            &u.rcv_timeout
+                        } else {
+                            &u.snd_timeout
+                        }
+                        .load(Ordering::Relaxed);
+                        out[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
+                        out[8..].copy_from_slice(&(ns % 1_000_000_000 / 1000).to_le_bytes());
+                        len = 16;
+                    }
+                    (SOL_SOCKET, _) => int(0),
+                    _ => return Err(Errno::ENOPROTOOPT),
+                }
+                let len = len.min(room);
+                uaccess::write(value, &out[..len])?;
+                uaccess::write_u32(len_ptr, len as u32)?;
+                return Ok(0);
+            }
+        };
         let room = uaccess::read_u32(len_ptr)? as usize;
         let mut out = [0u8; 16];
         let mut len = 4;

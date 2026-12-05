@@ -5,7 +5,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use jk_core::abi::errno::Errno;
-use jk_core::abi::stat::{S_IFDIR, S_IFLNK, S_IFREG, STAT_MAX, STATX_SIZE, Stat};
+use jk_core::abi::stat::{S_IFDIR, S_IFLNK, S_IFREG, S_IFSOCK, STAT_MAX, STATX_SIZE, Stat};
 use jk_core::burrow::SetAttr;
 
 use super::{Caller, SysResult};
@@ -42,6 +42,17 @@ fn device(path: &[u8]) -> Option<Arc<dyn File>> {
         b"/dev/null" => Some(Arc::new(devices::Null)),
         b"/dev/zero" => Some(Arc::new(devices::Zero)),
         b"/dev/urandom" | b"/dev/random" => Some(Arc::new(devices::Random)),
+        // The name servers are the host's to say, whatever the image
+        // was built with: it does not know what network it will run in.
+        b"/etc/resolv.conf" if !crate::net::dns().is_empty() => {
+            let mut text = Vec::new();
+            for server in crate::net::dns() {
+                text.extend_from_slice(b"nameserver ");
+                text.extend_from_slice(server.as_bytes());
+                text.push(b'\n');
+            }
+            Some(Arc::new(devices::Text(text)))
+        }
         _ => None,
     }
 }
@@ -268,6 +279,42 @@ pub fn readlink(c: &Caller, dirfd: usize, path: usize, buf: usize, len: usize) -
     let n = target.len().min(len);
     uaccess::write(buf, &target[..n])?;
     Ok(n)
+}
+
+/// Makes the file a Unix socket is bound to and returns its volume and
+/// inode. A name that exists is taken, whatever it names.
+pub fn socket_create(c: &Caller, path: &[u8]) -> Result<(u64, u32), Errno> {
+    let perm = 0o777 & !c.process.umask.load(core::sync::atomic::Ordering::Relaxed);
+    with_path(c, AT_FDCWD, path, false, |vol, found| {
+        if found.entry.is_some() || found.name.is_empty() {
+            return Err(Errno::EADDRINUSE);
+        }
+        if vol.fs.is_read_only() {
+            return Err(Errno::EROFS);
+        }
+        let ino = vol
+            .fs
+            .create(
+                found.parent,
+                &found.name,
+                (S_IFSOCK | perm) as u16,
+                0,
+                0,
+                0,
+                time::realtime_ns(),
+            )
+            .map_err(errno)?;
+        Ok((vol.dev(), ino))
+    })
+}
+
+/// The volume and inode of the socket file `path` names.
+pub fn socket_find(c: &Caller, path: &[u8]) -> Result<(u64, u32), Errno> {
+    with_path(c, AT_FDCWD, path, true, |vol, found| match found.entry {
+        Some((ino, S_IFSOCK)) => Ok((vol.dev(), ino)),
+        Some(_) => Err(Errno::ECONNREFUSED),
+        None => Err(Errno::ENOENT),
+    })
 }
 
 pub fn mkdir(c: &Caller, dirfd: usize, path: usize, mode: usize) -> SysResult {

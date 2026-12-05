@@ -1,9 +1,10 @@
 //! The console and the character devices every program expects.
 
+use alloc::vec::Vec;
 use core::any::Any;
 
 use jk_core::abi::errno::Errno;
-use jk_core::abi::stat::{S_IFCHR, Stat, makedev};
+use jk_core::abi::stat::{S_IFCHR, S_IFREG, Stat, makedev};
 
 use super::File;
 use crate::uaccess::UserIo;
@@ -130,6 +131,48 @@ impl File for Random {
 
     fn stat(&self) -> Stat {
         char_device(1, 9, 0o666)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// A file the kernel writes itself from what the host told it, such as
+/// `/etc/resolv.conf`: read-only, and the same for as long as the VM runs.
+pub struct Text(pub Vec<u8>);
+
+impl File for Text {
+    fn seekable(&self) -> bool {
+        true
+    }
+
+    fn size(&self) -> Result<u64, Errno> {
+        Ok(self.0.len() as u64)
+    }
+
+    fn read_at(&self, io: &mut UserIo, offset: u64) -> Result<usize, Errno> {
+        let rest = usize::try_from(offset)
+            .ok()
+            .and_then(|at| self.0.get(at..))
+            .unwrap_or(&[]);
+        let n = rest.len().min(io.remaining());
+        io.put(&rest[..n])
+    }
+
+    fn write_at(&self, _io: &mut UserIo, _offset: Option<u64>) -> Result<(usize, u64), Errno> {
+        Err(Errno::EBADF)
+    }
+
+    fn stat(&self) -> Stat {
+        Stat {
+            ino: 2,
+            mode: S_IFREG | 0o444,
+            nlink: 1,
+            size: self.0.len() as u64,
+            blksize: 4096,
+            ..Stat::default()
+        }
     }
 
     fn as_any(&self) -> &dyn Any {

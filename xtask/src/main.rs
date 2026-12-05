@@ -95,6 +95,7 @@ pub const PROGRAMS: &[(&str, Kind)] = &[
     ("pressure", Kind::Musl),
     ("ctl", Kind::Musl),
     ("net", Kind::Musl),
+    ("usock", Kind::Musl),
     ("hello-glibc", Kind::Glibc),
     ("threads-glibc", Kind::Glibc),
     ("go-hello", Kind::Go),

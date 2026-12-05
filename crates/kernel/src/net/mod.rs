@@ -35,6 +35,7 @@ pub mod buf;
 pub mod socket;
 pub mod tcp;
 pub mod udp;
+pub mod unix;
 
 pub const ANY: Ip4 = [0, 0, 0, 0];
 pub const LOCALHOST: Ip4 = [127, 0, 0, 1];
