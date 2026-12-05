@@ -27,6 +27,7 @@ cargo xtask test --arch aarch64 --filter std
 cargo xtask run hello-std one two      # boot a test program on the host's architecture
 cargo xtask run --arch x86_64 ./a-static-linux-binary -- arguments
 cargo xtask run --gdb hello-std        # wait for a debugger (docs/DEBUGGING.md)
+cargo xtask powercut 400 1             # 400 steps, seed 1: every disk a power cut could leave
 cargo xtask syscalls                   # regenerate docs/SYSCALLS.md
 (cd fuzz && cargo +nightly fuzz run burrow corpus/burrow seeds/burrow -- -max_total_time=60)
 ```

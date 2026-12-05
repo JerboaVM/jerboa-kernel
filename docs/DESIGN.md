@@ -275,6 +275,17 @@ off, which is what the test suite reads.
   that records writes and replays every prefix and reordering the device
   could have exposed, run on the host against the file system code in
   `jk-core`.
+- `cargo xtask powercut`: the power cut under the real kernel. QEMU
+  records every request the disk is sent (`blklogwrites`) while
+  `user/powercut` changes a file, syncs it and only then writes the
+  step's number to a ledger block. The record goes through the same
+  explorer as the crash bench: each disk a cut could have left is
+  mounted, checked, and compared with what the ledger writes before the
+  cut had promised. A short run is part of `cargo xtask test`
+  (`disk-power-cut`). The record orders requests as the device received
+  them, so a write still in flight when a flush arrived counts as
+  flushed: the bench in `jk-core` is the exact one, this one covers the
+  page cache, the write-back and the driver.
 - `fuzz/`: a target per parser of bytes the kernel did not write, run
   with `cargo +nightly fuzz run TARGET corpus/TARGET seeds/TARGET`. `elf`
   (program headers), `fdt` (the device tree), `pci` (a configuration

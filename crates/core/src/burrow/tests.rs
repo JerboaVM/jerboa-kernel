@@ -2059,3 +2059,43 @@ fn names_cost() {
         fs.sync().unwrap();
     }
 }
+
+/// The blocks of a removed file are given back to the host once the
+/// removal is durable, and not before.
+#[test]
+fn the_blocks_of_a_removed_file_are_discarded_once_the_removal_is_durable() {
+    use crate::block::crash::Op;
+    let recorder = Arc::new(Recorder::new(4096 * 8));
+    let dev: Arc<dyn BlockDevice> = recorder.clone();
+    let mut fs = new_fs(&dev);
+    let ino = fs
+        .create(ROOT_INODE, b"big", S_IFREG | 0o644, 0, 0, 0, 2)
+        .unwrap();
+    fs.write(ino, 0, &vec![5; 200_000], 2).unwrap();
+    fs.sync().unwrap();
+    let extents = fs.extents(ino).unwrap();
+    assert_eq!(extents.len(), 1, "written in order: {extents:?}");
+    let (_, start, len) = extents[0];
+    let discards = |r: &Recorder| -> Vec<(usize, u64, u64)> {
+        r.ops()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, op)| match op {
+                Op::Discard { sector, count } => Some((i, *sector, *count)),
+                _ => None,
+            })
+            .collect()
+    };
+    fs.unlink(ROOT_INODE, b"big", false, 3).unwrap();
+    fs.release(ino).unwrap();
+    assert_eq!(discards(&recorder), [], "nothing durable says it is free");
+    fs.sync().unwrap();
+    let found = discards(&recorder);
+    assert_eq!(
+        found.iter().map(|d| (d.1, d.2)).collect::<Vec<_>>(),
+        [(start * 8, u64::from(len) * 8)]
+    );
+    // After the flush that made the removal durable.
+    let ops = recorder.ops();
+    assert!(matches!(ops[found[0].0 - 1], Op::Flush));
+}

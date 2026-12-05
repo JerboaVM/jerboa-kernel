@@ -35,6 +35,10 @@ name = "hello-std"
 version = "0.1.0"
 
 [[package]]
+name = "powercut"
+version = "0.1.0"
+
+[[package]]
 name = "signals"
 version = "0.1.0"
 

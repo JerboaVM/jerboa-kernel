@@ -105,6 +105,9 @@ pub struct Vm<'a> {
     pub payload: Option<&'a Path>,
     /// Disk images, the root disk first.
     pub disks: &'a [PathBuf],
+    /// A file QEMU fills with every request the root disk is sent, in
+    /// order (`blklogwrites`).
+    pub log_writes: Option<&'a Path>,
     pub smp: u32,
     pub mem_mib: u32,
     /// Kernel options, before the program's arguments.
@@ -250,12 +253,29 @@ impl Vm<'_> {
         c.arg("-kernel").arg(self.kernel);
         // The contract's slots: the root disk in 8, volumes from 9.
         for (i, disk) in self.disks.iter().enumerate() {
+            match self.log_writes.filter(|_| i == 0) {
+                None => c.args([
+                    "-drive",
+                    &format!(
+                        "file={},format=raw,if=none,id=disk{i},cache=writeback,discard=unmap",
+                        disk.display()
+                    ),
+                ]),
+                // A node passes a discard on only if it was told to, the
+                // logging one too.
+                Some(log) => c.args([
+                    "-blockdev",
+                    &format!(
+                        "driver=file,filename={},node-name=image{i},discard=unmap",
+                        disk.display()
+                    ),
+                    "-blockdev",
+                    &format!("driver=file,filename={},node-name=log{i}", log.display()),
+                    "-blockdev",
+                    &format!("driver=blklogwrites,file=image{i},log=log{i},node-name=disk{i},discard=unmap"),
+                ]),
+            };
             c.args([
-                "-drive",
-                &format!(
-                    "file={},format=raw,if=none,id=disk{i},cache=writeback,discard=unmap",
-                    disk.display()
-                ),
                 "-device",
                 &format!(
                     "virtio-blk-pci,drive=disk{i},disable-legacy=on,addr={}",
@@ -396,6 +416,7 @@ pub fn run_command(o: &Options) -> Result<u8, String> {
         kernel: &kernel,
         payload: Some(&payload),
         disks: &o.disks,
+        log_writes: None,
         smp: o.smp,
         mem_mib: o.mem_mib,
         append: &o.append,

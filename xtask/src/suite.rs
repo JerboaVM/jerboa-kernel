@@ -4,7 +4,8 @@
 use std::path::Path;
 use std::time::Duration;
 
-use crate::qemu::{Vm, Vmm};
+use crate::powercut;
+use crate::qemu::{Vm, Vmm, VmmKind};
 use crate::symbols::Symbols;
 use crate::{Arch, Options, build_kernel, build_program, root};
 
@@ -525,6 +526,9 @@ const TESTS: &[Test] = &[
     },
 ];
 
+/// The name of the test that `powercut::trial` is.
+const POWER_CUT: &str = "disk-power-cut";
+
 /// The bytes the `files` program expects in `/fixture/pattern.bin`.
 fn pattern(len: usize, seed: u64) -> Vec<u8> {
     let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
@@ -707,6 +711,7 @@ pub fn run(o: &Options) -> Result<u8, String> {
                 kernel: &kernel,
                 payload: payload.as_deref().filter(|_| !t.root),
                 disks: &disks,
+                log_writes: None,
                 smp: t.smp,
                 mem_mib: 256,
                 append: t.append,
@@ -765,6 +770,30 @@ pub fn run(o: &Options) -> Result<u8, String> {
                         );
                     }
                     failed += 1;
+                }
+            }
+        }
+        // The power cut at every instant of a short workload. QEMU keeps
+        // the record of writes, so this one does not run on Spark.
+        if o.filter
+            .as_ref()
+            .is_none_or(|f| POWER_CUT.contains(f.as_str()))
+        {
+            let label = format!("{:8} {POWER_CUT}", arch.name());
+            if matches!(o.vmm, Some(VmmKind::Spark)) {
+                println!("SKIP  {label}: only QEMU records what a disk is sent");
+                skipped += 1;
+            } else {
+                let start = std::time::Instant::now();
+                match powercut::trial(o, arch, 60, 1) {
+                    Ok(_) => {
+                        println!("PASS  {label}  ({:.2} s)", start.elapsed().as_secs_f64());
+                        passed += 1;
+                    }
+                    Err(why) => {
+                        println!("FAIL  {label}: {why}");
+                        failed += 1;
+                    }
                 }
             }
         }

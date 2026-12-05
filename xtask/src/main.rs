@@ -5,6 +5,7 @@
 //! machines started here are the ones of the VMM contract (`../contract`):
 //! `virt` with GICv3 on ARM64, `q35` booted through PVH on x86_64.
 
+mod powercut;
 mod qemu;
 mod suite;
 mod symbols;
@@ -86,6 +87,7 @@ pub const PROGRAMS: &[(&str, Kind)] = &[
     ("files", Kind::Musl),
     ("churn", Kind::Musl),
     ("fbench", Kind::Musl),
+    ("powercut", Kind::Musl),
     ("hello-glibc", Kind::Glibc),
     ("threads-glibc", Kind::Glibc),
     ("go-hello", Kind::Go),
@@ -314,6 +316,8 @@ cargo xtask <command> [options]
   run        boot a program: run [options] PROGRAM [-- ARGUMENTS]
              PROGRAM is a test program's name or the path of a static ELF
   test       run the test suite under QEMU
+  powercut   run a workload under QEMU with every write recorded, and check
+             every disk a power cut could have left: powercut [STEPS [SEED]]
   syscalls   write docs/SYSCALLS.md from the kernel's table (--check: verify)
   symbolize  read a console log on standard input, name the kernel addresses
 
@@ -359,6 +363,7 @@ fn main() -> ExitCode {
             }
             suite::run(&o)
         }
+        "powercut" => powercut::run(&o),
         "syscalls" => syscalls::run(o.check),
         "symbolize" => symbols::filter_stdin(&o),
         "help" | "--help" | "-h" => {

@@ -182,3 +182,9 @@ block of inodes torn by a crash would have gone unnoticed.
 `cargo test -p jk-core burrow`. The randomized tests take a seed count from
 `BURROW_SOAK` for longer runs. Bugs the bench has found are listed next to
 the test that found them (`tests.rs`), and their seeds stay in the suite.
+
+`cargo xtask powercut [STEPS [SEED]]` checks guarantees 1 to 5 under the
+kernel: the writes of a VM are recorded by QEMU and every disk a power cut
+could have left between two of them is mounted and compared with what the
+program had been promised by then. `cd fuzz && cargo +nightly fuzz run
+burrow` mounts and uses images whose metadata was damaged.

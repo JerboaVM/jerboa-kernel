@@ -148,6 +148,14 @@ yet: what follows is the part that exists.
   was full of the page cache's own requests. `disk.queue=N` on the command
   line narrows the queue for tests.
 - An orderly stop prints how many reads, writes and flushes the disk got.
+- `cargo xtask powercut`: a workload runs under the kernel while QEMU
+  records every write, and each disk a power cut could have left is
+  mounted and compared with what `fsync`, `fdatasync` and `sync` had
+  promised by then. 1500 steps: 35 247 disks at 11 208 instants, none
+  rejected (ARM64 on HVF; 400 steps on emulated x86_64). A kernel whose
+  disk never flushes, whose `sync` does nothing, or whose `fsync` skips
+  the journal or the pages is rejected. A run of 60 steps is part of
+  `cargo xtask test`.
 - Fuzz targets (`fuzz/`) for the ELF headers, the device tree, a PCI
   configuration space, the virtqueue against a hostile device and a
   damaged Burrow image.
@@ -214,6 +222,5 @@ half of memory faster than the flusher runs can be refused it.
 
 Not done: mapping files from the cache (a mapping is still a copy made at
 `mmap`, and a shared one that can be written is refused), demand paging of
-a program from disk, the control channel, and a test that cuts the power
-under the real kernel. Measured against the C
+a program from disk, and the control channel. Measured against the C
 kernel on one machine and one monitor only: ARM64 on QEMU with HVF.

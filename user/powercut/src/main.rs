@@ -1,0 +1,114 @@
+//! Files made durable one step at a time.
+//!
+//! Each step changes one file (`model.rs` says how), asks for the change
+//! to be made durable, and only then writes the step's number to a ledger
+//! and syncs that. Whoever holds a record of every write the disk was
+//! sent can cut the power between any two of them: the last number the
+//! ledger was sent before the cut names a step whose effects, and those
+//! of every step before it, must be on the disk. `cargo xtask powercut`
+//! is that record and that check.
+//!
+//! A file that is never synced grows meanwhile, so the kernel's own
+//! write-back runs between the steps.
+//!
+//! Arguments: the directory (default `/work`), the number of steps
+//! (default 200), the seed (default 1). It passes on Linux as it is.
+
+mod model;
+
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+
+use model::{LEDGER, LEDGER_LEN, LEDGER_MAGIC, Model, NOISE, NOISE_SEED, Step, fill};
+
+unsafe extern "C" {
+    fn sync();
+}
+
+fn stream(seed: u64, from: u64, to: u64) -> Vec<u8> {
+    let mut data = vec![0; (to - from) as usize];
+    fill(seed, from, &mut data);
+    data
+}
+
+fn run(dir: &Path, steps: u64, seed: u64) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let folder = File::open(dir)?;
+    let ledger = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(dir.join(LEDGER))?;
+    let mut block = [0u8; LEDGER_LEN];
+    block[..8].copy_from_slice(&LEDGER_MAGIC);
+    ledger.write_all_at(&block, 0)?;
+    ledger.sync_all()?;
+    let mut noise = File::create(dir.join(NOISE))?;
+    folder.sync_all()?;
+
+    let mut model = Model::new(seed);
+    for n in 1..=steps {
+        let (step, more) = model.step(n);
+        noise.write_all(&stream(NOISE_SEED, model.noise, model.noise + more))?;
+        match &step {
+            Step::Create { name, seed, len } => {
+                let mut file = File::create_new(dir.join(name))?;
+                file.write_all(&stream(*seed, 0, *len))?;
+                file.sync_all()?;
+            }
+            Step::Append { name, to } => {
+                let state = model.files[name];
+                let mut file = OpenOptions::new().append(true).open(dir.join(name))?;
+                file.write_all(&stream(state.seed, state.len, *to))?;
+                file.sync_all()?;
+            }
+            Step::Rewrite { name, seed } => {
+                let file = OpenOptions::new().write(true).open(dir.join(name))?;
+                file.write_all_at(&stream(*seed, 0, model.files[name].len), 0)?;
+                file.sync_data()?;
+            }
+            Step::Rename { from, to } => {
+                fs::rename(dir.join(from), dir.join(to))?;
+                folder.sync_all()?;
+            }
+            Step::Remove { name } => {
+                fs::remove_file(dir.join(name))?;
+                // SAFETY: `sync` takes nothing and returns nothing.
+                unsafe { sync() };
+            }
+            Step::Cut { name, to } => {
+                let file = OpenOptions::new().write(true).open(dir.join(name))?;
+                file.set_len(*to)?;
+                file.sync_all()?;
+            }
+        }
+        model.apply(&step, more);
+        // The promise: written only after the step's own sync returned.
+        ledger.write_all_at(&n.to_le_bytes(), 8)?;
+        ledger.sync_data()?;
+    }
+    Ok(())
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let dir = args.next().unwrap_or_else(|| "/work".into());
+    let mut number = |default: u64| {
+        args.next().map_or(default, |a| {
+            a.parse().unwrap_or_else(|e| {
+                println!("FAIL: {a:?} is not a number: {e}");
+                std::process::exit(2);
+            })
+        })
+    };
+    let steps = number(200);
+    let seed = number(1);
+    match run(Path::new(&dir), steps, seed) {
+        Ok(()) => println!("powercut: ok, {steps} steps"),
+        Err(e) => {
+            println!("FAIL: {e}");
+            std::process::exit(1);
+        }
+    }
+}
