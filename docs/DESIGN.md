@@ -161,10 +161,17 @@ its own metadata blocks.
   (`Fs::place`): the file's own, or blocks reserved now, so a full disk
   is reported by `write`. Then the data is copied into the frames and the
   call returns. A page that is replaced whole is not read first.
-- **Writeback.** The flusher writes a file's dirty pages in order of
-  block, as many per request as are contiguous, with eight requests in
-  flight, and then one transaction maps the new blocks and sets the size
-  (`Fs::written`). It runs every five seconds before the commit, and at
+- **Writeback.** A file's dirty pages, kept in an index of their own, are
+  taken a batch at a time under the file's lock, written in order of
+  block without it, as many per request as are contiguous and with eight
+  requests in flight, and then one transaction maps the new blocks and
+  sets the size (`Fs::written`). While a batch travels its pages stay in
+  memory and may be written again, which makes them dirty again;
+  write-backs of one file run one at a time, and a truncation or a removal
+  waits for the one under way. A `sync` and the flusher send the first
+  batch of every file in one transfer. `fdatasync` of bytes written over
+  existing ones records nothing: the time of the change waits for the
+  next write-back. It runs every five seconds before the commit, and at
   once when dirty pages pass half their limit. The limit is an eighth of
   memory: a writer that finds more waits.
 - **What a crash leaves** is the file system's promise (`docs/BURROW.md`),

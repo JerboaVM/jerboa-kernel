@@ -133,6 +133,23 @@ yet: what follows is the part that exists.
   commits; a write lost to a disk error is reported by the next `fsync`
   of that file. The protocol a crash can interrupt (`Fs::place`,
   `Fs::written`) is in `jk-core` and runs on the crash bench.
+- A write-back takes its pages under the file's lock and carries them to
+  the disk without it, so a file is read and written while its pages
+  travel; a `sync` carries the pages of many files in one transfer;
+  `fdatasync` of bytes written over existing ones is one write and one
+  flush, with the time of the change recorded later.
+- Burrow verifies the checksum of a metadata block or an inode when it is
+  read from the disk and computes it when the transaction is committed,
+  instead of on every use. The format is unchanged.
+- A virtio device on a machine without message-signalled interrupts uses
+  its INTx line: the kernel and its disk run on QEMU's ARM64 `virt`
+  machine as the Jerboa daemon starts it on a Mac.
+- Fixed: a write could wait for ever for room in the disk's queue, which
+  was full of the page cache's own requests. `disk.queue=N` on the command
+  line narrows the queue for tests.
+- An orderly stop prints how many reads, writes and flushes the disk got.
+- `user/fbench`, a file benchmark that runs on both kernels, and its
+  results (`docs/benchmarks/b3-storage.md`).
 - A read or write whose buffer ends part of the way transfers what fits
   and returns the count, as on Linux, instead of failing with `EFAULT`.
 - `burrow`, a host tool (`tools/burrow`) that makes an image from a
@@ -141,16 +158,16 @@ yet: what follows is the part that exists.
 - The test driver starts VMs on Spark as well as on QEMU (`--vmm`), and
   attaches disks (`--disk`).
 
-Verified on an Apple Silicon Mac: `cargo test -p jk-core` (89 passed) and
+Verified on an Apple Silicon Mac: `cargo test -p jk-core` (90 passed) and
 `cargo test -p burrow` (5 passed); the randomized crash tests with 700 seeds
 (`BURROW_SOAK=700 cargo test -p jk-core burrow`, 29 passed in 388 s; soaks
 of 150 and 400 seeds each found a bug that the default run did not, both
 fixed and described in `burrow/tests.rs`); `cargo xtask test` and `cargo
-xtask test --release` (57 passed, 3 skipped: glibc on x86_64), where the
+xtask test --release` (59 passed, 3 skipped: glibc on x86_64), where the
 tests with a disk run on QEMU for x86_64 (TCG) and on Spark for ARM64
 (HVF); and the whole ARM64 suite on Spark, `cargo xtask test --arch aarch64
---vmm spark` (30 passed, also with `--release`), which B2 had left
-unverified. The tests that boot from a disk end with the host checking the
+--vmm spark` (31 passed, also with `--release`), which B2 had left
+unverified, and on QEMU with HVF, `--vmm qemu` (31 passed). The tests that boot from a disk end with the host checking the
 image: every structure consistent, an empty journal, and the files the
 guest left intact. The cached write path was run on the crash bench with
 300 seeds (`BURROW_SOAK=300 cargo test -p jk-core cache`, 294 s), and
@@ -160,23 +177,37 @@ random writes, reads, truncations, renames and removals to six files
 against a copy of what they must hold, then writes and reads back a
 160 MiB file in a VM of 256 MiB (24 thousand pages given back and 14
 thousand read again in one run), and syncs nothing at the end: the host
-then compares the hash of every file.
+then compares the hash of every file. It ends with one file that a thread
+writes, cuts and reads back while two others sync it; that part fails if a
+truncation does not wait for the write-back under way, or if two
+write-backs of one file overlap. `disk-churn-narrow-queue` runs it with a
+disk queue of eight entries and hangs without the fix above. After the
+change to checksums the crash bench ran with 200 seeds
+(`BURROW_SOAK=200 cargo test -p jk-core burrow`, 34 passed in 81 s), and
+leaving out either the block's or the inode's checksum at commit fails
+twelve tests. The file benchmark ran fifteen times on each kernel on the
+same QEMU: the new kernel is faster in nine of twelve workloads, among
+them every write that ends in one `fsync` (+12% and +86% sequential, 22%
+random) and the write with `fdatasync` each (4%); it is 2.3 times slower
+appending with `fsync` each, 27% slower in `stat` and 2.8 times slower
+removing files (`docs/benchmarks/b3-storage.md`).
 
-Not verified: devices on ARM64 under QEMU, which cannot work there (its
-`virt` machine has no message-signalled interrupts under HVF), x86_64 on
+Not verified: x86_64 on
 Spark and with hardware virtualization, and a device that returns errors
 or breaks the queue's rules against the real driver (the queue's part is
 tested on the host).
 
-Known limits of the page cache: a file's cache is locked while one batch
-of its pages (2 MiB) is written back, so a writer of that file waits for
-it; and memory the cache holds is given back by the cache's own threads,
+Known limits: an append made durable with `fsync` costs two flushes of the
+device where the C kernel makes one, because the data is flushed before
+the transaction that grows the file; a write on a full disk that has to
+write the file's own pages back to make room unlocks the file meanwhile,
+so another thread's append can land between two parts of it; and memory
+the cache holds is given back by the cache's own threads,
 not by an allocation that fails, so a program that asks for more than
 half of memory faster than the flusher runs can be refused it.
 
 Not done: mapping files from the cache (a mapping is still a copy made at
 `mmap`, and a shared one that can be written is refused), demand paging of
-a program from disk, the control channel, fuzz targets for the formats, a
-test that cuts the power under the real kernel, and every measurement
-against the C kernel: the write benchmarks of the exit criterion have not
-been run.
+a program from disk, the control channel, fuzz targets for the formats, and
+a test that cuts the power under the real kernel. Measured against the C
+kernel on one machine and one monitor only: ARM64 on QEMU with HVF.
