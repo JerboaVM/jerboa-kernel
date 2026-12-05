@@ -34,6 +34,9 @@ struct Test {
     expect: &'static [&'static str],
     /// The host's end of the control channel, for a test of it.
     control: Option<&'static Host>,
+    /// What a device is to do wrong, as Spark's `--fault` takes it; empty
+    /// for nothing. Such a test runs on Spark, which is who can.
+    fault: &'static str,
 }
 
 const TESTS: &[Test] = &[
@@ -55,6 +58,7 @@ const TESTS: &[Test] = &[
             "arg: two",
             "raw: ok",
         ],
+        fault: "",
         control: None,
     },
     Test {
@@ -69,6 +73,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &[],
         expect: &["1 of 1 CPUs online", "raw: ok"],
+        fault: "",
         control: None,
     },
     Test {
@@ -92,6 +97,7 @@ const TESTS: &[Test] = &[
             "float: 671.462947",
             "std: ok",
         ],
+        fault: "",
         control: None,
     },
     Test {
@@ -113,6 +119,7 @@ const TESTS: &[Test] = &[
             "ok: 400 short-lived threads come and go",
             "threads: ok",
         ],
+        fault: "",
         control: None,
     },
     Test {
@@ -127,6 +134,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &[],
         expect: &["threads: ok"],
+        fault: "",
         control: None,
     },
     Test {
@@ -148,6 +156,7 @@ const TESTS: &[Test] = &[
             "ok: with SA_RESTART the read goes on and gets the byte",
             "signals: ok",
         ],
+        fault: "",
         control: None,
     },
     Test {
@@ -162,6 +171,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &[],
         expect: &["signals: ok"],
+        fault: "",
         control: None,
     },
     // A signal nobody handles ends the program with 128 + its number.
@@ -177,6 +187,7 @@ const TESTS: &[Test] = &[
         exit: 143,
         reject: &[],
         expect: &["signals: sending SIGTERM to myself"],
+        fault: "",
         control: None,
     },
     Test {
@@ -191,6 +202,7 @@ const TESTS: &[Test] = &[
         exit: 139,
         reject: &[],
         expect: &["signals: reading a bad address"],
+        fault: "",
         control: None,
     },
     Test {
@@ -212,6 +224,7 @@ const TESTS: &[Test] = &[
             "ok: select: both ends are ready",
             "events: ok",
         ],
+        fault: "",
         control: None,
     },
     Test {
@@ -226,6 +239,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &[],
         expect: &["events: ok"],
+        fault: "",
         control: None,
     },
     // Every system call at its edges: wrong arguments, bad addresses,
@@ -245,6 +259,7 @@ const TESTS: &[Test] = &[
             "ok: layout: the stack and the mappings move from boot to boot",
             "checks, 0 failed",
         ],
+        fault: "",
         control: None,
     },
     Test {
@@ -262,6 +277,7 @@ const TESTS: &[Test] = &[
             "ok: layout: aslr=off puts the stack and the mappings where they always were",
             "checks, 0 failed",
         ],
+        fault: "",
         control: None,
     },
     // The clock is read through the vDSO: with every system call echoed
@@ -278,6 +294,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &["clock_gettime(", "gettimeofday("],
         expect: &["clock: read 3000 times without going back"],
+        fault: "",
         control: None,
     },
     Test {
@@ -292,6 +309,7 @@ const TESTS: &[Test] = &[
         exit: 7,
         reject: &["clock_gettime(", "gettimeofday("],
         expect: &["go: ok"],
+        fault: "",
         control: None,
     },
     Test {
@@ -312,6 +330,7 @@ const TESTS: &[Test] = &[
             "GREETING=hola",
             "glibc: ok",
         ],
+        fault: "",
         control: None,
     },
     Test {
@@ -332,6 +351,7 @@ const TESTS: &[Test] = &[
             "ok: a robust mutex reports that its owner died",
             "glibc-threads: ok",
         ],
+        fault: "",
         control: None,
     },
     Test {
@@ -346,6 +366,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &[],
         expect: &["glibc-threads: ok"],
+        fault: "",
         control: None,
     },
     // The Go runtime is the test: threads, futexes, preemption by signal
@@ -369,6 +390,7 @@ const TESTS: &[Test] = &[
             "ok: a nil dereference becomes a recoverable panic",
             "go: ok",
         ],
+        fault: "",
         control: None,
     },
     Test {
@@ -383,6 +405,7 @@ const TESTS: &[Test] = &[
         exit: 7,
         reject: &[],
         expect: &["go: ok"],
+        fault: "",
         control: None,
     },
     // The disk driver against a real device: interrupts, several CPUs at
@@ -402,6 +425,7 @@ const TESTS: &[Test] = &[
             "disk 0: slot 8, 64 MiB",
             "selftest disk: ok (131072 sectors",
         ],
+        fault: "",
         control: None,
     },
     Test {
@@ -416,6 +440,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &["FAIL"],
         expect: &["selftest disk: ok"],
+        fault: "",
         control: None,
     },
     // Booting from a disk, and everything a program does with files. The
@@ -437,6 +462,7 @@ const TESTS: &[Test] = &[
             "arg 1: one",
             "std: ok",
         ],
+        fault: "",
         control: None,
     },
     Test {
@@ -476,6 +502,7 @@ const TESTS: &[Test] = &[
             "ok: appends from four threads never overlap",
             "files: ok",
         ],
+        fault: "",
         control: None,
     },
     Test {
@@ -490,6 +517,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &["FAIL"],
         expect: &["files: ok"],
+        fault: "",
         control: None,
     },
     // The control channel, with the harness as the host. What the VMM
@@ -513,6 +541,7 @@ const TESTS: &[Test] = &[
             "host burrow-7",
             "clock 10000000xx",
         ],
+        fault: "",
         control: Some(&Host {
             answers: true,
             hostname: "burrow-7",
@@ -540,6 +569,7 @@ const TESTS: &[Test] = &[
         exit: 7,
         reject: &["FAIL", "control:", "still running"],
         expect: &["ctl: listening", "ctl: signal 15"],
+        fault: "",
         control: Some(&Host {
             answers: true,
             hostname: "",
@@ -572,6 +602,7 @@ const TESTS: &[Test] = &[
             "ctl: listening",
             "still running 300 ms after the host asked it to stop",
         ],
+        fault: "",
         control: Some(&Host {
             answers: true,
             hostname: "",
@@ -600,6 +631,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &["FAIL", "control:"],
         expect: &["ctl: listening", "ctl: signal 10"],
+        fault: "",
         control: Some(&Host {
             answers: true,
             hostname: "",
@@ -623,6 +655,7 @@ const TESTS: &[Test] = &[
         exit: 124,
         reject: &["FAIL", "ctl: listening"],
         expect: &["control: no configuration from the host (Silence); not starting"],
+        fault: "",
         control: Some(&Host {
             answers: false,
             hostname: "",
@@ -650,6 +683,7 @@ const TESTS: &[Test] = &[
             "control: channel closed (Protocol); the program goes on",
             "ctl: still here",
         ],
+        fault: "",
         control: Some(&Host {
             answers: true,
             hostname: "",
@@ -677,6 +711,7 @@ const TESTS: &[Test] = &[
             "control: channel closed (Protocol); the program goes on",
             "ctl: still here",
         ],
+        fault: "",
         control: Some(&Host {
             answers: true,
             hostname: "",
@@ -703,6 +738,7 @@ const TESTS: &[Test] = &[
             "ok: memory after the data, read first, is zeros",
             "raw-bss: ok",
         ],
+        fault: "",
         control: None,
     },
     // A program of 70 MiB in a VM of 64, the least Spark gives: it runs
@@ -725,6 +761,7 @@ const TESTS: &[Test] = &[
             "ok: memory the file does not hold is zeros",
             "large: ok",
         ],
+        fault: "",
         control: None,
     },
     // A file of 40 MiB in the cache of a VM of 64, and then 40 MiB of
@@ -753,6 +790,7 @@ const TESTS: &[Test] = &[
             "ok: and the file is whole after that",
             "pressure: ok",
         ],
+        fault: "",
         control: None,
     },
     // The page cache: files changed at random against a copy of what
@@ -782,6 +820,7 @@ const TESTS: &[Test] = &[
             "churn: ok",
             "page cache: ",
         ],
+        fault: "",
         control: None,
     },
     Test {
@@ -796,6 +835,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &["FAIL"],
         expect: &["churn: ok"],
+        fault: "",
         control: None,
     },
     // A queue of eight entries holds two requests, so every transfer
@@ -814,6 +854,7 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &["FAIL"],
         expect: &["churn: ok"],
+        fault: "",
         control: None,
     },
     Test {
@@ -831,6 +872,7 @@ const TESTS: &[Test] = &[
             "disk 0 holds no file system",
             "cannot run /bin/missing: ENOENT",
         ],
+        fault: "",
         control: None,
     },
     // A program that faults must end as it would on Linux, 128 + SIGSEGV,
@@ -847,6 +889,7 @@ const TESTS: &[Test] = &[
         exit: 139,
         reject: &[],
         expect: &["fatal Page"],
+        fault: "",
         control: None,
     },
     // A kernel panic must say where it happened, dump the kernel's state
@@ -868,6 +911,82 @@ const TESTS: &[Test] = &[
             "  at 0x",
             "jk: exit 255",
         ],
+        fault: "",
+        control: None,
+    },
+    // A device that does wrong, against the real driver. Spark is asked
+    // to misbehave; the kernel must say so, or carry on, and never hang.
+    //
+    // The control device never gives back the first message: the kernel
+    // stops waiting and does not start the program.
+    Test {
+        name: "fault-control-first-message-kept",
+        program: "hello-std",
+        append: "",
+        args: &[],
+        smp: 2,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: false,
+        exit: 124,
+        reject: &[],
+        expect: &["no configuration from the host"],
+        fault: "control:drop@1/1",
+        control: None,
+    },
+    // It never gives back the second, which says the program is about
+    // to start: the program starts all the same, late, and the channel is
+    // given up.
+    Test {
+        name: "fault-control-ready-kept",
+        program: "hello-std",
+        append: "",
+        args: &[],
+        smp: 2,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: false,
+        exit: 0,
+        reject: &[],
+        expect: &["std: ok"],
+        fault: "control:drop@2/1",
+        control: None,
+    },
+    // The disk answers one request with an error, well into the program's
+    // work: the program is told (and this one gives up, status 134), the
+    // disk goes on being used, and what is left on it is consistent.
+    Test {
+        name: "fault-disk-one-error",
+        program: "churn",
+        append: "",
+        args: &["/work", "8"],
+        smp: 2,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: true,
+        exit: 134,
+        reject: &["KERNEL PANIC", "no longer used"],
+        expect: &["disk: writing", "panicked at"],
+        fault: "disk0:ioerr@400",
+        control: None,
+    },
+    // The disk completes a request the driver never made: the driver
+    // says so and stops using the device, every request after that
+    // fails, and the kernel stands. The program dies of a page it cannot
+    // read (status 135).
+    Test {
+        name: "fault-disk-breaks-the-queue",
+        program: "churn",
+        append: "",
+        args: &["/work", "8"],
+        smp: 2,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: true,
+        exit: 135,
+        reject: &["KERNEL PANIC"],
+        expect: &["the device broke the queue's rules and is no longer used"],
+        fault: "disk0:head@400",
         control: None,
     },
 ];
@@ -1081,7 +1200,17 @@ pub fn run(o: &Options) -> Result<u8, String> {
                 .is_none_or(|f| t.name.contains(f.as_str()))
         }) {
             let label = format!("{:8} {}", arch.name(), t.name);
-            let vmm = match Vmm::choose(o.vmm, arch, t.disk_mib > 0 || t.root) {
+            if !t.fault.is_empty() && matches!(o.vmm, Some(VmmKind::Qemu)) {
+                println!("SKIP  {label}: only Spark makes its devices misbehave");
+                skipped += 1;
+                continue;
+            }
+            let asked = if t.fault.is_empty() {
+                o.vmm
+            } else {
+                Some(VmmKind::Spark)
+            };
+            let vmm = match Vmm::choose(asked, arch, t.disk_mib > 0 || t.root) {
                 // Spark answers the control channel itself: what the
                 // harness would say is not said there.
                 Ok(Vmm::Spark(_)) if t.control.is_some() => {
@@ -1150,6 +1279,7 @@ pub fn run(o: &Options) -> Result<u8, String> {
                 payload: payload.as_deref().filter(|_| !t.root),
                 disks: &disks,
                 log_writes: None,
+                fault: t.fault,
                 smp: t.smp,
                 mem_mib: t.mem_mib,
                 append: t.append,
@@ -1160,6 +1290,11 @@ pub fn run(o: &Options) -> Result<u8, String> {
             let out = vm.boot(Some(timeout), |_| {});
             // What the guest left on its root disk, seen from the host.
             let left = match (&out, t.root) {
+                // After a device that failed, the disk is as a power cut
+                // leaves it: consistent, and no more is asked.
+                (Ok(out), true) if !out.timed_out && !t.fault.is_empty() => burrow::open(&disks[0])
+                    .and_then(|mut fs| fs.check().map_err(|e| format!("the check fails: {e:?}")))
+                    .err(),
                 (Ok(out), true) if !out.timed_out => check_image(&disks[0], t.program).err(),
                 _ => None,
             };
@@ -1217,15 +1352,19 @@ pub fn run(o: &Options) -> Result<u8, String> {
                 }
             }
         }
-        // The power cut at every instant of a short workload. QEMU keeps
-        // the record of writes, so this one does not run on Spark.
+        // The power cut at every instant of a short workload, on a VMM
+        // that keeps the record of writes: QEMU, and Spark where it runs
+        // this architecture.
         if o.filter
             .as_ref()
             .is_none_or(|f| POWER_CUT.contains(f.as_str()))
         {
             let label = format!("{:8} {POWER_CUT}", arch.name());
-            if matches!(o.vmm, Some(VmmKind::Spark)) {
-                println!("SKIP  {label}: only QEMU records what a disk is sent");
+            let unable = matches!(o.vmm, Some(VmmKind::Spark))
+                .then(|| Vmm::choose(o.vmm, arch, true).err())
+                .flatten();
+            if let Some(why) = unable {
+                println!("SKIP  {label}: {why}");
                 skipped += 1;
             } else {
                 let start = std::time::Instant::now();

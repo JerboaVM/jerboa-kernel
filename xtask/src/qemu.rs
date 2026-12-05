@@ -141,6 +141,9 @@ pub struct Vm<'a> {
     /// The host's end of the control channel, for a VM that has one.
     /// Only on QEMU: Spark answers its own.
     pub control: Option<&'a Host>,
+    /// What a device is to do wrong, as Spark's `--fault` takes it; empty
+    /// for nothing. Only on Spark.
+    pub fault: &'a str,
 }
 
 /// What a VM did.
@@ -204,6 +207,12 @@ impl Vm<'_> {
         }
         for disk in self.disks {
             c.arg("--disk").arg(disk);
+        }
+        if let Some(log) = self.log_writes {
+            c.arg("--disk-log").arg(log);
+        }
+        if !self.fault.is_empty() {
+            c.arg("--fault").arg(self.fault);
         }
         c.arg("--bootargs").arg(self.cmdline("")?);
         if self.gdb {
@@ -485,6 +494,7 @@ pub fn run_command(o: &Options) -> Result<u8, String> {
         payload: Some(&payload),
         disks: &o.disks,
         log_writes: None,
+        fault: "",
         smp: o.smp,
         mem_mib: o.mem_mib,
         append: &o.append,

@@ -332,6 +332,10 @@ host's tests and under a fuzzer; `dev/port.rs` moves the bytes and
   garbage, and cannot make the kernel allocate more than one frame
   (64 KiB).
 
+A message is the device's until it gives it back, and it has five seconds
+to: after that the port is given up, as after anything else the device
+does wrong, and the program starts, runs or ends without the channel.
+
 The driver negotiates no virtio features. With `EVENT_IDX` the device has
 to say again where it wants the next notification after each one it takes;
 Spark's console did not, and the second message was never seen. Spark

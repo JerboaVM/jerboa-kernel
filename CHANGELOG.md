@@ -347,8 +347,39 @@ The suite was then run on Spark under KVM by its own project, on x86_64
 There too: `SIGNAL` and `SHUTDOWN` against Spark on both architectures,
 the disk tests, `fbench`, and 1 to 8 CPUs with 64 and 256 MiB.
 
+Spark then learnt to record what its disk is sent and to make its devices
+misbehave (`--disk-log`, `--fault`), and the kernel was run against both:
+
+- Fixed: a control device that never gave a message back hung whoever
+  sent it, the start of the program and the shutdown among them. The
+  driver waits five seconds and gives the port up. Without the limit,
+  `fault-control-first-message-kept` and `fault-control-ready-kept` end
+  in a timeout.
+- `cargo xtask powercut --vmm spark` cuts the power on Spark's disk (the
+  change to the test driver is Spark's project's): 300 steps with seeds
+  21 and 22 on ARM64 with HVF, 4,781 and 4,114 disks, all as promised.
+  The suite's `disk-power-cut` runs there too.
+- Four tests ask Spark for a fault and run wherever Spark does: the two
+  above, one error from the disk in the middle of the work (the program
+  is told, the disk goes on, what is left is consistent) and a
+  completion the driver never asked for (the driver says so and stops
+  using the device; the kernel stands).
+
+`cargo xtask test` and `--release`: 88 passed, 4 skipped (the fault tests
+on x86_64, which Spark does not run on a Mac); `--vmm spark --arch
+aarch64 --release`: 39 passed, 7 skipped (the control tests).
+
+Known limits of the drivers against a device that does wrong: a disk
+that never completes a request hangs whoever waits for it (there is no
+safe way to use the disk after giving up on a request, so there is no
+time limit); a length or descriptors the device changed are not noticed,
+because nothing is read from them (what the control port receives is cut
+to its buffer); and a completion given twice, or one too many, is not
+noticed on the control port's receiving queue.
+
 Not verified: `LOG` (not sent), WHP, ARM64 under KVM on bare metal, AMD
-hosts, a power cut on Spark's disk (it cannot record or cut), and a device that returns errors
+hosts, the fault tests and the power cut on Spark under KVM with this
+commit, and a device that returns errors
 or breaks the queue's rules against the real driver (the queue's part is
 tested on the host).
 

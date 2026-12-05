@@ -354,14 +354,19 @@ pub fn trial(o: &Options, arch: Arch, steps: u64, seed: u64) -> Result<String, S
         seed.to_string(),
     ];
     let disks = [disk.clone()];
+    // QEMU keeps the record with blklogwrites, Spark with --disk-log.
+    let vmm = match o.vmm {
+        Some(crate::qemu::VmmKind::Spark) => Vmm::choose(o.vmm, arch, true)?,
+        _ => Vmm::Qemu,
+    };
     let vm = Vm {
         arch,
-        // Only QEMU keeps the record.
-        vmm: &Vmm::Qemu,
+        vmm: &vmm,
         kernel: &kernel,
         payload: None,
         disks: &disks,
         log_writes: Some(&log),
+        fault: "",
         smp: o.smp,
         mem_mib: o.mem_mib,
         append: &o.append,

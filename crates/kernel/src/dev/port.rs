@@ -23,6 +23,9 @@ use crate::sync::Mutex;
 const RX_BUFFERS: usize = 8;
 /// Entries asked of each queue.
 const QUEUE: u16 = 16;
+/// How long the device has to take a message. It answers in
+/// microseconds; this is for the one that never does.
+const SEND_NS: u64 = 5_000_000_000;
 
 /// The device broke the queue's rules, or the driver gave the port up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,9 +207,12 @@ impl Port {
             if notify {
                 self.tx_notifier.notify();
             }
-            // The one buffer is the device's until it gives it back.
+            // The one buffer is the device's until it gives it back. A
+            // device that never does must not hold up whoever sends, the
+            // shutdown among them: the port is given up instead.
             let mut taken = false;
-            self.sent.wait_until(|| {
+            let deadline = jk_hal::time::now_ns() + SEND_NS;
+            self.sent.wait(Some(deadline), false, || {
                 let mut tx = self.tx.lock();
                 loop {
                     match tx.vq.queue.pop() {
@@ -222,6 +228,7 @@ impl Port {
                 taken || tx.closed
             });
             if !taken {
+                self.close();
                 return Err(Closed);
             }
         }
