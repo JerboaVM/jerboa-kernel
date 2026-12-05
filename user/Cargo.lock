@@ -19,6 +19,10 @@ name = "events"
 version = "0.1.0"
 
 [[package]]
+name = "fbench"
+version = "0.1.0"
+
+[[package]]
 name = "files"
 version = "0.1.0"
 
