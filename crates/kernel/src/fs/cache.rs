@@ -622,6 +622,7 @@ impl Cache {
         Some(Batch {
             pages,
             runs,
+            more,
             // Until every dirty page is on the disk the file may not grow
             // past the ones that are.
             size: if more {
@@ -683,6 +684,8 @@ struct Batch {
     pages: Vec<(u32, u64, Frame)>,
     /// The reserved runs those pages fill, to map into the file.
     runs: Vec<Run>,
+    /// The file has more dirty pages than these.
+    more: bool,
     /// The size the file has once the batch is recorded.
     size: u64,
     /// Nothing is recorded: see [`Cache::begin`].
@@ -690,38 +693,64 @@ struct Batch {
     mtime: u64,
 }
 
-/// Writes a batch to the disk and records it in the file. The cache is
-/// not locked meanwhile: the file is read and written while the disk
-/// works.
-fn carry(vol: &Volume, shared: &Shared, batch: &Batch) -> Result<(), Errno> {
-    if !batch.pages.is_empty() {
-        // The last block of a file that was cut is written in place only
-        // once the cut is durable.
-        loop {
-            match vol.fs.lock().settle_cut(shared.ino) {
-                Err(FsError::Busy) => sched::yield_now(),
-                settled => break settled.map_err(errno)?,
+/// Writes batches of several files to the disk, in one transfer, and
+/// records each in its file: many small files that lie next to each other
+/// on the disk go in a few requests instead of one each. No cache is
+/// locked meanwhile: the files are read and written while the disk works.
+/// Returns how each batch ended.
+fn carry(vol: &Volume, batches: &[(&Shared, &Batch)]) -> Vec<Result<(), Errno>> {
+    let mut list: Vec<(u64, PhysAddr)> = Vec::new();
+    let mut outcomes: Vec<Result<(), Errno>> = Vec::with_capacity(batches.len());
+    for (shared, batch) in batches {
+        let mut settled = Ok(());
+        if !batch.pages.is_empty() {
+            // The last block of a file that was cut is written in place
+            // only once the cut is durable.
+            settled = loop {
+                match vol.fs.lock().settle_cut(shared.ino) {
+                    Err(FsError::Busy) => sched::yield_now(),
+                    settled => break settled.map_err(errno),
+                }
+            };
+        }
+        if settled.is_ok() {
+            list.extend(batch.pages.iter().map(|(_, at, frame)| (*at, frame.addr())));
+        }
+        outcomes.push(settled);
+    }
+    if !list.is_empty() {
+        // In order of device block: one request per stretch.
+        list.sort_unstable_by_key(|(at, _)| *at);
+        if let Err(e) = transfer(&vol.disk, true, &list) {
+            // Which pages did not arrive is not known: none is recorded.
+            klog!("disk: writing {} pages: {e:?}", list.len());
+            for ((_, batch), outcome) in batches.iter().zip(&mut outcomes) {
+                if !batch.pages.is_empty() {
+                    *outcome = Err(Errno::EIO);
+                }
             }
         }
-        // In order of device block: one request per stretch.
-        let mut list: Vec<(u64, PhysAddr)> = batch
-            .pages
-            .iter()
-            .map(|(_, at, frame)| (*at, frame.addr()))
-            .collect();
-        list.sort_unstable_by_key(|(at, _)| *at);
-        transfer(&vol.disk, true, &list).map_err(|e| {
-            klog!("disk: writing inode {}: {e:?}", shared.ino);
-            Errno::EIO
-        })?;
     }
-    if batch.time_only {
-        return Ok(());
+    for ((shared, batch), outcome) in batches.iter().zip(&mut outcomes) {
+        if outcome.is_ok() && !batch.time_only {
+            *outcome = vol
+                .fs
+                .lock()
+                .written(shared.ino, &batch.runs, batch.size, batch.mtime)
+                .map_err(errno);
+        }
     }
-    vol.fs
-        .lock()
-        .written(shared.ino, &batch.runs, batch.size, batch.mtime)
-        .map_err(errno)
+    outcomes
+}
+
+/// Gives a batch back to its file once [`carry`] is done with it.
+fn finish(vol: &Volume, shared: &Shared, batch: &Batch, outcome: Result<(), Errno>) {
+    {
+        let mut cache = shared.cache.lock();
+        cache.end(vol, batch, outcome);
+        shared.writing.store(false, Ordering::Release);
+    }
+    shared.settled.wake_all();
 }
 
 /// Locks a file's cache once no write-back of the file is under way.
@@ -754,13 +783,8 @@ fn write_back(vol: &Volume, shared: &Shared, data_only: bool) -> bool {
         shared.writing.store(true, Ordering::Release);
         batch
     };
-    let outcome = carry(vol, shared, &batch);
-    {
-        let mut cache = shared.cache.lock();
-        cache.end(vol, &batch, outcome);
-        shared.writing.store(false, Ordering::Release);
-    }
-    shared.settled.wake_all();
+    let outcome = carry(vol, &[(shared, &batch)]).pop().unwrap_or(Ok(()));
+    finish(vol, shared, &batch, outcome);
     true
 }
 
@@ -1056,14 +1080,66 @@ pub fn discard(vol: &Volume, shared: &Shared) {
 /// Writes back the files of the volume that have something to write.
 /// With `every`, none is passed over: not even one that another thread
 /// is writing back right now, which the flag alone would not show.
+///
+/// A first batch of each file travels together with those of other
+/// files, [`BATCH`] pages at a time. A file that another thread is
+/// writing back is not waited for while batches are held here: two
+/// threads that did would wait for each other. It gets its turn after,
+/// as does a file with more than one batch.
 pub fn flush_all(vol: &Volume, every: bool) {
+    let mut group: Vec<(Arc<Shared>, Batch)> = Vec::new();
+    let mut later: Vec<Arc<Shared>> = Vec::new();
+    let mut pages = 0;
+    let send = |group: &mut Vec<(Arc<Shared>, Batch)>| {
+        let batches: Vec<(&Shared, &Batch)> = group
+            .iter()
+            .map(|(shared, batch)| (&**shared, batch))
+            .collect();
+        let outcomes = carry(vol, &batches);
+        for ((shared, batch), outcome) in group.iter().zip(outcomes) {
+            finish(vol, shared, batch, outcome);
+        }
+        group.clear();
+        ROOM.wake_all();
+    };
     for shared in vol.files() {
-        if shared.wants.swap(false, Ordering::AcqRel) || every {
-            // A batch at a time: whoever writes to the file gets in
-            // between two of them.
-            while write_back(vol, &shared, false) {
-                ROOM.wake_all();
+        if !(shared.wants.swap(false, Ordering::AcqRel) || every) {
+            continue;
+        }
+        let taken = {
+            let mut cache = shared.cache.lock();
+            if shared.writing.load(Ordering::Acquire) {
+                None
+            } else {
+                let batch = cache.begin(&shared, false);
+                if batch.is_some() {
+                    shared.writing.store(true, Ordering::Release);
+                }
+                Some(batch)
             }
+        };
+        match taken {
+            None => later.push(shared),
+            Some(None) => {}
+            Some(Some(batch)) => {
+                pages += batch.pages.len();
+                if batch.more {
+                    later.push(shared.clone());
+                }
+                group.push((shared, batch));
+                if pages >= BATCH {
+                    send(&mut group);
+                    pages = 0;
+                }
+            }
+        }
+    }
+    send(&mut group);
+    for shared in later {
+        // A batch at a time: whoever writes to the file gets in between
+        // two of them.
+        while write_back(vol, &shared, false) {
+            ROOM.wake_all();
         }
     }
     ROOM.wake_all();
