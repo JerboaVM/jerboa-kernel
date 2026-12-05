@@ -378,10 +378,10 @@ to its buffer); and a completion given twice, or one too many, is not
 noticed on the control port's receiving queue.
 
 Not verified: `LOG` (not sent), WHP, ARM64 under KVM on bare metal, AMD
-hosts, the fault tests and the power cut on Spark under KVM with this
-commit, and a device that returns errors
-or breaks the queue's rules against the real driver (the queue's part is
-tested on the host).
+hosts, and the fault tests and the power cut on Spark under KVM with
+this commit. Of what a device can do wrong, the real driver has been run
+against the faults above and the ones in `contract/vmm-answers.md`; the
+rest of the queue's rules are tested on the host only.
 
 Known limits: an append longer than about 400 bytes, or one that crosses
 into a new block, made durable with `fsync` costs two flushes of the
