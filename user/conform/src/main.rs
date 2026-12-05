@@ -367,15 +367,14 @@ fn memory(probe: &Probe) {
     );
     check(
         "mremap: an address that is not mapped is EFAULT",
+        // A page that was mapped and no longer is: whatever else the
+        // address space holds, nothing is there.
         unsafe {
-            mremap(
-                (q as usize + 64 * PAGE) as *mut c_void,
-                PAGE,
-                2 * PAGE,
-                MREMAP_MAYMOVE,
-            )
-        } == FAILED
-            && errno() == EFAULT,
+            let gone = mmap(core::ptr::null_mut(), PAGE, RW, ANON, -1, 0);
+            gone != FAILED
+                && munmap(gone, PAGE) == 0
+                && mremap(gone, PAGE, 2 * PAGE, MREMAP_MAYMOVE) == FAILED
+        } && errno() == EFAULT,
     );
     unsafe { munmap(q.cast(), 2 * PAGE) };
 
@@ -1069,7 +1068,17 @@ fn events() {
     );
     check(
         "epoll_ctl: on something that is not an epoll is EINVAL",
-        fails(unsafe { epoll_ctl(ev, 1, 0, &mut event) } as i64, EINVAL),
+        fails(unsafe { epoll_ctl(ev, 1, ep, &mut event) } as i64, EINVAL),
+    );
+    check(
+        "epoll_ctl: a file that cannot be polled is EPERM whatever else is wrong",
+        {
+            let null = unsafe { open(c"/dev/null".as_ptr(), 0) };
+            let r = fails(unsafe { epoll_ctl(ev, 1, null, &mut event) } as i64, EPERM)
+                && fails(unsafe { epoll_ctl(ep, 2, null, &mut event) } as i64, EPERM);
+            unsafe { close(null) };
+            r
+        },
     );
     check(
         "epoll_ctl: an unknown operation is EINVAL",

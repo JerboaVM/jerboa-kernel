@@ -286,7 +286,13 @@ fn with_epoll<R>(
 }
 
 pub fn epoll_ctl(c: &Caller, epfd: usize, op: usize, fd: usize, event: usize) -> SysResult {
+    // In the order Linux looks: both descriptors, then whether the file
+    // can be waited for at all, and only then what `epfd` is.
+    c.process.files.get(epfd)?;
     let target = c.process.files.get(fd)?;
+    if target.file.hub().is_none() {
+        return Err(Errno::EPERM);
+    }
     let (events, data) = if op == fs::epoll::EPOLL_CTL_DEL {
         (0, 0)
     } else {

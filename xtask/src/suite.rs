@@ -735,8 +735,10 @@ const TESTS: &[Test] = &[
         program: "pressure",
         append: "",
         // The second request, with dirty pages in the cache, is nearly
-        // all the memory there is.
-        args: &["/work", "40", "54"],
+        // all the memory there is. The third leaves 3 MiB dirty, under
+        // the half of the limit (8 MiB with this memory) at which the
+        // flusher starts, and asks for everything.
+        args: &["/work", "40", "54", "3"],
         smp: 2,
         mem_mib: 64,
         disk_mib: 0,
@@ -747,6 +749,8 @@ const TESTS: &[Test] = &[
             "ok: memory the cache held clean",
             "ok: memory the cache held dirty",
             "ok: the file is whole after that",
+            "ok: memory that only writing the dirty pages gives",
+            "ok: and the file is whole after that",
             "pressure: ok",
         ],
         control: None,

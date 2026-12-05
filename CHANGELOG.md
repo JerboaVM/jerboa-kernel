@@ -295,9 +295,41 @@ with HVF).
   which speaks the host's part itself, every ARM64 test with a disk now
   runs through the handshake.
 
-Not verified: `SHUTDOWN` and `SIGNAL` against Spark (the tests script
-them only on QEMU), `LOG` (not sent), x86_64 on
-Spark and with hardware virtualization, and a device that returns errors
+Against Spark itself, started by hand with `--hostname` and `--env`: the
+program sees the host name, a variable the host replaces, one it adds and
+one of the command line it leaves alone; a `SIGTERM` to Spark reaches the
+program as signal 15 and the machine ends with the program's status
+(`ctl term`, `jk: exit 7`); and a program that ignores it is killed when
+Spark's ten seconds of grace run out (`ctl deaf`).
+
+The test programs were then run on Linux itself, to check that what the
+suite expects of this kernel is what Linux does: on ARM64 (Linux 7.0 in a
+container) and on x86_64 (Linux 6.6 booted in QEMU, the programs in its
+initramfs). Every program prints and exits as the suite expects, but for
+the lines only this kernel prints and for the checks of `conform` that
+are this kernel's on purpose (`fork` refused without the capability, the
+layout with `aslr=off`). One check differed and was a bug here:
+
+- Fixed: `epoll_ctl` on a file that cannot be polled answered `EINVAL`
+  when the first descriptor was not an epoll either; Linux answers
+  `EPERM` whatever else is wrong. `conform` has the check (147 now), and
+  its check of `mremap` on an address that is not mapped no longer
+  depends on what happens to be mapped there.
+
+With a compiler for glibc on x86_64 (gcc in a container, on `PATH` as
+`x86_64-linux-gnu-gcc`) the three tests that were skipped run and pass:
+`cargo xtask test` and `cargo xtask test --release`, 84 passed, 0 skipped.
+
+`disk-memory-pressure` has a third step: three megabytes left dirty,
+fewer than start the flusher, and then all the memory that was free when
+the program started, less two and a half megabytes. A cache that does
+not write dirty pages for an allocation that failed, which no test
+noticed before, now fails it on both architectures.
+
+Not verified: `SIGNAL` against Spark (it has no way to be asked for one
+from outside), `LOG` (not sent), x86_64 on Spark and with hardware
+virtualization (KVM, WHP: the development machine has neither, and the
+container's Linux has no `/dev/kvm`), and a device that returns errors
 or breaks the queue's rules against the real driver (the queue's part is
 tested on the host).
 
