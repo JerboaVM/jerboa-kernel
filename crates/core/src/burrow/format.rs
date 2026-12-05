@@ -76,8 +76,10 @@ pub const S_IFBLK: u16 = 0o060000;
 /// Inode flag: the body holds the symlink target, not an extent root.
 pub const INODE_INLINE: u16 = 1;
 
-const fn crc_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
+/// Tables for CRC-32C eight bytes at a time: `table[k][b]` is the CRC of
+/// byte `b` followed by `k` zero bytes.
+const fn crc_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0;
     while i < 256 {
         let mut crc = i as u32;
@@ -90,19 +92,46 @@ const fn crc_table() -> [u32; 256] {
             };
             bit += 1;
         }
-        table[i] = crc;
+        tables[0][i] = crc;
         i += 1;
     }
-    table
+    let mut k = 1;
+    while k < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let before = tables[k - 1][i];
+            tables[k][i] = tables[0][(before & 0xff) as usize] ^ (before >> 8);
+            i += 1;
+        }
+        k += 1;
+    }
+    tables
 }
 
-static CRC_TABLE: [u32; 256] = crc_table();
+static CRC_TABLES: [[u32; 256]; 8] = crc_tables();
 
 /// CRC-32C (Castagnoli) of `data`, continuing from `crc` (0 to start).
+///
+/// Every inode read and written and every metadata block committed goes
+/// through here, so it takes eight bytes a step: a byte at a time it was
+/// most of the cost of a `stat`.
 pub fn crc32c(crc: u32, data: &[u8]) -> u32 {
+    let t = &CRC_TABLES;
     let mut crc = !crc;
-    for byte in data {
-        crc = CRC_TABLE[((crc ^ u32::from(*byte)) & 0xff) as usize] ^ (crc >> 8);
+    let mut words = data.chunks_exact(8);
+    for word in &mut words {
+        let low = crc ^ u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+        crc = t[7][(low & 0xff) as usize]
+            ^ t[6][((low >> 8) & 0xff) as usize]
+            ^ t[5][((low >> 16) & 0xff) as usize]
+            ^ t[4][(low >> 24) as usize]
+            ^ t[3][word[4] as usize]
+            ^ t[2][word[5] as usize]
+            ^ t[1][word[6] as usize]
+            ^ t[0][word[7] as usize];
+    }
+    for byte in words.remainder() {
+        crc = t[0][((crc ^ u32::from(*byte)) & 0xff) as usize] ^ (crc >> 8);
     }
     !crc
 }
@@ -364,6 +393,68 @@ impl Entry {
         put_u32(b, 4, self.len);
         put_u64(b, 8, self.ptr);
     }
+
+    /// Checks what an entry of a node at `depth` must satisfy by itself.
+    fn check(&self, depth: u16, fs_blocks: u64) -> Result<(), &'static str> {
+        if depth > 0 {
+            if self.ptr >= fs_blocks {
+                return Err("an index entry points outside the file system");
+            }
+            return Ok(());
+        }
+        if self.len == 0 || self.len > EXTENT_MAX {
+            return Err("an extent has an impossible length");
+        }
+        if u64::from(self.key) + u64::from(self.len) > FILE_BLOCKS_MAX + 1 {
+            return Err("an extent ends past the largest file");
+        }
+        if self
+            .ptr
+            .checked_add(u64::from(self.len))
+            .is_none_or(|last| last > fs_blocks)
+        {
+            return Err("an extent points outside the file system");
+        }
+        Ok(())
+    }
+}
+
+/// One step of a search down an extent tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Step {
+    /// In a leaf, the last extent that starts at or before the block. In
+    /// an index node, the child to go down: `None` only in an empty node.
+    pub entry: Option<Entry>,
+    /// The key of the entry after it: nothing under `entry` reaches it.
+    pub next: Option<u32>,
+}
+
+/// Among `count` entries in key order, the one a search for `block`
+/// follows and the one after it. In an index node a block before every
+/// key goes down the first child.
+fn pick(
+    count: usize,
+    key: impl Fn(usize) -> u32,
+    block: u32,
+    leaf: bool,
+) -> (Option<usize>, usize) {
+    let (mut low, mut high) = (0, count);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if key(middle) <= block {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    let at = if leaf {
+        low.checked_sub(1)
+    } else if count == 0 {
+        None
+    } else {
+        Some(low.saturating_sub(1))
+    };
+    (at, at.map_or(low, |i| i + 1))
 }
 
 /// A node of an extent tree in memory.
@@ -391,34 +482,69 @@ impl Node {
         }
         let mut end = 0u64;
         for (i, e) in self.entries.iter().enumerate() {
-            if self.depth == 0 {
-                if e.len == 0 || e.len > EXTENT_MAX {
-                    return Err("an extent has an impossible length");
-                }
-                if i > 0 && u64::from(e.key) < end {
-                    return Err("two extents overlap");
-                }
-                end = u64::from(e.key) + u64::from(e.len);
-                if end > FILE_BLOCKS_MAX + 1 {
-                    return Err("an extent ends past the largest file");
-                }
-                if e.ptr
-                    .checked_add(u64::from(e.len))
-                    .is_none_or(|last| last > fs_blocks)
-                {
-                    return Err("an extent points outside the file system");
-                }
-            } else {
-                if i > 0 && u64::from(e.key) < end {
-                    return Err("an index node's keys are out of order");
-                }
-                end = u64::from(e.key) + 1;
-                if e.ptr >= fs_blocks {
-                    return Err("an index entry points outside the file system");
-                }
+            e.check(self.depth, fs_blocks)?;
+            if i > 0 && u64::from(e.key) < end {
+                return Err(if self.depth == 0 {
+                    "two extents overlap"
+                } else {
+                    "an index node's keys are out of order"
+                });
             }
+            end = u64::from(e.key) + u64::from(e.len.max(1));
         }
         Ok(())
+    }
+
+    /// Where a search for logical block `block` goes from this node.
+    pub fn step(&self, block: u32) -> Step {
+        let (at, next) = pick(
+            self.entries.len(),
+            |i| self.entries[i].key,
+            block,
+            self.depth == 0,
+        );
+        Step {
+            entry: at.map(|i| self.entries[i]),
+            next: self.entries.get(next).map(|e| e.key),
+        }
+    }
+
+    /// [`Node::step`] in a node block, without decoding the node: a search
+    /// reads the few entries it compares and checks the one it follows.
+    /// The checksum of the block is the caller's to have verified.
+    pub fn step_in_block(
+        bytes: &[u8],
+        owner: u32,
+        depth: u16,
+        fs_blocks: u64,
+        block: u32,
+    ) -> Result<Step, &'static str> {
+        let count = Self::block_header(bytes, owner, depth)?;
+        let entry = |i: usize| Entry::decode(&bytes[16 + i * ENTRY_SIZE..]);
+        let (at, next) = pick(count, |i| entry(i).key, block, depth == 0);
+        let found = at.map(entry);
+        if let Some(e) = &found {
+            e.check(depth, fs_blocks)?;
+        }
+        Ok(Step {
+            entry: found,
+            next: (next < count).then(|| entry(next).key),
+        })
+    }
+
+    /// Checks that a node block is the node the tree says is there, and
+    /// returns how many entries it holds.
+    fn block_header(block: &[u8], owner: u32, depth: u16) -> Result<usize, &'static str> {
+        let count = get_u16(block, 10) as usize;
+        if depth > DEPTH_MAX
+            || get_u16(block, 8) != depth
+            || get_u32(block, 12) != owner
+            || count > NODE_ENTRIES
+            || count == 0
+        {
+            return Err("an extent node is not where the tree says");
+        }
+        Ok(count)
     }
 
     /// Decodes the root kept in an inode's body.
@@ -457,16 +583,20 @@ impl Node {
         fs_blocks: u64,
     ) -> Result<Self, &'static str> {
         if !sealed(block, NODE_MAGIC) {
-            return Err("an extent node's checksum is wrong");
+            return Err(NODE_SUM);
         }
-        let count = get_u16(block, 10) as usize;
-        if get_u16(block, 8) != depth
-            || get_u32(block, 12) != owner
-            || count > NODE_ENTRIES
-            || count == 0
-        {
-            return Err("an extent node is not where the tree says");
-        }
+        Self::parse_block(block, owner, depth, fs_blocks)
+    }
+
+    /// [`Node::decode_block`] for a block whose checksum the caller has
+    /// verified, or which it wrote itself and has not sealed yet.
+    pub fn parse_block(
+        block: &[u8],
+        owner: u32,
+        depth: u16,
+        fs_blocks: u64,
+    ) -> Result<Self, &'static str> {
+        let count = Self::block_header(block, owner, depth)?;
         let node = Self {
             depth,
             entries: (0..count)
@@ -478,6 +608,13 @@ impl Node {
     }
 
     pub fn encode_block(&self, owner: u32, block: &mut [u8]) {
+        self.write_block(owner, block);
+        seal(block);
+    }
+
+    /// [`Node::encode_block`] without the checksum: the caller seals the
+    /// block before it leaves memory.
+    pub fn write_block(&self, owner: u32, block: &mut [u8]) {
         assert!(self.entries.len() <= NODE_ENTRIES);
         block.fill(0);
         put_u32(block, 0, NODE_MAGIC);
@@ -487,9 +624,12 @@ impl Node {
         for (i, e) in self.entries.iter().enumerate() {
             e.encode(&mut block[16 + i * ENTRY_SIZE..]);
         }
-        seal(block);
     }
 }
+
+/// What a block whose checksum does not match is reported as.
+pub const NODE_SUM: &str = "an extent node's checksum is wrong";
+pub const DIR_SUM: &str = "a directory block's checksum is wrong";
 
 /// An inode as it is on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -567,6 +707,19 @@ impl Inode {
     /// Encodes inode number `ino` into its 256 bytes. The number is part of
     /// the checksum, so an inode read from the wrong place is not valid.
     pub fn encode(&self, ino: u32, b: &mut [u8]) {
+        self.write(b);
+        Self::seal(ino, b);
+    }
+
+    /// Computes the checksum of the inode in `b`.
+    pub fn seal(ino: u32, b: &mut [u8]) {
+        let crc = crc32c(crc32c(0, &ino.to_le_bytes()), &b[..252]);
+        put_u32(b, 252, crc);
+    }
+
+    /// [`Inode::encode`] without the checksum: the caller computes it
+    /// with [`Inode::seal`] before the inode leaves memory.
+    pub fn write(&self, b: &mut [u8]) {
         b[..INODE_SIZE].fill(0);
         put_u16(b, 0, self.mode);
         put_u16(b, 2, self.flags);
@@ -585,14 +738,18 @@ impl Inode {
         put_u32(b, 76, self.rdev);
         b[80] = u8::from(self.orphan);
         b[96..96 + INODE_BODY].copy_from_slice(&self.body);
-        let crc = crc32c(crc32c(0, &ino.to_le_bytes()), &b[..252]);
-        put_u32(b, 252, crc);
     }
 
     pub fn decode(ino: u32, b: &[u8]) -> Result<Self, &'static str> {
         if get_u32(b, 252) != crc32c(crc32c(0, &ino.to_le_bytes()), &b[..252]) {
             return Err("an inode's checksum is wrong");
         }
+        Self::parse(b)
+    }
+
+    /// [`Inode::decode`] for an inode whose checksum the caller has
+    /// verified, or which it wrote itself and has not sealed yet.
+    pub fn parse(b: &[u8]) -> Result<Self, &'static str> {
         let mut inode = Self {
             mode: get_u16(b, 0),
             flags: get_u16(b, 2),
@@ -646,6 +803,12 @@ pub struct Root {
 
 impl Root {
     pub fn encode(&self, block: &mut [u8]) {
+        self.write(block);
+        seal(block);
+    }
+
+    /// [`Root::encode`] without the checksum.
+    pub fn write(&self, block: &mut [u8]) {
         block.fill(0);
         put_u32(block, 0, ROOT_MAGIC);
         put_u32(block, 8, self.inodes);
@@ -655,7 +818,6 @@ impl Root {
         put_u32(block, 24, self.next_generation);
         self.inode_file
             .encode(INODE_FILE, &mut block[INODE_SIZE..2 * INODE_SIZE]);
-        seal(block);
     }
 
     pub fn decode(block: &[u8]) -> Result<Self, &'static str> {
@@ -707,7 +869,16 @@ pub struct DirRecord<'a> {
 /// it. A block that does not parse to its last byte is an error.
 pub fn dir_records(block: &[u8]) -> Result<Vec<DirRecord<'_>>, &'static str> {
     if !sealed(block, DIR_MAGIC) {
-        return Err("a directory block's checksum is wrong");
+        return Err(DIR_SUM);
+    }
+    dir_records_parsed(block)
+}
+
+/// [`dir_records`] for a block whose checksum the caller has verified, or
+/// which it changed itself and has not sealed yet.
+pub fn dir_records_parsed(block: &[u8]) -> Result<Vec<DirRecord<'_>>, &'static str> {
+    if get_u32(block, 0) != DIR_MAGIC {
+        return Err("a directory block is not one");
     }
     let mut records = Vec::new();
     let mut at = DIR_HEADER;
@@ -740,6 +911,20 @@ pub fn dir_records(block: &[u8]) -> Result<Vec<DirRecord<'_>>, &'static str> {
     Ok(records)
 }
 
+/// The size and the inode of the record at `at` in a directory block,
+/// checking only what keeps a walk inside the block: for changes to a
+/// block whose records were checked when it was read.
+pub fn dir_span(block: &[u8], at: usize) -> Result<(usize, u32), &'static str> {
+    if at + 8 > BLOCK {
+        return Err("a directory record has an impossible size");
+    }
+    let size = get_u16(block, at + 4) as usize;
+    if size < 8 || size % 8 != 0 || at + size > BLOCK {
+        return Err("a directory record has an impossible size");
+    }
+    Ok((size, get_u32(block, at)))
+}
+
 /// Writes a record's header and name. The caller has made room.
 pub fn put_dir_record(
     block: &mut [u8],
@@ -759,10 +944,15 @@ pub fn put_dir_record(
 
 /// An empty directory block: one free record.
 pub fn empty_dir_block(block: &mut [u8]) {
+    empty_dir_block_unsealed(block);
+    seal(block);
+}
+
+/// [`empty_dir_block`] without the checksum.
+pub fn empty_dir_block_unsealed(block: &mut [u8]) {
     block.fill(0);
     put_u32(block, 0, DIR_MAGIC);
     put_dir_record(block, DIR_HEADER, BLOCK - DIR_HEADER, 0, 0, b"");
-    seal(block);
 }
 
 /// The journal's header, in the first sector of the journal's first block.
@@ -808,6 +998,15 @@ mod tests {
     fn crc32c_matches_the_standard_check_value() {
         assert_eq!(crc32c(0, b"123456789"), 0xe306_9283);
         assert_eq!(crc32c(crc32c(0, b"1234"), b"56789"), 0xe306_9283);
+        // Thirty-two bytes of zeros and of ones, from RFC 3720, and every
+        // split of a longer message against the whole.
+        assert_eq!(crc32c(0, &[0u8; 32]), 0x8a91_36aa);
+        assert_eq!(crc32c(0, &[0xffu8; 32]), 0x62a8_ab43);
+        let message: [u8; 61] = core::array::from_fn(|i| (i * 37 + 11) as u8);
+        let whole = crc32c(0, &message);
+        for cut in 0..message.len() {
+            assert_eq!(crc32c(crc32c(0, &message[..cut]), &message[cut..]), whole);
+        }
     }
 
     #[test]

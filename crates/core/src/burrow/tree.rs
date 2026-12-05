@@ -34,11 +34,17 @@ fn child_index(entries: &[Entry], block: u32) -> usize {
 impl Fs {
     fn node(&mut self, block: u64, owner: u32, depth: u16) -> Result<Node, FsError> {
         let blocks = self.sb.blocks;
-        Node::decode_block(self.data(block)?, owner, depth, blocks).map_err(FsError::Corrupt)
+        Node::parse_block(
+            self.sealed_data(block, NODE_MAGIC, NODE_SUM)?,
+            owner,
+            depth,
+            blocks,
+        )
+        .map_err(FsError::Corrupt)
     }
 
     fn put_node(&mut self, block: u64, owner: u32, node: &Node) -> Result<(), FsError> {
-        node.encode_block(owner, self.modify(block)?);
+        node.write_block(owner, self.rewrite(block)?);
         Ok(())
     }
 
@@ -51,11 +57,12 @@ impl Fs {
     ) -> Result<Mapping, FsError> {
         // The nearest key above `block` seen on the way down bounds a hole.
         let mut until: Option<u32> = None;
-        let mut node = root.clone();
+        let blocks = self.sb.blocks;
+        let mut depth = root.depth;
+        let mut step = root.step(block);
         loop {
-            if node.depth == 0 {
-                let after = node.entries.partition_point(|e| e.key <= block);
-                if let Some(e) = after.checked_sub(1).map(|i| node.entries[i]) {
+            if depth == 0 {
+                if let Some(e) = step.entry {
                     let offset = block - e.key;
                     if offset < e.len {
                         return Ok(Mapping::Mapped {
@@ -64,19 +71,27 @@ impl Fs {
                         });
                     }
                 }
-                if let Some(next) = node.entries.get(after) {
-                    until = Some(next.key);
-                }
-                return Ok(Mapping::Hole { until });
+                return Ok(Mapping::Hole {
+                    until: step.next.or(until),
+                });
             }
-            if node.entries.is_empty() {
+            let Some(child) = step.entry else {
                 return Err(FsError::Corrupt("an index node of an extent tree is empty"));
+            };
+            if let Some(next) = step.next {
+                until = Some(next);
             }
-            let i = child_index(&node.entries, block);
-            if let Some(next) = node.entries.get(i + 1) {
-                until = Some(next.key);
-            }
-            node = self.node(node.entries[i].ptr, owner, node.depth - 1)?;
+            depth -= 1;
+            // A lookup is what every read of an inode costs: it searches
+            // the node where it is instead of decoding all of it.
+            step = Node::step_in_block(
+                self.sealed_data(child.ptr, NODE_MAGIC, NODE_SUM)?,
+                owner,
+                depth,
+                blocks,
+                block,
+            )
+            .map_err(FsError::Corrupt)?;
         }
     }
 

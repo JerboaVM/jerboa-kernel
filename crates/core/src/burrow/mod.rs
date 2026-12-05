@@ -114,6 +114,30 @@ struct Buf {
     data: Vec<u8>,
     /// When the buffer was last used, by the cache's clock.
     used: u64,
+    /// For a block that carries a checksum of its own.
+    sum: Sum,
+    /// For a block of the inode file, whose inodes each carry a checksum:
+    /// one bit per inode, set once its checksum has been verified.
+    inodes_good: u16,
+    /// The inodes written since, whose checksums are computed at commit.
+    inodes_stale: u16,
+    /// The number of the block's first inode, which those checksums
+    /// cover. Set with `inodes_stale`.
+    inodes_first: u32,
+}
+
+/// What is known of the checksum in a buffer. A checksum of a whole block
+/// costs more than the lookup or the change that touches the block, so it
+/// is verified once, when the block comes from the disk, and computed
+/// once, when the block goes to the journal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sum {
+    /// As read from the disk: not verified yet.
+    Unread,
+    /// The checksum matches the contents.
+    Good,
+    /// The contents changed since: the checksum is computed at commit.
+    Stale,
 }
 
 /// An extent freed by the running transaction.
@@ -483,7 +507,17 @@ impl Fs {
                 None => read_block(&*self.dev, block, &mut data)?,
             }
             self.shrink_cache();
-            self.cache.insert(block, Buf { data, used: 0 });
+            self.cache.insert(
+                block,
+                Buf {
+                    data,
+                    used: 0,
+                    sum: Sum::Unread,
+                    inodes_good: 0,
+                    inodes_stale: 0,
+                    inodes_first: 0,
+                },
+            );
         }
         let buf = self
             .cache
@@ -561,15 +595,117 @@ impl Fs {
         let buf = self.cache.entry(block).or_insert_with(|| Buf {
             data: vec![0u8; BLOCK],
             used: 0,
+            sum: Sum::Good,
+            inodes_good: 0,
+            inodes_stale: 0,
+            inodes_first: 0,
         });
         buf.used = self.clock;
+        buf.sum = Sum::Good;
+        buf.inodes_good = 0;
+        buf.inodes_stale = 0;
         buf.data.fill(0);
         Ok(&mut buf.data)
     }
 
+    /// The contents of a metadata block that carries a checksum, which is
+    /// verified the first time the block is used after it was read.
+    fn sealed_data(
+        &mut self,
+        block: u64,
+        magic: u32,
+        wrong: &'static str,
+    ) -> Result<&[u8], FsError> {
+        let buf = self.load(block)?;
+        if buf.sum == Sum::Unread {
+            if !sealed(&buf.data, magic) {
+                return Err(FsError::Corrupt(wrong));
+            }
+            buf.sum = Sum::Good;
+        }
+        Ok(&buf.data)
+    }
+
+    /// [`Fs::modify`] for a block that carries a checksum: what was read
+    /// is verified first, and the checksum of what the caller leaves is
+    /// computed when the transaction is committed.
+    fn sealed_modify(
+        &mut self,
+        block: u64,
+        magic: u32,
+        wrong: &'static str,
+    ) -> Result<&mut [u8], FsError> {
+        self.sealed_data(block, magic, wrong)?;
+        self.rewrite(block)
+    }
+
+    /// [`Fs::modify`] for a block with a checksum that the caller writes
+    /// whole: nothing of what it held matters.
+    fn rewrite(&mut self, block: u64) -> Result<&mut [u8], FsError> {
+        self.modify(block)?;
+        let buf = self
+            .cache
+            .get_mut(&block)
+            .expect("the buffer was just loaded");
+        buf.sum = Sum::Stale;
+        Ok(&mut buf.data)
+    }
+
+    /// Reads inode `ino` from `block` of the inode file. Its checksum is
+    /// verified the first time after the block was read.
+    fn inode_at(&mut self, block: u64, ino: u32) -> Result<Inode, FsError> {
+        let slot = ino % INODES_PER_BLOCK;
+        let at = slot as usize * INODE_SIZE;
+        let buf = self.load(block)?;
+        let bytes = &buf.data[at..at + INODE_SIZE];
+        if (buf.inodes_good | buf.inodes_stale) & (1 << slot) != 0 {
+            return Inode::parse(bytes).map_err(FsError::Corrupt);
+        }
+        let inode = Inode::decode(ino, bytes).map_err(FsError::Corrupt)?;
+        buf.inodes_good |= 1 << slot;
+        Ok(inode)
+    }
+
+    /// Writes inode `ino` in `block` of the inode file. Its checksum is
+    /// computed when the transaction is committed: an operation writes
+    /// the same inode several times.
+    fn put_inode_at(&mut self, block: u64, ino: u32, inode: &Inode) -> Result<(), FsError> {
+        let slot = ino % INODES_PER_BLOCK;
+        let at = slot as usize * INODE_SIZE;
+        self.modify(block)?;
+        let buf = self
+            .cache
+            .get_mut(&block)
+            .expect("the buffer was just loaded");
+        inode.write(&mut buf.data[at..at + INODE_SIZE]);
+        buf.inodes_stale |= 1 << slot;
+        buf.inodes_first = ino - slot;
+        Ok(())
+    }
+
+    /// Computes the checksums that changes left for later.
+    fn seal_pending(&mut self) {
+        for block in &self.txn {
+            if let Some(buf) = self.cache.get_mut(block) {
+                if buf.sum == Sum::Stale {
+                    seal(&mut buf.data);
+                    buf.sum = Sum::Good;
+                }
+                for slot in 0..INODES_PER_BLOCK {
+                    if buf.inodes_stale & (1 << slot) != 0 {
+                        let at = slot as usize * INODE_SIZE;
+                        Inode::seal(buf.inodes_first + slot, &mut buf.data[at..at + INODE_SIZE]);
+                    }
+                }
+                buf.inodes_good |= buf.inodes_stale;
+                buf.inodes_stale = 0;
+            }
+        }
+    }
+
     fn store_root(&mut self) -> Result<(), FsError> {
         let root = self.root.clone();
-        root.encode(self.modify(ROOT_BLOCK)?);
+        root.write(self.rewrite(ROOT_BLOCK)?);
         Ok(())
     }
 
@@ -715,6 +851,7 @@ impl Fs {
         if used + cost >= ring {
             self.checkpoint()?;
         }
+        self.seal_pending();
         let blocks: Vec<(u64, Arc<[u8]>)> = core::mem::take(&mut self.txn)
             .into_iter()
             .map(|block| (block, Arc::from(&self.cache[&block].data[..])))

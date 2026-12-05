@@ -628,6 +628,54 @@ fn mem(blocks: u64) -> Arc<dyn BlockDevice> {
     Arc::new(MemDisk::new(blocks * BLOCK_SECTORS))
 }
 
+/// Removing names next to each other leaves one free record, whichever
+/// order they go in, so a longer name fits where they were instead of
+/// growing the directory.
+#[test]
+fn room_freed_by_neighbours_in_a_directory_holds_a_longer_name() {
+    let dev = mem(512);
+    let mut fs = new_fs(&dev);
+    let dir = fs
+        .create(ROOT_INODE, b"d", S_IFDIR | 0o755, 0, 0, 0, 1)
+        .unwrap();
+    // Records of 16 bytes that fill the first block but for 8 bytes.
+    let name = |i: usize| format!("name-{i:03}").into_bytes();
+    let count = (BLOCK - DIR_HEADER) / dirent_size(8);
+    for i in 0..count {
+        fs.create(dir, &name(i), S_IFREG | 0o644, 0, 0, 0, 2)
+            .unwrap();
+    }
+    assert_eq!(fs.getattr(dir).unwrap().size, BLOCK as u64);
+    // Of the first three the last to go has free records after it only;
+    // of the other three, before it only.
+    for i in [101, 102, 100, 200, 201, 202] {
+        let gone = fs.unlink(dir, &name(i), false, 3).unwrap();
+        fs.release(gone.ino).unwrap();
+    }
+    let long = [b'x'; 40];
+    assert_eq!(dirent_size(long.len()), 3 * dirent_size(8));
+    let other = [b'y'; 40];
+    fs.create(dir, &long, S_IFREG | 0o644, 0, 0, 0, 4).unwrap();
+    fs.create(dir, &other, S_IFREG | 0o644, 0, 0, 0, 4).unwrap();
+    assert_eq!(fs.getattr(dir).unwrap().size, BLOCK as u64);
+    // And nothing more fits: the next name takes a second block.
+    fs.create(dir, &long[..39], S_IFREG | 0o644, 0, 0, 0, 5)
+        .unwrap();
+    assert_eq!(fs.getattr(dir).unwrap().size, 2 * BLOCK as u64);
+
+    fs.sync().unwrap();
+    drop(fs);
+    let mut fs = Fs::mount(dev).unwrap();
+    fs.check().unwrap();
+    assert!(fs.lookup(dir, &long).unwrap().is_some());
+    assert!(fs.lookup(dir, &other).unwrap().is_some());
+    assert!(fs.lookup(dir, &name(99)).unwrap().is_some());
+    assert!(fs.lookup(dir, &name(103)).unwrap().is_some());
+    for i in [100, 101, 102, 200, 201, 202] {
+        assert!(fs.lookup(dir, &name(i)).unwrap().is_none());
+    }
+}
+
 #[test]
 fn a_new_file_system_is_empty_and_consistent() {
     let dev = mem(512);
@@ -1902,4 +1950,81 @@ fn attributes_change_and_persist() {
     assert_eq!(fs.getattr(node).unwrap().rdev, 0x0103);
     assert_eq!(fs.lookup(ROOT_INODE, b"pipe").unwrap(), Some((fifo, 1)));
     fs.check().unwrap();
+}
+
+/// Not a test of behaviour: prints what the operations on names cost, so
+/// that a change to the engine can be judged. Run it on its own:
+/// `cargo test -p jk-core --release names_cost -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn names_cost() {
+    use std::time::Instant;
+    const FILES: u32 = 2000;
+    let dev = mem(64 * 1024);
+    let mut fs = new_fs(&dev);
+    let dir = fs
+        .create(ROOT_INODE, b"many", S_IFDIR | 0o755, 0, 0, 0, 1)
+        .unwrap();
+    let name = |i: u32| format!("file-{i:05}").into_bytes();
+    let page = vec![7u8; BLOCK];
+    let per = |what: &str, start: Instant| {
+        std::println!(
+            "{what}: {:.0} ns",
+            start.elapsed().as_nanos() as f64 / f64::from(FILES)
+        );
+    };
+    let start = Instant::now();
+    for i in 0..FILES {
+        let ino = fs
+            .create(dir, &name(i), S_IFREG | 0o644, 0, 0, 0, 2)
+            .unwrap();
+        fs.write(ino, 0, &page, 3).unwrap();
+    }
+    per("create and write a block", start);
+    let start = Instant::now();
+    fs.sync().unwrap();
+    per("sync, per file", start);
+    // More rounds give a profiler something to look at.
+    let rounds: u32 = std::env::var("NAMES_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        for i in 0..FILES {
+            let (ino, _) = fs.lookup(dir, &name(i)).unwrap().unwrap();
+            fs.getattr(ino).unwrap();
+        }
+    }
+    std::println!(
+        "look up and get attributes: {:.0} ns",
+        start.elapsed().as_nanos() as f64 / f64::from(FILES) / f64::from(rounds)
+    );
+    let start = Instant::now();
+    for i in 0..FILES {
+        let gone = fs.unlink(dir, &name(i), false, 4).unwrap();
+        fs.release(gone.ino).unwrap();
+    }
+    per("unlink and release", start);
+    let start = Instant::now();
+    fs.sync().unwrap();
+    per("sync, per file", start);
+    // Rounds of the whole cycle, for a profiler.
+    let churn: u32 = std::env::var("NAMES_CHURN")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    for _ in 0..churn {
+        for i in 0..FILES {
+            let ino = fs
+                .create(dir, &name(i), S_IFREG | 0o644, 0, 0, 0, 2)
+                .unwrap();
+            fs.write(ino, 0, &page, 3).unwrap();
+        }
+        for i in 0..FILES {
+            let gone = fs.unlink(dir, &name(i), false, 4).unwrap();
+            fs.release(gone.ino).unwrap();
+        }
+        fs.sync().unwrap();
+    }
 }

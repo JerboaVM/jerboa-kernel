@@ -112,8 +112,7 @@ impl Fs {
 
     fn iget_raw(&mut self, ino: u32) -> Result<Inode, FsError> {
         let block = self.inode_block(ino)?;
-        let at = (ino % INODES_PER_BLOCK) as usize * INODE_SIZE;
-        Inode::decode(ino, &self.data(block)?[at..at + INODE_SIZE]).map_err(FsError::Corrupt)
+        self.inode_at(block, ino)
     }
 
     fn iget(&mut self, ino: u32) -> Result<Inode, FsError> {
@@ -127,9 +126,7 @@ impl Fs {
 
     fn iput(&mut self, ino: u32, inode: &Inode) -> Result<(), FsError> {
         let block = self.inode_block(ino)?;
-        let at = (ino % INODES_PER_BLOCK) as usize * INODE_SIZE;
-        inode.encode(ino, &mut self.modify(block)?[at..at + INODE_SIZE]);
-        Ok(())
+        self.put_inode_at(block, ino, inode)
     }
 
     fn update(&mut self, ino: u32, f: impl FnOnce(&mut Inode)) -> Result<(), FsError> {
@@ -360,7 +357,9 @@ impl Fs {
         for block in 0..Self::dir_blocks(inode)? {
             let physical = self.dir_block(dir, inode, block)?;
             let mut room = 0;
-            for record in dir_records(self.data(physical)?).map_err(FsError::Corrupt)? {
+            for record in dir_records_parsed(self.sealed_data(physical, DIR_MAGIC, DIR_SUM)?)
+                .map_err(FsError::Corrupt)?
+            {
                 if record.ino == 0 {
                     room = room.max(record.size as u16);
                 } else if index
@@ -409,33 +408,6 @@ impl Fs {
         }
     }
 
-    /// Rewrites the free records of a directory block so that neighbours
-    /// are one record, and returns the largest.
-    fn tidy_dir_block(data: &mut [u8]) -> Result<u16, FsError> {
-        let records: Vec<(usize, usize, bool)> = dir_records_unsealed(data)?
-            .into_iter()
-            .map(|r| (r.offset, r.size, r.ino == 0))
-            .collect();
-        let mut room = 0;
-        let mut i = 0;
-        while i < records.len() {
-            if !records[i].2 {
-                i += 1;
-                continue;
-            }
-            let start = records[i].0;
-            let mut size = 0;
-            while i < records.len() && records[i].2 {
-                size += records[i].1;
-                i += 1;
-            }
-            put_dir_record(data, start, size, 0, 0, b"");
-            room = room.max(size);
-        }
-        seal(data);
-        Ok(room as u16)
-    }
-
     /// Adds a name to a directory. The caller has checked that the name
     /// is new and that there is headroom.
     fn dir_add(&mut self, dir: u32, name: &[u8], ino: u32, kind: u8) -> Result<(), FsError> {
@@ -454,7 +426,8 @@ impl Fs {
                     return Err(FsError::NoSpace);
                 }
                 let physical = self.alloc_meta()?;
-                empty_dir_block(self.fresh(physical)?);
+                self.fresh(physical)?;
+                empty_dir_block_unsealed(self.rewrite(physical)?);
                 let mut root = self.extent_root(&inode)?;
                 self.tree_insert(
                     &mut root,
@@ -478,19 +451,32 @@ impl Fs {
             }
         };
         let physical = self.dir_block(dir, &inode, block)?;
-        let data = self.modify(physical)?;
-        let (offset, size) = dir_records_unsealed(data)?
-            .into_iter()
-            .find(|r| r.ino == 0 && r.size >= need)
-            .map(|r| (r.offset, r.size))
-            .ok_or(FsError::Corrupt(
-                "a directory block has less room than it had",
-            ))?;
+        let data = self.sealed_modify(physical, DIR_MAGIC, DIR_SUM)?;
+        // One walk finds the first free record that fits and the largest
+        // of the others, which with what is left of this one is the room
+        // the block has afterwards.
+        let mut found = None;
+        let mut room = 0;
+        let mut at = DIR_HEADER;
+        while at < BLOCK {
+            let (size, owner) = dir_span(data, at).map_err(FsError::Corrupt)?;
+            if owner == 0 {
+                if found.is_none() && size >= need {
+                    found = Some((at, size));
+                } else {
+                    room = room.max(size);
+                }
+            }
+            at += size;
+        }
+        let (offset, size) = found.ok_or(FsError::Corrupt(
+            "a directory block has less room than it had",
+        ))?;
         put_dir_record(data, offset, need, ino, kind, name);
         if size > need {
             put_dir_record(data, offset + need, size - need, 0, 0, b"");
         }
-        let room = Self::tidy_dir_block(data)?;
+        let room = room.max(size - need) as u16;
         let index = self.dirs.get_mut(&dir).expect("the index was just built");
         index.room[block as usize] = room;
         index.names.insert(
@@ -510,14 +496,45 @@ impl Fs {
         let inode = self.iget(dir)?;
         let slot = self.find(dir, &inode, name)?.ok_or(FsError::NotFound)?;
         let physical = self.dir_block(dir, &inode, slot.block)?;
-        let data = self.modify(physical)?;
-        let size = dir_records_unsealed(data)?
-            .into_iter()
-            .find(|r| r.offset == slot.offset as usize && r.ino == slot.ino)
-            .map(|r| r.size)
-            .ok_or(FsError::Corrupt("a directory entry is not where it was"))?;
-        put_dir_record(data, slot.offset as usize, size, 0, 0, b"");
-        let room = Self::tidy_dir_block(data)?;
+        let data = self.sealed_modify(physical, DIR_MAGIC, DIR_SUM)?;
+        // One walk frees the record, joins it to the free records next to
+        // it so that the space can hold a longer name, and finds how much
+        // room the block has afterwards.
+        let target = slot.offset as usize;
+        // The free record that ends where the walk is, if there is one.
+        let mut before: Option<(usize, usize)> = None;
+        let mut gone: Option<(usize, usize)> = None;
+        let mut room = 0;
+        let mut at = DIR_HEADER;
+        while at < BLOCK {
+            let (size, owner) = dir_span(data, at).map_err(FsError::Corrupt)?;
+            if at == target {
+                if owner != slot.ino {
+                    break;
+                }
+                let (start, held) = before.take().unwrap_or((at, 0));
+                gone = Some((start, held + size));
+            } else if owner != 0 {
+                if let Some((_, free)) = before.take() {
+                    room = room.max(free);
+                }
+            } else if let Some((start, held)) = gone.filter(|(start, held)| start + held == at) {
+                gone = Some((start, held + size));
+            } else {
+                if let Some((_, free)) = before {
+                    room = room.max(free);
+                }
+                before = Some((at, size));
+            }
+            at += size;
+        }
+        if let Some((_, free)) = before {
+            room = room.max(free);
+        }
+        let (start, size) =
+            gone.ok_or(FsError::Corrupt("a directory entry is not where it was"))?;
+        put_dir_record(data, start, size, 0, 0, b"");
+        let room = room.max(size) as u16;
         let index = self.dirs.get_mut(&dir).expect("the index was just used");
         index.room[slot.block as usize] = room;
         index.names.remove(name);
@@ -537,7 +554,9 @@ impl Fs {
         let mut from = (cookie % BLOCK as u64) as usize;
         while block < blocks && out.len() < max {
             let physical = self.dir_block(dir, &inode, block)?;
-            for record in dir_records(self.data(physical)?).map_err(FsError::Corrupt)? {
+            for record in dir_records_parsed(self.sealed_data(physical, DIR_MAGIC, DIR_SUM)?)
+                .map_err(FsError::Corrupt)?
+            {
                 if record.ino == 0 || record.offset < from {
                     continue;
                 }
@@ -1440,11 +1459,4 @@ impl Fs {
             }
         })
     }
-}
-
-/// The records of a directory block that is being changed: its checksum
-/// is stale until the change is sealed, so only the structure is checked.
-fn dir_records_unsealed(block: &mut [u8]) -> Result<Vec<DirRecord<'_>>, FsError> {
-    seal(block);
-    dir_records(block).map_err(FsError::Corrupt)
 }

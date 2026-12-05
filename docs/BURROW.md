@@ -64,6 +64,13 @@ several blocks.
   will map it. So a full disk is an error from `write`, not from a
   writeback nobody is waiting for. Later the cache writes the pages in
   place and one transaction maps them and sets the size (`Fs::written`).
+- **Checksums at the edges of memory.** The checksum of an inode, a
+  directory block or an extent node is verified the first time it is used
+  after it was read from the disk, and computed when the transaction that
+  changed it is committed. Between the two the block is in memory and the
+  engine is its only writer, so a lookup or a second change to the same
+  block does not pay for one. What reaches the journal and the disk always
+  carries its checksum, and what comes from them is never used unverified.
 - **One writer of metadata.** The engine runs under one lock. A commit is
   prepared under the lock, written without it and completed under it, so
   the application keeps running while the journal is written.

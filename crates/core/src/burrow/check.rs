@@ -89,6 +89,8 @@ impl Fs {
     /// Checks the whole file system. It must have no transaction running:
     /// call it after a mount or a commit.
     pub fn check(&mut self) -> Result<Report, FsError> {
+        // The check reads blocks as they would be on disk.
+        self.seal_pending();
         let mut report = Report::default();
         let mut usage = Usage {
             used: vec![0; self.sb.blocks.div_ceil(64) as usize],
