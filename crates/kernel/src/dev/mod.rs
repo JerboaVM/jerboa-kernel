@@ -17,28 +17,39 @@ pub mod pci;
 pub mod selftest;
 pub mod virtio;
 
-type Handler = Arc<dyn Fn() + Send + Sync>;
+pub type Handler = Arc<dyn Fn() + Send + Sync>;
+
+/// Devices that may share one wired interrupt.
+const SHARED_MAX: usize = 8;
 
 /// Who handles each device interrupt. A few entries, searched in order.
 static HANDLERS: SpinLock<Vec<(u32, Handler)>> = SpinLock::new(Vec::new());
 
 /// Calls `handler` each time interrupt `irq` arrives. It runs with
-/// interrupts off and must not sleep.
+/// interrupts off and must not sleep. An interrupt that is a wire may
+/// have several handlers, one per device on the wire: each finds out
+/// from its device whether the interrupt is its own.
 pub fn on_interrupt(irq: u32, handler: Handler) {
     HANDLERS.lock().push((irq, handler));
 }
 
 /// A device interrupt arrived.
 pub fn interrupt(irq: u32) {
-    let handler = HANDLERS
-        .lock()
-        .iter()
-        .find(|(n, _)| *n == irq)
-        .map(|(_, h)| h.clone());
-    match handler {
-        // Called without the table locked: a handler may wake threads.
-        Some(handler) => handler(),
-        None => klog!("unexpected interrupt {irq}"),
+    // Copied out, without allocating: a handler may wake threads, and
+    // is called without the table locked.
+    let mut handlers: [Option<Handler>; SHARED_MAX] = [const { None }; SHARED_MAX];
+    {
+        let table = HANDLERS.lock();
+        let found = table.iter().filter(|(n, _)| *n == irq);
+        for (slot, (_, handler)) in handlers.iter_mut().zip(found) {
+            *slot = Some(handler.clone());
+        }
+    }
+    if handlers[0].is_none() {
+        klog!("unexpected interrupt {irq}");
+    }
+    for handler in handlers.iter().flatten() {
+        handler();
     }
 }
 

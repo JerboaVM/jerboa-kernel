@@ -25,6 +25,8 @@ pub const COMMAND_INTX_OFF: u16 = 1 << 10;
 
 pub const OFFSET_COMMAND: usize = 0x04;
 pub const OFFSET_BAR0: usize = 0x10;
+/// Which of the slot's four wires the device pulls: 1 to 4, 0 for none.
+pub const OFFSET_INTERRUPT_PIN: usize = 0x3d;
 /// Base address registers of a device (not a bridge).
 pub const BARS: usize = 6;
 
@@ -72,6 +74,11 @@ impl Config {
 
     pub fn vendor(&self) -> u16 {
         self.u16(0)
+    }
+
+    /// Which of its slot's four wires the device pulls: 1 to 4, or 0.
+    pub fn interrupt_pin(&self) -> u8 {
+        self.u8(OFFSET_INTERRUPT_PIN)
     }
 
     pub fn device(&self) -> u16 {
@@ -181,6 +188,9 @@ pub struct VirtioLayout {
     pub notify_multiplier: u32,
     /// The configuration of this kind of device, if it has any.
     pub device: Option<Region>,
+    /// The byte that says why a wired interrupt was raised, and lowers
+    /// the wire when read. Only a machine without messages needs it.
+    pub isr: Option<Region>,
     /// The MSI-X capability: its offset in configuration space.
     pub msix: usize,
     /// The MSI-X table: 16 bytes per entry.
@@ -208,6 +218,7 @@ pub fn virtio_layout(config: &Config) -> Result<VirtioLayout, LayoutError> {
     let mut common = None;
     let mut notify = None;
     let mut device = None;
+    let mut isr = None;
     let mut msix = None;
     for (kind, at) in config.capabilities() {
         match kind {
@@ -235,6 +246,7 @@ pub fn virtio_layout(config: &Config) -> Result<VirtioLayout, LayoutError> {
                     2 if notify.is_none() && at + 20 <= CONFIG_SIZE => {
                         notify = Some((region, config.u32(at + 16)));
                     }
+                    3 if isr.is_none() => isr = Some(region),
                     4 if device.is_none() => device = Some(region),
                     _ => {}
                 }
@@ -255,6 +267,7 @@ pub fn virtio_layout(config: &Config) -> Result<VirtioLayout, LayoutError> {
         || !sound(&notify, 2)
         || !sound(&msix_table, 16)
         || device.as_ref().is_some_and(|d| !sound(d, 1))
+        || isr.as_ref().is_some_and(|i| !sound(i, 1))
         || notify_multiplier > 4096
     {
         return Err(LayoutError::Malformed);
@@ -264,6 +277,7 @@ pub fn virtio_layout(config: &Config) -> Result<VirtioLayout, LayoutError> {
         notify,
         notify_multiplier,
         device,
+        isr,
         msix,
         msix_table,
         msix_entries,
@@ -350,6 +364,11 @@ mod tests {
                     bar: 0,
                     offset: 0x2000,
                     len: 0x1000
+                }),
+                isr: Some(Region {
+                    bar: 0,
+                    offset: 0x1000,
+                    len: 4
                 }),
                 msix: 0x84,
                 msix_table: Region {

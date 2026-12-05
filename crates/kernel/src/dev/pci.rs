@@ -89,6 +89,13 @@ impl Bus {
         );
     }
 
+    /// Lets the device pull its interrupt wire: for a machine that cannot
+    /// take its interrupts as messages.
+    pub fn wire(&self, slot: u8) {
+        let command = self.read16(slot, OFFSET_COMMAND);
+        self.write16(slot, OFFSET_COMMAND, command & !COMMAND_INTX_OFF);
+    }
+
     /// How big the memory range of register `index` is: the device says
     /// which address bits it decodes when all of them are written.
     fn bar_size(&self, slot: u8, index: usize, wide: bool) -> u64 {

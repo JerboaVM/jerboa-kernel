@@ -84,6 +84,9 @@ pub struct Device {
     notify: Arc<Registers>,
     config: Option<Registers>,
     msix: Registers,
+    /// The interrupt of the device's wire and the register that says
+    /// whether it pulled it, on a machine without messages.
+    wired: Option<(u32, Arc<Registers>)>,
     features: u64,
 }
 
@@ -94,6 +97,18 @@ impl Device {
         let layout = pci::virtio_layout(&function.config).map_err(Error::Layout)?;
         let map = |r: pci::Region, len: u32| {
             Registers::map(function, r.bar, r.offset, len).ok_or(Error::Registers)
+        };
+        // The contract's machine signals by message. One that cannot
+        // (QEMU's ARM64 machine without an interrupt translation service)
+        // has a wire per device, and the device says in a register of
+        // its own whether it was the one that pulled it.
+        let wired = if irq::msi_supported() {
+            None
+        } else {
+            let pin = function.config.interrupt_pin();
+            let line = irq::wired(function.slot, pin).ok_or(Error::Interrupt)?;
+            let isr = layout.isr.ok_or(Error::Interrupt)?;
+            Some((line, Arc::new(map(isr, 1)?)))
         };
         let device = Device {
             slot: function.slot,
@@ -108,12 +123,17 @@ impl Device {
                 .map(|r| map(r, r.len.min(PAGE_SIZE as u32)))
                 .transpose()?,
             msix: map(layout.msix_table, layout.msix_table.len)?,
+            wired,
             features: 0,
         };
         bus.enable(device.slot);
-        // Interrupts arrive as messages, each queue with its own; the
-        // table starts with every entry masked.
-        bus.write16(device.slot, layout.msix + 2, MSIX_ENABLE);
+        if device.wired.is_some() {
+            bus.wire(device.slot);
+        } else {
+            // Interrupts arrive as messages, each queue with its own;
+            // the table starts with every entry masked.
+            bus.write16(device.slot, layout.msix + 2, MSIX_ENABLE);
+        }
 
         device.common.write8(DEVICE_STATUS, 0);
         let mut polls = 0;
@@ -165,8 +185,9 @@ impl Device {
     }
 
     /// Sets up queue `index` with up to `max` entries and an interrupt of
-    /// its own. Returns the queue and the interrupt's number: the caller
-    /// installs a handler before [`Device::start`].
+    /// its own (on a machine with wires, the device's one). Returns the
+    /// queue and the interrupt's number: the caller installs a handler
+    /// with [`Device::listen`] before [`Device::start`].
     pub fn queue(&self, index: u16, max: u16) -> Result<(Vq, u32), Error> {
         let c = &self.common;
         if index >= c.read16(NUM_QUEUES) {
@@ -195,22 +216,29 @@ impl Device {
             c.write32(register + 4, (addr >> 32) as u32);
         }
 
-        // Entry 0 of the table would be the configuration's; queue `n`
-        // takes entry `n + 1`, as the contract sizes the table.
-        let entry = index + 1;
-        let at = entry as usize * 16;
-        if entry >= self.layout.msix_entries || !self.msix.has(at + 12, 4) {
-            return Err(Error::Interrupt);
-        }
-        let msi = irq::msi_alloc().ok_or(Error::Interrupt)?;
-        self.msix.write32(at, msi.address as u32);
-        self.msix.write32(at + 4, (msi.address >> 32) as u32);
-        self.msix.write32(at + 8, msi.data);
-        self.msix.write32(at + 12, 0);
-        c.write16(QUEUE_VECTOR, entry);
-        if c.read16(QUEUE_VECTOR) != entry {
-            return Err(Error::Interrupt);
-        }
+        let line = match &self.wired {
+            Some((line, _)) => *line,
+            None => {
+                // Entry 0 of the table would be the configuration's;
+                // queue `n` takes entry `n + 1`, as the contract sizes
+                // the table.
+                let entry = index + 1;
+                let at = entry as usize * 16;
+                if entry >= self.layout.msix_entries || !self.msix.has(at + 12, 4) {
+                    return Err(Error::Interrupt);
+                }
+                let msi = irq::msi_alloc().ok_or(Error::Interrupt)?;
+                self.msix.write32(at, msi.address as u32);
+                self.msix.write32(at + 4, (msi.address >> 32) as u32);
+                self.msix.write32(at + 8, msi.data);
+                self.msix.write32(at + 12, 0);
+                c.write16(QUEUE_VECTOR, entry);
+                if c.read16(QUEUE_VECTOR) != entry {
+                    return Err(Error::Interrupt);
+                }
+                msi.irq
+            }
+        };
 
         let notify_at =
             c.read16(QUEUE_NOTIFY_OFF) as usize * self.layout.notify_multiplier as usize;
@@ -227,8 +255,29 @@ impl Device {
                     index,
                 },
             },
-            msi.irq,
+            line,
         ))
+    }
+
+    /// Calls `handler` when the device raises interrupt `irq`, the number
+    /// [`Device::queue`] gave. On a wire that other devices share, only
+    /// when this device says it raised it; asking is also what makes the
+    /// device let go of the wire.
+    pub fn listen(&self, irq: u32, handler: super::Handler) {
+        match &self.wired {
+            Some((_, isr)) => {
+                let isr = isr.clone();
+                super::on_interrupt(
+                    irq,
+                    Arc::new(move || {
+                        if isr.read8(0) != 0 {
+                            handler();
+                        }
+                    }),
+                );
+            }
+            None => super::on_interrupt(irq, handler),
+        }
     }
 
     /// Tells the device the driver is ready: from here it may use the

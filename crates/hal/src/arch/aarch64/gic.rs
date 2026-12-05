@@ -156,6 +156,23 @@ pub(crate) fn init_v2m(base: u64) {
 }
 
 /// Allocates a message-signalled interrupt.
+/// Whether the machine has a frame that turns messages into interrupts.
+pub(crate) fn msi_supported() -> bool {
+    V2M.get().is_some()
+}
+
+/// The four wires of the PCI host, as the `virt` machine and the
+/// contract's legacy profile tie them: shared interrupts 3 to 6, by slot
+/// and pin.
+pub(crate) fn wired(slot: u8, pin: u8) -> Option<u32> {
+    if !(1..=4).contains(&pin) {
+        return None;
+    }
+    let intid = 35 + (u32::from(slot) + u32::from(pin) - 1) % 4;
+    enable_spi(intid, false);
+    Some(intid)
+}
+
 pub(crate) fn msi_alloc() -> Option<crate::irq::Msi> {
     let v2m = V2M.get()?;
     let intid = v2m

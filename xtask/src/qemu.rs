@@ -35,13 +35,11 @@ impl Vmm {
     pub fn choose(asked: Option<VmmKind>, arch: Arch, disks: bool) -> Result<Vmm, String> {
         // QEMU's ARM64 machine offers message-signalled interrupts only
         // through an interrupt translation service that Hypervisor.framework
-        // does not provide; the contract's GICv2m frame is Spark's.
+        // does not provide; the contract's GICv2m frame is Spark's. The
+        // kernel falls back to wired interrupts on QEMU, so QEMU runs
+        // devices when asked to; the contract's machine is the default.
         let needs_spark = arch == Arch::Aarch64 && disks;
         match asked {
-            Some(VmmKind::Qemu) if needs_spark => Err(
-                "QEMU's ARM64 machine has no message-signalled interrupts: devices need Spark"
-                    .into(),
-            ),
             Some(VmmKind::Qemu) => Ok(Vmm::Qemu),
             None if !needs_spark => Ok(Vmm::Qemu),
             _ if arch != Arch::host() => Err(format!(

@@ -142,7 +142,7 @@ impl Disk {
             slot: dev.slot(),
         });
         let handler = disk.clone();
-        super::on_interrupt(irq, Arc::new(move || handler.interrupt()));
+        dev.listen(irq, Arc::new(move || handler.interrupt()));
         dev.start();
         Ok(disk)
     }

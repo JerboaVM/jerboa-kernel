@@ -15,6 +15,16 @@ static NEXT_DEVICE_VECTOR: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(VECTOR_DEVICES.start);
 
 /// Allocates a message-signalled interrupt: a vector of the boot CPU.
+/// The local APIC takes messages on every machine this kernel runs on.
+pub(crate) fn msi_supported() -> bool {
+    true
+}
+
+/// The contract's x86_64 machine has no interrupt controller for wires.
+pub(crate) fn wired(_slot: u8, _pin: u8) -> Option<u32> {
+    None
+}
+
 pub(crate) fn msi_alloc() -> Option<crate::irq::Msi> {
     let vector = NEXT_DEVICE_VECTOR
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |next| {
