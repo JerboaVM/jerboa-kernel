@@ -20,6 +20,7 @@ pub mod control;
 pub mod elf;
 pub mod fdt;
 pub mod layout;
+pub mod net;
 pub mod pci;
 pub mod vdso;
 pub mod virtq;
