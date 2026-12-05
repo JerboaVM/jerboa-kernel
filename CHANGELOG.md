@@ -377,9 +377,11 @@ because nothing is read from them (what the control port receives is cut
 to its buffer); and a completion given twice, or one too many, is not
 noticed on the control port's receiving queue.
 
-Not verified: `LOG` (not sent), WHP, ARM64 under KVM on bare metal, AMD
-hosts, and the fault tests and the power cut on Spark under KVM with
-this commit. Of what a device can do wrong, the real driver has been run
+Not verified: `LOG` (not sent), WHP, ARM64 under KVM on bare metal
+and AMD hosts. The fault tests and the power cut were then run on Spark
+under KVM by its project: on ARM64 as they were, and on x86_64 after the
+two of the disk stopped asking for what depends on which request fails
+(there it is one of the program's own sync). Of what a device can do wrong, the real driver has been run
 against the faults above and the ones in `contract/vmm-answers.md`; the
 rest of the queue's rules are tested on the host only.
 
