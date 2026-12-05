@@ -5,28 +5,29 @@
 //! and the shape the rest of the kernel expects: paths, open files, errors
 //! as Linux numbers them.
 //!
-//! Every operation runs under the volume's lock, straight against the
-//! disk. That is correct and slow; the page cache that makes it fast
-//! replaces the data path without changing what is promised here.
+//! Names and attributes go through the volume's lock to the file
+//! system, which keeps its metadata in memory. The contents of files go
+//! through the page cache (`super::cache`).
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::{Arc, Weak};
-use alloc::vec;
 use alloc::vec::Vec;
 use core::any::Any;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::Ordering;
 
 use jk_core::abi::errno::Errno;
 use jk_core::abi::stat::{S_IFDIR, S_IFLNK, S_IFREG, Stat};
-use jk_core::block::BlockDevice;
 use jk_core::burrow::format::Inode;
 use jk_core::burrow::{Fs, FsError, SetAttr};
 use jk_hal::sync::{Once, SpinLock};
 
 use super::File;
+use super::cache::{self, Shared};
+use crate::dev::blk::Disk;
 use crate::sync::{Mutex, MutexGuard};
 use crate::uaccess::UserIo;
-use crate::{klog, sched, time};
+use crate::{klog, time};
 
 /// The root directory's inode.
 pub const ROOT: u32 = 2;
@@ -34,10 +35,6 @@ pub const ROOT: u32 = 2;
 pub const NAME_MAX: usize = 255;
 /// Symbolic links followed while resolving one path.
 const LINKS_MAX: usize = 40;
-/// The piece a read or write moves at a time.
-const CHUNK: usize = 256 * 1024;
-/// How often changes nobody synced are made durable.
-const COMMIT_INTERVAL_NS: u64 = 5_000_000_000;
 
 /// The error Linux reports for a file system error.
 pub fn errno(e: FsError) -> Errno {
@@ -64,11 +61,24 @@ pub fn errno(e: FsError) -> Errno {
 
 /// A mounted volume.
 pub struct Volume {
-    fs: Mutex<Fs>,
-    /// The files something holds open or stands in, by inode.
-    nodes: SpinLock<BTreeMap<u32, (Weak<Node>, Arc<AtomicBool>)>>,
+    pub(super) fs: Mutex<Fs>,
+    /// The disk under the file system: the page cache reads and writes
+    /// the contents of files there itself.
+    pub(super) disk: Arc<Disk>,
+    /// The files the kernel knows something of, by inode: the ones in
+    /// use, and the ones with pages in the cache.
+    nodes: SpinLock<BTreeMap<u32, Entry>>,
+    /// Files that lost their last name with nobody using them, whose
+    /// pages and blocks wait to be let go.
+    doomed: SpinLock<Vec<Arc<Shared>>>,
     /// What `stat` reports as the device.
     pub dev: u64,
+}
+
+struct Entry {
+    /// Dead while nothing uses the file.
+    node: Weak<Node>,
+    shared: Arc<Shared>,
 }
 
 /// A file or directory in use: open, mapped, or a working directory.
@@ -77,26 +87,22 @@ pub struct Node {
     pub ino: u32,
     /// The type bits of its mode.
     pub kind: u32,
-    /// Its last name is gone: its blocks are freed when this is dropped.
-    removed: Arc<AtomicBool>,
+    /// Its pages, its size, and whether its last name is gone: then its
+    /// blocks are freed when this is dropped.
+    pub shared: Arc<Shared>,
 }
 
 impl Drop for Node {
     fn drop(&mut self) {
-        {
-            let mut nodes = self.vol.nodes.lock();
-            if nodes
-                .get(&self.ino)
-                .is_some_and(|(n, _)| n.strong_count() == 0)
-            {
-                nodes.remove(&self.ino);
-            }
-        }
-        if self.removed.load(Ordering::Acquire) {
+        // The pages of a file that still has a name stay for whoever
+        // opens it next.
+        if self.shared.removed.load(Ordering::Acquire) {
+            cache::discard(&self.vol, &self.shared);
             if let Err(e) = self.vol.fs.lock().release(self.ino) {
                 // The next mount finishes the removal.
                 klog!("file system: releasing inode {}: {e:?}", self.ino);
             }
+            self.vol.forget(&self.shared, true);
         }
     }
 }
@@ -115,16 +121,44 @@ pub struct Found {
 /// reference to a [`Node`] of the same volume: that takes the lock again.
 pub struct Locked<'a> {
     vol: &'a Arc<Volume>,
-    pub fs: MutexGuard<'a, Fs>,
+    pub fs: Held<'a>,
+}
+
+/// The lock of [`Locked`], which gives it back before the rest of
+/// `Locked` is dropped.
+pub struct Held<'a>(Option<MutexGuard<'a, Fs>>);
+
+impl Deref for Held<'_> {
+    type Target = Fs;
+    fn deref(&self) -> &Fs {
+        self.0.as_deref().expect("held until dropped")
+    }
+}
+
+impl DerefMut for Held<'_> {
+    fn deref_mut(&mut self) -> &mut Fs {
+        self.0.as_deref_mut().expect("held until dropped")
+    }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        // Files removed under the lock are let go without it: their
+        // caches are locked before the file system, never after.
+        self.fs.0 = None;
+        self.vol.reap();
+    }
 }
 
 impl Volume {
-    /// Mounts the Burrow file system on `dev`.
-    pub fn mount(dev: Arc<dyn BlockDevice>, id: u64) -> Result<Arc<Volume>, FsError> {
-        let fs = Fs::mount(dev)?;
+    /// Mounts the Burrow file system on `disk`.
+    pub fn mount(disk: Arc<Disk>, id: u64) -> Result<Arc<Volume>, FsError> {
+        let fs = Fs::mount(disk.clone())?;
         Ok(Arc::new(Volume {
             fs: Mutex::new(fs),
+            disk,
             nodes: SpinLock::new(BTreeMap::new()),
+            doomed: SpinLock::new(Vec::new()),
             dev: id,
         }))
     }
@@ -132,24 +166,68 @@ impl Volume {
     pub fn lock(self: &Arc<Self>) -> Locked<'_> {
         Locked {
             vol: self,
-            fs: self.fs.lock(),
+            fs: Held(Some(self.fs.lock())),
         }
     }
 
-    /// Makes what has been written durable.
+    /// Every file the volume knows something of.
+    pub(super) fn files(&self) -> Vec<Arc<Shared>> {
+        self.nodes
+            .lock()
+            .values()
+            .map(|entry| entry.shared.clone())
+            .collect()
+    }
+
+    /// Stops remembering a file: always if it is `gone`, and otherwise
+    /// only if nothing uses it.
+    pub(super) fn forget(&self, shared: &Arc<Shared>, gone: bool) {
+        let mut nodes = self.nodes.lock();
+        if nodes.get(&shared.ino).is_some_and(|entry| {
+            Arc::ptr_eq(&entry.shared, shared) && (gone || entry.node.strong_count() == 0)
+        }) {
+            nodes.remove(&shared.ino);
+        }
+    }
+
+    /// Lets go of the files that were removed with nobody using them.
+    pub(super) fn reap(&self) {
+        loop {
+            let Some(shared) = self.doomed.lock().pop() else {
+                return;
+            };
+            cache::discard(self, &shared);
+            if let Err(e) = self.fs.lock().release(shared.ino) {
+                klog!("file system: releasing inode {}: {e:?}", shared.ino);
+            }
+            self.forget(&shared, true);
+        }
+    }
+
+    /// Makes everything written so far durable.
     pub fn sync(&self) -> Result<(), Errno> {
+        cache::flush_all(self, true);
         self.fs.lock().sync().map_err(errno)
     }
 
     /// Syncs and leaves the journal empty: the last thing before power off.
     pub fn settle(&self) {
-        let mut fs = self.fs.lock();
-        if fs.is_read_only() {
+        if self.fs.lock().is_read_only() {
             return;
         }
+        cache::flush_all(self, true);
+        let mut fs = self.fs.lock();
         if let Err(e) = fs.sync().and_then(|()| fs.checkpoint()) {
             klog!("file system: the last sync failed: {e:?}");
         }
+        let cache = cache::usage();
+        klog!(
+            "page cache: {} pages held, {} read, {} written, {} given back",
+            cache.pages,
+            cache.read,
+            cache.written,
+            cache.evicted
+        );
     }
 }
 
@@ -157,17 +235,28 @@ impl Locked<'_> {
     /// The node of inode `ino`, shared with whoever else uses the file.
     pub fn node(&self, ino: u32, kind: u32) -> Arc<Node> {
         let mut nodes = self.vol.nodes.lock();
-        if let Some(node) = nodes.get(&ino).and_then(|(n, _)| n.upgrade()) {
-            return node;
-        }
-        let removed = Arc::new(AtomicBool::new(false));
+        let shared = match nodes.get(&ino) {
+            Some(entry) => {
+                if let Some(node) = entry.node.upgrade() {
+                    return node;
+                }
+                entry.shared.clone()
+            }
+            None => Arc::new(Shared::new(ino)),
+        };
         let node = Arc::new(Node {
             vol: self.vol.clone(),
             ino,
             kind,
-            removed: removed.clone(),
+            shared: shared.clone(),
         });
-        nodes.insert(ino, (Arc::downgrade(&node), removed));
+        nodes.insert(
+            ino,
+            Entry {
+                node: Arc::downgrade(&node),
+                shared,
+            },
+        );
         node
     }
 
@@ -177,22 +266,23 @@ impl Locked<'_> {
         // The flag is set through the table, not through the node: taking
         // a reference to the node here could make this thread the one that
         // drops the last, with the volume locked. A node whose count is
-        // already zero is being dropped: it has not looked at the flag yet
-        // and will find it clear, so this thread frees the inode.
-        let in_use = {
-            let nodes = self.vol.nodes.lock();
-            match nodes.get(&ino) {
-                Some((node, removed)) if node.strong_count() > 0 => {
-                    removed.store(true, Ordering::Release);
-                    true
-                }
-                _ => false,
+        // already zero is being dropped or was long ago: it has looked at
+        // the flag or will find it clear, so the file is freed from here,
+        // once the lock is given back, pages and all.
+        let nodes = self.vol.nodes.lock();
+        match nodes.get(&ino) {
+            Some(entry) if entry.node.strong_count() > 0 => {
+                entry.shared.removed.store(true, Ordering::Release);
+                Ok(())
             }
-        };
-        if in_use {
-            Ok(())
-        } else {
-            self.fs.release(ino).map_err(errno)
+            Some(entry) => {
+                self.vol.doomed.lock().push(entry.shared.clone());
+                Ok(())
+            }
+            None => {
+                drop(nodes);
+                self.fs.release(ino).map_err(errno)
+            }
         }
     }
 
@@ -293,9 +383,36 @@ impl Locked<'_> {
         Ok(found)
     }
 
+    /// Changes attributes of an inode.
+    pub fn set_attr(&mut self, ino: u32, attr: &SetAttr) -> Result<(), Errno> {
+        self.fs
+            .setattr(ino, attr, time::realtime_ns())
+            .map_err(errno)?;
+        // A time the application chose replaces the time of a write
+        // that is still in the cache.
+        if let (Some(mtime), Some(entry)) = (attr.mtime, self.vol.nodes.lock().get(&ino)) {
+            if entry.shared.mtime_hint().is_some() {
+                entry.shared.set_mtime(mtime);
+            }
+        }
+        Ok(())
+    }
+
     pub fn stat(&mut self, ino: u32) -> Result<Stat, Errno> {
         let inode = self.fs.getattr(ino).map_err(errno)?;
-        Ok(stat_of(self.vol.dev, ino, &inode))
+        let mut stat = stat_of(self.vol.dev, ino, &inode);
+        // A file with writes in the cache is larger and newer than its
+        // inode says.
+        if let Some(entry) = self.vol.nodes.lock().get(&ino) {
+            if let Some(size) = entry.shared.size_hint() {
+                stat.size = size;
+            }
+            if let Some(mtime) = entry.shared.mtime_hint() {
+                stat.mtime = mtime;
+                stat.ctime = stat.ctime.max(mtime);
+            }
+        }
+        Ok(stat)
     }
 }
 
@@ -341,24 +458,30 @@ impl DiskFile {
     }
 
     pub fn truncate(&self, size: u64) -> Result<(), Errno> {
-        if self.node.kind != S_IFREG {
-            return Err(Errno::EINVAL);
-        }
-        self.node
-            .vol
-            .lock()
-            .fs
-            .truncate(self.node.ino, size, time::realtime_ns())
-            .map_err(errno)
+        self.node.truncate(size)
     }
 
     pub fn set_attr(&self, attr: &SetAttr) -> Result<(), Errno> {
-        self.node
-            .vol
-            .lock()
-            .fs
-            .setattr(self.node.ino, attr, time::realtime_ns())
-            .map_err(errno)
+        self.node.vol.lock().set_attr(self.node.ino, attr)
+    }
+}
+
+impl Node {
+    /// Sets the size of the file.
+    pub fn truncate(&self, size: u64) -> Result<(), Errno> {
+        if self.kind != S_IFREG {
+            return Err(Errno::EINVAL);
+        }
+        cache::truncate(&self.vol, &self.shared, size)
+    }
+
+    /// Reads into kernel memory from `offset`. Returns the bytes read,
+    /// fewer than asked at the end of the file.
+    pub fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+        if self.kind != S_IFREG {
+            return Err(Errno::EINVAL);
+        }
+        cache::read_bytes(&self.vol, &self.shared, offset, buf)
     }
 }
 
@@ -368,82 +491,39 @@ impl File for DiskFile {
     }
 
     fn size(&self) -> Result<u64, Errno> {
-        Ok(self
-            .node
-            .vol
-            .lock()
-            .fs
-            .getattr(self.node.ino)
-            .map_err(errno)?
-            .size)
+        if self.node.kind != S_IFREG {
+            return Ok(0);
+        }
+        cache::size(&self.node.vol, &self.node.shared)
     }
 
-    fn read_at(&self, io: &mut UserIo, mut offset: u64) -> Result<usize, Errno> {
+    fn read_at(&self, io: &mut UserIo, offset: u64) -> Result<usize, Errno> {
         if self.node.kind == S_IFDIR {
             return Err(Errno::EISDIR);
         }
-        let mut buf = vec![0u8; io.remaining().min(CHUNK)];
-        while io.remaining() > 0 {
-            let want = io.remaining().min(buf.len());
-            let got = self
-                .node
-                .vol
-                .lock()
-                .fs
-                .read(self.node.ino, offset, &mut buf[..want])
-                .map_err(errno);
-            match got.and_then(|n| io.put(&buf[..n])) {
-                Ok(0) => break,
-                Ok(n) => offset += n as u64,
-                // What was read before the error is the call's result.
-                Err(e) if io.done() == 0 => return Err(e),
-                Err(_) => break,
-            }
+        if self.node.kind != S_IFREG {
+            return Err(Errno::EINVAL);
         }
-        Ok(io.done())
+        cache::read_user(&self.node.vol, &self.node.shared, io, offset)
     }
 
     fn write_at(&self, io: &mut UserIo, offset: Option<u64>) -> Result<(usize, u64), Errno> {
         if self.node.kind != S_IFREG {
             return Err(Errno::EINVAL);
         }
-        let mut buf = vec![0u8; io.remaining().min(CHUNK)];
-        let mut at = offset;
-        let mut end = offset.unwrap_or(0);
-        loop {
-            let moved = io.take(&mut buf).and_then(|n| {
-                if n == 0 {
-                    return Ok(0);
-                }
-                let mut vol = self.node.vol.lock();
-                // Appending means "at the end, whatever it is by now": the
-                // size is read under the lock the write is made under.
-                let offset = match at {
-                    Some(offset) => offset,
-                    None => vol.fs.getattr(self.node.ino).map_err(errno)?.size,
-                };
-                vol.fs
-                    .write(self.node.ino, offset, &buf[..n], time::realtime_ns())
-                    .map_err(errno)?;
-                end = offset + n as u64;
-                at = at.map(|_| end);
-                Ok(n)
-            });
-            match moved {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(e) if io.done() == 0 => return Err(e),
-                Err(_) => break,
-            }
-            if io.remaining() == 0 {
-                break;
-            }
-        }
-        Ok((io.done(), end))
+        cache::write(&self.node.vol, &self.node.shared, io, offset)
     }
 
     fn sync(&self) -> Result<(), Errno> {
-        self.node.vol.sync()
+        // This file's pages, and then everything the file system has
+        // pending: the names that lead to the file are part of it.
+        let flushed = if self.node.kind == S_IFREG {
+            cache::flush(&self.node.vol, &self.node.shared)
+        } else {
+            Ok(())
+        };
+        self.node.vol.fs.lock().sync().map_err(errno)?;
+        flushed
     }
 
     fn stat(&self) -> Stat {
@@ -479,8 +559,8 @@ pub fn root_node() -> Option<Arc<Node>> {
 }
 
 /// Mounts the first disk as `/` if it holds a file system, and starts the
-/// thread that commits changes periodically. Called from a thread: it
-/// reads the disk.
+/// thread that writes the cache back and commits changes periodically.
+/// Called from a thread: it reads the disk.
 pub fn mount_root() {
     let Some(disk) = crate::dev::disks().first() else {
         return;
@@ -499,39 +579,9 @@ pub fn mount_root() {
                 stats.blocks >> 8,
                 stats.free_blocks >> 8
             );
-            ROOT_VOLUME.call_once(|| vol);
-            if !read_only {
-                let started = sched::spawn(
-                    sched::Spawn {
-                        name: "commit",
-                        process: None,
-                        tls: None,
-                        inherit: false,
-                    },
-                    commit_loop,
-                );
-                if started.is_none() {
-                    klog!("no memory for the commit thread: only fsync makes changes durable");
-                }
-            }
+            cache::start(ROOT_VOLUME.call_once(|| vol), read_only);
         }
         Err(e) => klog!("disk 0 cannot be mounted: {e:?}"),
-    }
-}
-
-/// Makes changes durable every few seconds, so that what an application
-/// never syncs is lost only if the machine dies soon after.
-fn commit_loop() {
-    let vol = root().expect("started after the root volume is mounted");
-    loop {
-        sched::wait::sleep_until(jk_hal::time::now_ns() + COMMIT_INTERVAL_NS, false);
-        let mut fs = vol.fs.lock();
-        if fs.dirty() {
-            if let Err(e) = fs.commit_at(time::realtime_ns()) {
-                klog!("file system: commit failed: {e:?}; nothing more is written");
-                return;
-            }
-        }
     }
 }
 

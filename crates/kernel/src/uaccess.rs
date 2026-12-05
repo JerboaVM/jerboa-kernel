@@ -6,6 +6,7 @@
 use alloc::vec::Vec;
 
 use jk_core::abi::errno::Errno;
+use jk_hal::addr::{PAGE_SIZE, PhysAddr};
 use jk_hal::user;
 
 /// Reads `N` bytes at `addr`.
@@ -197,7 +198,19 @@ impl UserIo {
                 continue;
             }
             let n = (size - self.offset).min(len - moved);
-            copy(base + self.offset, moved, n)?;
+            let addr = base + self.offset;
+            if let Err(e) = copy(addr, moved, n) {
+                // The memory may be there up to the end of its page: as
+                // on Linux, what can be transferred is, and the call is
+                // short instead of failing.
+                let whole = PAGE_SIZE - addr % PAGE_SIZE;
+                if whole < n && copy(addr, moved, whole).is_ok() {
+                    self.offset += whole;
+                    self.remaining -= whole;
+                    self.done += whole;
+                }
+                return Err(e);
+            }
             self.offset += n;
             moved += n;
             self.remaining -= n;
@@ -209,6 +222,22 @@ impl UserIo {
     /// Copies `data` to the application. Returns how much fit.
     pub fn put(&mut self, data: &[u8]) -> Result<usize, Errno> {
         self.step(data.len(), |addr, at, n| write(addr, &data[at..at + n]))
+    }
+
+    /// Copies `len` bytes of the frame at `pa`, from byte `off`, to the
+    /// application.
+    pub fn put_frame(&mut self, pa: PhysAddr, off: usize, len: usize) -> Result<usize, Errno> {
+        self.step(len, |addr, at, n| {
+            user::copy_out_frame(addr, pa, off + at, n).map_err(|_| Errno::EFAULT)
+        })
+    }
+
+    /// Fills `len` bytes of the frame at `pa`, from byte `off`, from the
+    /// application. Returns how much there was.
+    pub fn take_frame(&mut self, pa: PhysAddr, off: usize, len: usize) -> Result<usize, Errno> {
+        self.step(len, |addr, at, n| {
+            user::copy_in_frame(pa, off + at, addr, n).map_err(|_| Errno::EFAULT)
+        })
     }
 
     /// Fills `buf` from the application. Returns how much there was.

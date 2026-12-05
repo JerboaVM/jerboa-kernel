@@ -40,7 +40,7 @@ use journal::{CommitPlan, journal_cost, read_block, ring_next, write_header, wri
 use space::Allocator;
 
 pub use format::{BLOCK, Inode, NAME_MAX, ROOT_INODE};
-pub use ops::{DirEntry, Run, SetAttr, Unlinked};
+pub use ops::{DirEntry, FILE_MAX, Run, SetAttr, Unlinked};
 pub use tree::Mapping;
 
 /// Why an operation on the file system failed.

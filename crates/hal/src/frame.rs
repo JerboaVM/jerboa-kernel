@@ -22,6 +22,13 @@ pub fn zero(pa: PhysAddr) {
     unsafe { core::ptr::write_bytes(pa.as_ptr::<u8>(), 0, PAGE_SIZE) };
 }
 
+/// Fills `len` bytes of a frame from `off` with zeroes.
+pub fn zero_range(pa: PhysAddr, off: usize, len: usize) {
+    check(pa, off, len);
+    // SAFETY: the range is inside one owned frame of the direct map.
+    unsafe { core::ptr::write_bytes(pa.as_ptr::<u8>().add(off), 0, len) };
+}
+
 /// Copies a whole frame.
 pub fn copy(dst: PhysAddr, src: PhysAddr) {
     check(dst, 0, PAGE_SIZE);

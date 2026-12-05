@@ -146,9 +146,46 @@ Linux error numbers (`fs/disk.rs`, `syscall/path.rs`).
   mount frees it.
 - Changes nobody synced are committed every five seconds, and all of them
   when the VM stops in an orderly way.
-- Today every read and write goes to the disk under the volume's lock, and
-  a mapped file is a copy made at `mmap`. The page cache replaces this
-  data path; it is the part of B3 that is not written yet.
+
+### The page cache
+
+The contents of files live in frames, a map from page number to frame per
+file (`fs/cache.rs`). Names and attributes do not: the file system keeps
+its own metadata blocks.
+
+- **Read.** Pages in memory are copied to the application from the frame.
+  A missing page is read with the run of blocks that follows it, up to 32
+  pages, in one request whose buffers are the new frames. A hole is not
+  cached: it reads from one shared page of zeros.
+- **Write.** The blocks under the pages a write touches are placed first
+  (`Fs::place`): the file's own, or blocks reserved now, so a full disk
+  is reported by `write`. Then the data is copied into the frames and the
+  call returns. A page that is replaced whole is not read first.
+- **Writeback.** The flusher writes a file's dirty pages in order of
+  block, as many per request as are contiguous, with eight requests in
+  flight, and then one transaction maps the new blocks and sets the size
+  (`Fs::written`). It runs every five seconds before the commit, and at
+  once when dirty pages pass half their limit. The limit is an eighth of
+  memory: a writer that finds more waits.
+- **What a crash leaves** is the file system's promise (`docs/BURROW.md`),
+  because the order of the steps is the one its crash bench runs: place,
+  write in place, map. A file grows on disk only over pages already
+  written, and the page a file ended in is rewritten whole before the file
+  grows past it.
+- **Memory.** The cache keeps at most half of memory and lets go of pages
+  the disk has a copy of when that is passed or less than a sixteenth is
+  free: the reader's own oldest pages first, then those of the files used
+  longest ago. A file's pages stay when its last descriptor closes.
+- **Errors.** A write the disk refuses is recorded on the file and
+  returned by its next `fsync`; the pages stay readable while in memory.
+- **Locks.** A file's cache, then the file system. Code that holds the
+  file system's lock never takes a cache: the size and time of a file in
+  use are atomics, and a file removed with nobody using it is let go
+  after the lock is released.
+
+A mapped file is still a copy made at `mmap`, read through the cache.
+Mapping the cache's frames (demand paging of programs, shared mappings
+that can be written) is the next step of B3.
 
 ## Compatibility with what exists today
 

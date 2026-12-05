@@ -1,0 +1,1022 @@
+//! The page cache: the contents of files, in memory.
+//!
+//! A read finds the pages of a file here and goes to the disk only for
+//! the ones that are missing, several at a time. A write changes pages
+//! here and returns; the disk is written later, by the flusher thread or
+//! by `fsync`, many pages per request and straight from the frames.
+//!
+//! What a crash may leave is decided by the file system, not here: the
+//! order is always the one `jk_core::burrow` tests on its crash bench.
+//! Blocks are placed when the application writes (a full disk is an error
+//! of `write`), the data is written in place, and one transaction then
+//! makes it part of the file (`Fs::written`).
+//!
+//! Locks: a file's cache, then the file system. Nothing that holds the
+//! file system's lock takes a cache; what such code needs of a file in
+//! use (its size, the time of its last write) is kept in atomics.
+
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::ops::Range;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+use jk_core::abi::errno::Errno;
+use jk_core::block::{IoError, SECTOR};
+use jk_core::burrow::format::BLOCK;
+use jk_core::burrow::{FILE_MAX, FsError, Run};
+use jk_hal::addr::{PAGE_SIZE, PhysAddr};
+use jk_hal::sync::Once;
+
+use super::disk::{Volume, errno};
+use crate::dev::blk::{Disk, PIECES_MAX};
+use crate::mm::frames::{self, Frame};
+use crate::sched::wait::WaitQueue;
+use crate::sync::Mutex;
+use crate::uaccess::UserIo;
+use crate::{klog, sched, time};
+
+const PAGE: u64 = PAGE_SIZE as u64;
+// A page of the cache is a block of the file system.
+const _: () = assert!(PAGE_SIZE == BLOCK);
+const SECTORS: u64 = (PAGE_SIZE / SECTOR) as u64;
+
+/// Pages read at once when one is missing.
+const READ_AHEAD: u32 = 32;
+/// Pages one read from the disk may bring.
+const READ_MAX: u32 = 256;
+/// Pages a write places and fills per step.
+const WRITE_STEP: usize = 256;
+/// Dirty pages written back per batch; a file's cache is locked for one
+/// batch at a time.
+const BATCH: usize = 512;
+/// Pages one request to the device carries at most.
+const REQUEST_PAGES: usize = 256;
+/// Requests in flight at a time for one transfer.
+const DEPTH: usize = 8;
+/// How often the flusher looks around.
+const TICK_NS: u64 = 1_000_000_000;
+/// How long a change stays only in memory, at most, without `fsync`.
+const COMMIT_INTERVAL_NS: u64 = 5_000_000_000;
+
+/// Frames the cache holds.
+static PAGES: AtomicUsize = AtomicUsize::new(0);
+/// Of them, the ones with data the disk does not have.
+static DIRTY: AtomicUsize = AtomicUsize::new(0);
+/// Pages read from the disk, written to it, and given back to make
+/// room, since boot.
+static READ: AtomicUsize = AtomicUsize::new(0);
+static WRITTEN: AtomicUsize = AtomicUsize::new(0);
+static EVICTED: AtomicUsize = AtomicUsize::new(0);
+/// Orders the files by last use.
+static CLOCK: AtomicU64 = AtomicU64::new(1);
+/// Where the flusher sleeps.
+static WORK: WaitQueue = WaitQueue::new();
+static KICKED: AtomicBool = AtomicBool::new(false);
+/// Where writers wait while there are too many dirty pages.
+static ROOM: WaitQueue = WaitQueue::new();
+/// Whether a flusher thread runs.
+static FLUSHER: AtomicBool = AtomicBool::new(false);
+/// A page of zeros: what a hole reads as.
+static ZERO: Once<Frame> = Once::new();
+
+/// Dirty pages above which writers wait for the flusher.
+fn dirty_limit() -> usize {
+    (frames::usage().0 / 8).clamp(256, 16384)
+}
+
+/// Whether the cache should give memory back: it holds more than half
+/// of it, or little is free.
+fn crowded() -> bool {
+    let (total, used) = frames::usage();
+    PAGES.load(Ordering::Relaxed) > total / 2 || total.saturating_sub(used) < total / 16
+}
+
+fn kick() {
+    KICKED.store(true, Ordering::Release);
+    WORK.wake_all();
+}
+
+/// What the cache holds and has done, for the log.
+pub struct Usage {
+    pub pages: usize,
+    pub dirty: usize,
+    pub read: usize,
+    pub written: usize,
+    pub evicted: usize,
+}
+
+pub fn usage() -> Usage {
+    Usage {
+        pages: PAGES.load(Ordering::Relaxed),
+        dirty: DIRTY.load(Ordering::Relaxed),
+        read: READ.load(Ordering::Relaxed),
+        written: WRITTEN.load(Ordering::Relaxed),
+        evicted: EVICTED.load(Ordering::Relaxed),
+    }
+}
+
+struct Page {
+    frame: Frame,
+    /// The device block the page is read from and written to.
+    at: u64,
+    dirty: bool,
+}
+
+/// What the kernel knows of a file beyond what is on disk. It outlives
+/// the file's last user, so that a file opened again finds its pages.
+pub struct Shared {
+    pub ino: u32,
+    /// The file lost its last name while in use.
+    pub removed: AtomicBool,
+    /// The size as applications see it; `u64::MAX` until it is known.
+    size: AtomicU64,
+    /// The time of the last write the disk does not know of; 0 if none.
+    mtime: AtomicU64,
+    /// Something here is for the flusher to write.
+    wants: AtomicBool,
+    used: AtomicU64,
+    cache: Mutex<Cache>,
+}
+
+struct Cache {
+    /// Whether `size` and `on_disk` have been read from the inode.
+    known: bool,
+    /// The size of the file as applications see it.
+    size: u64,
+    /// The size in the inode: never more than `size`.
+    on_disk: u64,
+    pages: BTreeMap<u32, Page>,
+    /// Blocks reserved for dirty pages and not part of the file yet.
+    runs: Vec<Run>,
+    dirty: usize,
+    /// The size or the time changed and the inode does not know.
+    meta: bool,
+    /// Why data that `write` accepted did not reach the disk: what the
+    /// next `fsync` reports.
+    error: Option<Errno>,
+}
+
+impl Shared {
+    pub fn new(ino: u32) -> Self {
+        Self {
+            ino,
+            removed: AtomicBool::new(false),
+            size: AtomicU64::new(u64::MAX),
+            mtime: AtomicU64::new(0),
+            wants: AtomicBool::new(false),
+            used: AtomicU64::new(0),
+            cache: Mutex::new(Cache {
+                known: false,
+                size: 0,
+                on_disk: 0,
+                pages: BTreeMap::new(),
+                runs: Vec::new(),
+                dirty: 0,
+                meta: false,
+                error: None,
+            }),
+        }
+    }
+
+    /// The file's size, if it differs or may differ from the inode's.
+    pub fn size_hint(&self) -> Option<u64> {
+        Some(self.size.load(Ordering::Acquire)).filter(|size| *size != u64::MAX)
+    }
+
+    /// The time of a write the inode does not have yet.
+    pub fn mtime_hint(&self) -> Option<u64> {
+        Some(self.mtime.load(Ordering::Acquire)).filter(|time| *time != 0)
+    }
+
+    /// The application set the file's time: that is the time of its
+    /// last write from now on, whatever the cache still has to write.
+    pub fn set_mtime(&self, time: u64) {
+        self.mtime.store(time, Ordering::Release);
+    }
+}
+
+/// Reads or writes whole pages, each a device block and a frame, in
+/// order of block. The frames are the device's until this returns, and
+/// for good if it fails and the disk is broken.
+fn transfer(disk: &Disk, write: bool, pages: &[(u64, PhysAddr)]) -> Result<(), IoError> {
+    let max = disk.pieces_max().min(PIECES_MAX);
+    let mut tickets = VecDeque::new();
+    let mut failed = None;
+    let mut i = 0;
+    while i < pages.len() && failed.is_none() {
+        // One request: blocks that follow each other on the device, in
+        // as few pieces as the frames allow.
+        let mut pieces = [(0u64, 0u32); PIECES_MAX];
+        let mut count = 0;
+        let start = pages[i].0;
+        let mut j = i;
+        while j < pages.len() && j - i < REQUEST_PAGES && pages[j].0 == start + (j - i) as u64 {
+            let frame = pages[j].1.0;
+            if count > 0 && pieces[count - 1].0 + u64::from(pieces[count - 1].1) == frame {
+                pieces[count - 1].1 += PAGE_SIZE as u32;
+            } else if count < max {
+                pieces[count] = (frame, PAGE_SIZE as u32);
+                count += 1;
+            } else {
+                break;
+            }
+            j += 1;
+        }
+        // A request waited for gives its slot back: without that the
+        // device's queue would fill with finished requests.
+        if tickets.len() == DEPTH {
+            if let Some(Err(e)) = tickets.pop_front().map(|t| disk.finish(t)) {
+                failed = Some(e);
+                break;
+            }
+        }
+        match disk.begin(write, start * SECTORS, &pieces[..count]) {
+            Ok(ticket) => tickets.push_back(ticket),
+            Err(e) => failed = Some(e),
+        }
+        i = j;
+    }
+    for ticket in tickets {
+        if let Err(e) = disk.finish(ticket) {
+            failed.get_or_insert(e);
+        }
+    }
+    failed.map_or(Ok(()), Err)
+}
+
+/// What [`Cache::prepare`] did for a write, to undo if the data does
+/// not come.
+struct Prepared {
+    /// Runs reserved by this step.
+    runs: Vec<Run>,
+    /// Pages this step created.
+    fresh: Vec<u32>,
+    /// Of them, the ones over data of the file that was not read,
+    /// because the write was to replace all of it: until it has, they
+    /// do not hold what the file does.
+    blind: Vec<u32>,
+}
+
+impl Cache {
+    fn load(&mut self, vol: &Volume, shared: &Shared) -> Result<(), Errno> {
+        if !self.known {
+            let inode = vol.fs.lock().getattr(shared.ino).map_err(errno)?;
+            self.size = inode.size;
+            self.on_disk = inode.size;
+            self.known = true;
+            shared.size.store(inode.size, Ordering::Release);
+        }
+        shared
+            .used
+            .store(CLOCK.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn mark(&mut self, shared: &Shared, index: u32) {
+        if let Some(page) = self.pages.get_mut(&index) {
+            if !page.dirty {
+                page.dirty = true;
+                self.dirty += 1;
+                DIRTY.fetch_add(1, Ordering::Relaxed);
+            }
+            shared.wants.store(true, Ordering::Release);
+        }
+    }
+
+    fn set_size(&mut self, shared: &Shared, size: u64) {
+        self.size = size;
+        shared.size.store(size, Ordering::Release);
+    }
+
+    /// Notes a change the inode has to learn of.
+    fn stamp(&mut self, shared: &Shared) {
+        self.meta = true;
+        shared.mtime.store(time::realtime_ns(), Ordering::Release);
+        shared.wants.store(true, Ordering::Release);
+    }
+
+    /// Lets go of every page from `keep` on, written or not, and of the
+    /// blocks reserved for them.
+    fn drop_from(&mut self, vol: &Volume, keep: u32) {
+        let gone = self.pages.split_off(&keep);
+        let dirty = gone.values().filter(|page| page.dirty).count();
+        self.dirty -= dirty;
+        DIRTY.fetch_sub(dirty, Ordering::Relaxed);
+        PAGES.fetch_sub(gone.len(), Ordering::Relaxed);
+        if self.runs.iter().any(|run| run.block + run.len > keep) {
+            vol.fs.lock().unplace_from(&mut self.runs, keep);
+        }
+    }
+
+    /// Frees up to `count` pages the disk has a copy of, lowest first,
+    /// outside `spare`. Returns how many.
+    fn evict(&mut self, spare: Range<u32>, count: usize) -> usize {
+        let victims: Vec<u32> = self
+            .pages
+            .iter()
+            .filter(|(index, page)| !page.dirty && !spare.contains(index))
+            .map(|(index, _)| *index)
+            .take(count)
+            .collect();
+        for index in &victims {
+            self.pages.remove(index);
+        }
+        PAGES.fetch_sub(victims.len(), Ordering::Relaxed);
+        EVICTED.fetch_add(victims.len(), Ordering::Relaxed);
+        victims.len()
+    }
+
+    /// Makes room for `count` new pages if memory is short.
+    fn make_room(&mut self, spare: Range<u32>, count: usize) {
+        if crowded() {
+            self.evict(spare, count + 64);
+            kick();
+        }
+    }
+
+    /// Brings page `index` from the disk, and up to `want` pages with it.
+    /// `None` if the file has no block there: the page reads as zeros.
+    fn fill(
+        &mut self,
+        vol: &Volume,
+        shared: &Shared,
+        index: u32,
+        want: u32,
+    ) -> Result<Option<PhysAddr>, Errno> {
+        // What is past the size on disk is not on disk.
+        let stored = self.on_disk.div_ceil(PAGE) as u32;
+        if index >= stored {
+            return Ok(None);
+        }
+        let mut count = want.clamp(1, READ_MAX).min(stored - index);
+        if let Some((next, _)) = self.pages.range(index + 1..index + count).next() {
+            count = next - index;
+        }
+        let runs = vol
+            .fs
+            .lock()
+            .locate(shared.ino, index, count)
+            .map_err(errno)?;
+        let Some(run) = runs.first().filter(|run| run.block == index) else {
+            return Ok(None);
+        };
+        self.make_room(index..index + run.len, run.len as usize);
+        let mut got: Vec<(u64, Frame)> = Vec::new();
+        for i in 0..run.len {
+            match Frame::alloc() {
+                Some(frame) => got.push((run.physical + u64::from(i), frame)),
+                None => break,
+            }
+        }
+        if got.is_empty() {
+            return Err(Errno::ENOMEM);
+        }
+        let list: Vec<(u64, PhysAddr)> = got.iter().map(|(at, f)| (*at, f.addr())).collect();
+        if let Err(e) = transfer(&vol.disk, false, &list) {
+            abandon(&vol.disk, got.into_iter().map(|(_, frame)| frame));
+            klog!("disk: reading inode {}: {e:?}", shared.ino);
+            return Err(Errno::EIO);
+        }
+        let first = list[0].1;
+        PAGES.fetch_add(got.len(), Ordering::Relaxed);
+        READ.fetch_add(got.len(), Ordering::Relaxed);
+        for (i, (at, frame)) in got.into_iter().enumerate() {
+            let page = index + i as u32;
+            self.clear_past_end(page, frame.addr());
+            self.pages.insert(
+                page,
+                Page {
+                    frame,
+                    at,
+                    dirty: false,
+                },
+            );
+        }
+        Ok(Some(first))
+    }
+
+    /// Zeros what a page read from disk holds past the end of the file
+    /// on disk: an earlier, longer life of the file may have left bytes
+    /// there, and the file must never show them.
+    fn clear_past_end(&self, page: u32, frame: PhysAddr) {
+        let start = u64::from(page) * PAGE;
+        if self.on_disk > start && self.on_disk < start + PAGE {
+            let used = (self.on_disk - start) as usize;
+            jk_hal::frame::zero_range(frame, used, PAGE_SIZE - used);
+        }
+    }
+
+    /// Before the file grows past `index`, the page it ended in: if the
+    /// file has a block there, the page is written back whole, so that
+    /// the disk holds zeros after the old end and not what was there.
+    fn settle_end(&mut self, vol: &Volume, shared: &Shared, index: u32) -> Result<(), Errno> {
+        if !self.pages.contains_key(&index) && self.fill(vol, shared, index, 1)?.is_none() {
+            return Ok(());
+        }
+        self.mark(shared, index);
+        Ok(())
+    }
+
+    /// Makes every page from `first` to `last` present and placed, for a
+    /// write of the bytes from `pos` to `end`. The pages it creates are
+    /// dirty at once: their blocks may be reserved, and a reserved block
+    /// without its page would be mapped with whatever the disk holds.
+    fn prepare(
+        &mut self,
+        vol: &Volume,
+        shared: &Shared,
+        first: u32,
+        last: u32,
+        pos: u64,
+        end: u64,
+    ) -> Result<Prepared, Errno> {
+        self.make_room(first..last + 1, (last - first + 1) as usize);
+        let mut placed: Vec<Run> = Vec::new();
+        let mut fresh: Vec<(u32, u64, Frame)> = Vec::new();
+        let mut reads: Vec<(u64, PhysAddr)> = Vec::new();
+        let mut blind: Vec<u32> = Vec::new();
+        let gathered = (|| {
+            let mut index = first;
+            while index <= last {
+                if self.pages.contains_key(&index) {
+                    index += 1;
+                    continue;
+                }
+                let mut count = 1;
+                while index + count <= last && !self.pages.contains_key(&(index + count)) {
+                    count += 1;
+                }
+                // Right after the page before, so the file stays in one
+                // piece on the disk.
+                let goal = index
+                    .checked_sub(1)
+                    .and_then(|before| self.pages.get(&before))
+                    .map(|page| page.at + 1)
+                    .or_else(|| fresh.last().map(|(_, at, _)| at + 1));
+                let runs = vol
+                    .fs
+                    .lock()
+                    .place(shared.ino, index, count, goal)
+                    .map_err(errno)?;
+                placed.extend(runs.iter().copied().filter(|run| run.new));
+                for run in runs {
+                    for i in 0..run.len {
+                        let page = run.block + i;
+                        let start = u64::from(page) * PAGE;
+                        let frame = Frame::alloc().ok_or(Errno::ENOMEM)?;
+                        // A page the write covers only in part keeps the
+                        // rest of what the file has there.
+                        let whole = pos <= start && end >= start + PAGE;
+                        if !run.new && start < self.on_disk {
+                            if whole {
+                                blind.push(page);
+                            } else {
+                                reads.push((run.physical + u64::from(i), frame.addr()));
+                            }
+                        }
+                        fresh.push((page, run.physical + u64::from(i), frame));
+                    }
+                }
+                index += count;
+            }
+            if !reads.is_empty() {
+                transfer(&vol.disk, false, &reads).map_err(|e| {
+                    klog!("disk: reading inode {}: {e:?}", shared.ino);
+                    Errno::EIO
+                })?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = gathered {
+            if !placed.is_empty() {
+                vol.fs.lock().unplace(&placed);
+            }
+            if !reads.is_empty() {
+                abandon(&vol.disk, fresh.into_iter().map(|(_, _, frame)| frame));
+            }
+            return Err(e);
+        }
+        PAGES.fetch_add(fresh.len(), Ordering::Relaxed);
+        let mut indices = Vec::with_capacity(fresh.len());
+        for (page, at, frame) in fresh {
+            self.clear_past_end(page, frame.addr());
+            self.pages.insert(
+                page,
+                Page {
+                    frame,
+                    at,
+                    dirty: false,
+                },
+            );
+            self.mark(shared, page);
+            indices.push(page);
+        }
+        Ok(Prepared {
+            runs: placed,
+            fresh: indices,
+            blind,
+        })
+    }
+
+    /// Writes one batch of dirty pages to the disk and records it in the
+    /// file. Returns whether there was anything to do.
+    fn write_back(&mut self, vol: &Volume, shared: &Shared) -> bool {
+        if self.dirty == 0 && !self.meta {
+            return false;
+        }
+        // The batch: the lowest dirty pages, up to where no reserved run
+        // is cut in two. A run becomes part of the file whole.
+        let mut limit = u32::MAX;
+        let dirty = self.pages.iter().filter(|(_, page)| page.dirty);
+        if let Some((index, _)) = dirty.clone().nth(BATCH) {
+            limit = *index;
+            for run in &self.runs {
+                if run.block < limit && run.block + run.len > limit {
+                    limit = run.block + run.len;
+                }
+            }
+        }
+        let batch: Vec<(u32, u64, PhysAddr)> = dirty
+            .take_while(|(index, _)| **index < limit)
+            .map(|(index, page)| (*index, page.at, page.frame.addr()))
+            .collect();
+        let more = batch.len() < self.dirty;
+        let mine: Vec<Run> = self
+            .runs
+            .iter()
+            .copied()
+            .filter(|run| run.block < limit)
+            .collect();
+        // Until every dirty page is on the disk the file may not grow
+        // past the ones that are.
+        let size = if more {
+            self.size.min(u64::from(limit) * PAGE)
+        } else {
+            self.size
+        };
+
+        let mtime = shared.mtime_hint().unwrap_or_else(time::realtime_ns);
+        let outcome = (|| {
+            if !batch.is_empty() {
+                // The last block of a file that was cut is written in
+                // place only once the cut is durable.
+                loop {
+                    match vol.fs.lock().settle_cut(shared.ino) {
+                        Err(FsError::Busy) => sched::yield_now(),
+                        settled => break settled.map_err(errno)?,
+                    }
+                }
+                // In order of device block: one request per stretch.
+                let mut list: Vec<(u64, PhysAddr)> =
+                    batch.iter().map(|(_, at, frame)| (*at, *frame)).collect();
+                list.sort_unstable_by_key(|(at, _)| *at);
+                transfer(&vol.disk, true, &list).map_err(|e| {
+                    klog!("disk: writing inode {}: {e:?}", shared.ino);
+                    Errno::EIO
+                })?;
+            }
+            vol.fs
+                .lock()
+                .written(shared.ino, &mine, size, mtime)
+                .map_err(errno)
+        })();
+
+        self.runs.retain(|run| run.block >= limit);
+        for (index, _, _) in &batch {
+            if let Some(page) = self.pages.get_mut(index) {
+                page.dirty = false;
+            }
+        }
+        self.dirty -= batch.len();
+        DIRTY.fetch_sub(batch.len(), Ordering::Relaxed);
+        if !more {
+            self.meta = false;
+        }
+        match outcome {
+            Ok(()) => {
+                self.on_disk = self.on_disk.max(size);
+                WRITTEN.fetch_add(batch.len(), Ordering::Relaxed);
+            }
+            Err(e) => {
+                // The data stays readable while it is in memory, as it
+                // would on Linux, and `fsync` says it is not on disk.
+                // Pages on blocks that were only reserved go: the blocks
+                // are someone else's from now on.
+                self.error = Some(e);
+                if vol.disk.is_broken() {
+                    for (index, _, _) in &batch {
+                        if let Some(page) = self.pages.get(index) {
+                            core::mem::forget(page.frame.clone());
+                        }
+                    }
+                }
+                let mut gone = 0;
+                for run in &mine {
+                    for index in run.block..run.block + run.len {
+                        gone += usize::from(self.pages.remove(&index).is_some());
+                    }
+                }
+                PAGES.fetch_sub(gone, Ordering::Relaxed);
+                vol.fs.lock().unplace(&mine);
+            }
+        }
+        true
+    }
+
+    fn flush(&mut self, vol: &Volume, shared: &Shared) {
+        while self.write_back(vol, shared) {}
+    }
+}
+
+/// Frames a failed transfer leaves: freed, unless the device was given
+/// up on and may still write to them.
+fn abandon(disk: &Disk, frames: impl Iterator<Item = Frame>) {
+    if disk.is_broken() {
+        frames.for_each(core::mem::forget);
+    }
+}
+
+/// Reads up to `len` bytes of the file from `offset`: `sink` is given a
+/// frame, an offset in it and a length for each piece, in order. Returns
+/// the bytes read, fewer than asked at the end of the file.
+pub fn read(
+    vol: &Volume,
+    shared: &Shared,
+    mut offset: u64,
+    mut len: usize,
+    mut sink: impl FnMut(PhysAddr, usize, usize) -> Result<(), Errno>,
+) -> Result<usize, Errno> {
+    let mut guard = shared.cache.lock();
+    let cache = &mut *guard;
+    cache.load(vol, shared)?;
+    let mut done = 0;
+    while len > 0 && offset < cache.size {
+        let index = (offset / PAGE) as u32;
+        let within = (offset % PAGE) as usize;
+        let n = len
+            .min(PAGE_SIZE - within)
+            .min((cache.size - offset).min(usize::MAX as u64) as usize);
+        let found = match cache.pages.get(&index) {
+            Some(page) => Ok(Some(page.frame.addr())),
+            None => {
+                let want = (within + len).div_ceil(PAGE_SIZE).min(READ_MAX as usize) as u32;
+                cache.fill(vol, shared, index, want.max(READ_AHEAD))
+            }
+        };
+        let moved = found.and_then(|frame| {
+            let frame = frame
+                .or_else(|| ZERO.get().map(Frame::addr))
+                .ok_or(Errno::ENOMEM)?;
+            sink(frame, within, n)
+        });
+        match moved {
+            Ok(()) => {}
+            // What was read before the error is the call's result.
+            Err(e) if done == 0 => return Err(e),
+            Err(_) => break,
+        }
+        offset += n as u64;
+        len -= n;
+        done += n;
+    }
+    Ok(done)
+}
+
+/// Reads into the application's memory.
+pub fn read_user(
+    vol: &Volume,
+    shared: &Shared,
+    io: &mut UserIo,
+    offset: u64,
+) -> Result<usize, Errno> {
+    let before = io.done();
+    let read = read(vol, shared, offset, io.remaining(), |frame, off, n| {
+        io.put_frame(frame, off, n).map(|_| ())
+    });
+    // A fault part of the way leaves what was copied before it.
+    match read {
+        Err(_) if io.done() > before => Ok(io.done() - before),
+        other => other,
+    }
+}
+
+/// Reads into kernel memory. Returns the bytes read.
+pub fn read_bytes(
+    vol: &Volume,
+    shared: &Shared,
+    offset: u64,
+    buf: &mut [u8],
+) -> Result<usize, Errno> {
+    let mut at = 0;
+    read(vol, shared, offset, buf.len(), |frame, off, n| {
+        jk_hal::frame::read(frame, off, &mut buf[at..at + n]);
+        at += n;
+        Ok(())
+    })
+}
+
+/// Writes from the application's memory at `offset`, or at the end of
+/// the file for `None`. Returns the bytes written and where they end.
+pub fn write(
+    vol: &Volume,
+    shared: &Shared,
+    io: &mut UserIo,
+    offset: Option<u64>,
+) -> Result<(usize, u64), Errno> {
+    let mut guard = shared.cache.lock();
+    let cache = &mut *guard;
+    cache.load(vol, shared)?;
+    // Appending means "at the end, whatever it is by now": the size is
+    // read under the lock the write is made under.
+    let start = offset.unwrap_or(cache.size);
+    let mut pos = start;
+    let mut failure = None;
+    while io.remaining() > 0 && failure.is_none() {
+        let within = (pos % PAGE) as usize;
+        let bytes = io.remaining().min(WRITE_STEP * PAGE_SIZE - within);
+        let Some(end) = pos.checked_add(bytes as u64).filter(|end| *end <= FILE_MAX) else {
+            failure = Some(Errno::EFBIG);
+            break;
+        };
+        let first = (pos / PAGE) as u32;
+        let last = ((end - 1) / PAGE) as u32;
+        let old = cache.size;
+        let prepared = (|| {
+            if pos > old && old % PAGE != 0 && ((old / PAGE) as u32) < first {
+                cache.settle_end(vol, shared, (old / PAGE) as u32)?;
+            }
+            match cache.prepare(vol, shared, first, last, pos, end) {
+                // Each reserved run holds a block back until it is
+                // written: writing this file's back may make the room.
+                Err(Errno::ENOSPC) if cache.dirty > 0 => {
+                    cache.flush(vol, shared);
+                    cache.prepare(vol, shared, first, last, pos, end)
+                }
+                other => other,
+            }
+        })();
+        let mut prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                failure = Some(e);
+                break;
+            }
+        };
+        let mut at = pos;
+        // Where the pages made for this write stop being wanted, if the
+        // data does not all come.
+        let mut cut = None;
+        while at < end {
+            let index = (at / PAGE) as u32;
+            let off = (at % PAGE) as usize;
+            let n = (PAGE_SIZE - off).min((end - at) as usize);
+            let Some(frame) = cache.pages.get(&index).map(|page| page.frame.addr()) else {
+                failure = Some(Errno::EIO);
+                break;
+            };
+            cache.mark(shared, index);
+            let before = io.done();
+            if let Err(e) = io.take_frame(frame, off, n) {
+                failure = Some(e);
+                // The bytes that did arrive count if the page holds the
+                // file's data around them. A page that was to be
+                // replaced whole does not: it goes, and they with it.
+                let arrived = (io.done() - before) as u64;
+                if prepared.blind.contains(&index)
+                    || (arrived == 0 && prepared.fresh.contains(&index))
+                {
+                    cut = Some(index);
+                } else {
+                    at += arrived;
+                    // Part of a piece may have been copied before the
+                    // fault: past the end of the file that must not
+                    // stay, because what follows the end is zeros.
+                    let keep = at.max(cache.size);
+                    let start = u64::from(index) * PAGE;
+                    if keep < start + PAGE {
+                        let used = keep.saturating_sub(start) as usize;
+                        jk_hal::frame::zero_range(frame, used, PAGE_SIZE - used);
+                    }
+                }
+                break;
+            }
+            at += n as u64;
+        }
+        if failure.is_some() {
+            // Pages made for bytes that never came: they hold zeros, or
+            // less than the file has there, and must not be written.
+            let cut = cut.unwrap_or(at.div_ceil(PAGE) as u32);
+            let mut gone = 0;
+            let mut dirty = 0;
+            for index in prepared.fresh.iter().filter(|index| **index >= cut) {
+                if let Some(page) = cache.pages.remove(index) {
+                    gone += 1;
+                    dirty += usize::from(page.dirty);
+                }
+            }
+            cache.dirty -= dirty;
+            DIRTY.fetch_sub(dirty, Ordering::Relaxed);
+            PAGES.fetch_sub(gone, Ordering::Relaxed);
+            if prepared.runs.iter().any(|run| run.block + run.len > cut) {
+                vol.fs.lock().unplace_from(&mut prepared.runs, cut);
+            }
+        }
+        cache.runs.append(&mut prepared.runs);
+        if at > pos {
+            pos = at;
+            if pos > cache.size {
+                cache.set_size(shared, pos);
+            }
+            cache.stamp(shared);
+        }
+    }
+    drop(guard);
+    throttle(vol, shared);
+    match failure {
+        Some(e) if pos == start => Err(e),
+        _ => Ok(((pos - start) as usize, pos)),
+    }
+}
+
+/// Sets the size of the file.
+pub fn truncate(vol: &Volume, shared: &Shared, size: u64) -> Result<(), Errno> {
+    if size > FILE_MAX {
+        return Err(Errno::EFBIG);
+    }
+    let mut guard = shared.cache.lock();
+    let cache = &mut *guard;
+    cache.load(vol, shared)?;
+    let old = cache.size;
+    if size < old {
+        cache.drop_from(vol, size.div_ceil(PAGE) as u32);
+        // What stays of the last page is followed by zeros.
+        let used = (size % PAGE) as usize;
+        if used != 0 {
+            if let Some(page) = cache.pages.get(&((size / PAGE) as u32)) {
+                jk_hal::frame::zero_range(page.frame.addr(), used, PAGE_SIZE - used);
+            }
+        }
+        cache.set_size(shared, size);
+        if size < cache.on_disk {
+            vol.fs
+                .lock()
+                .truncate(shared.ino, size, time::realtime_ns())
+                .map_err(errno)?;
+            cache.on_disk = size;
+        }
+    } else if size > old {
+        if old % PAGE != 0 {
+            cache.settle_end(vol, shared, (old / PAGE) as u32)?;
+        }
+        cache.set_size(shared, size);
+    }
+    cache.stamp(shared);
+    Ok(())
+}
+
+/// The size of the file as applications see it.
+pub fn size(vol: &Volume, shared: &Shared) -> Result<u64, Errno> {
+    let mut cache = shared.cache.lock();
+    cache.load(vol, shared)?;
+    Ok(cache.size)
+}
+
+/// Writes the file's dirty pages to the disk and records them in the
+/// file. What makes them durable is the commit the caller asks for next.
+/// Fails if any write of this file was lost since the last call.
+pub fn flush(vol: &Volume, shared: &Shared) -> Result<(), Errno> {
+    let mut cache = shared.cache.lock();
+    cache.flush(vol, shared);
+    ROOM.wake_all();
+    cache.error.take().map_or(Ok(()), Err)
+}
+
+/// Forgets everything of a file that is being removed.
+pub fn discard(vol: &Volume, shared: &Shared) {
+    let mut cache = shared.cache.lock();
+    cache.drop_from(vol, 0);
+    cache.meta = false;
+    ROOM.wake_all();
+}
+
+/// Writes back the files of the volume that have something to write.
+/// With `every`, none is passed over: not even one that another thread
+/// is writing back right now, which the flag alone would not show.
+pub fn flush_all(vol: &Volume, every: bool) {
+    for shared in vol.files() {
+        if shared.wants.swap(false, Ordering::AcqRel) || every {
+            // A batch at a time: whoever writes to the file gets in
+            // between two of them.
+            while shared.cache.lock().write_back(vol, &shared) {
+                ROOM.wake_all();
+            }
+        }
+    }
+    ROOM.wake_all();
+}
+
+/// After a write: holds the writer back while the disk cannot keep up,
+/// so that dirty pages do not take all the memory.
+fn throttle(vol: &Volume, shared: &Shared) {
+    let limit = dirty_limit();
+    let dirty = DIRTY.load(Ordering::Relaxed);
+    if dirty > limit / 2 {
+        kick();
+    }
+    if dirty > limit {
+        if FLUSHER.load(Ordering::Acquire) {
+            ROOM.wait_until(|| {
+                DIRTY.load(Ordering::Relaxed) <= limit || !FLUSHER.load(Ordering::Acquire)
+            });
+        } else {
+            shared.cache.lock().flush(vol, shared);
+        }
+    }
+}
+
+/// Gives memory back while the cache is crowded: pages the disk has a
+/// copy of, from the files used longest ago. A file somebody is working
+/// on is skipped.
+fn trim(vol: &Volume) {
+    if !crowded() {
+        return;
+    }
+    let mut files = vol.files();
+    files.sort_unstable_by_key(|shared| shared.used.load(Ordering::Relaxed));
+    for shared in files {
+        if !crowded() {
+            return;
+        }
+        if let Some(mut cache) = shared.cache.try_lock() {
+            let (total, _) = frames::usage();
+            cache.evict(0..0, total / 16);
+        }
+    }
+}
+
+/// Drops what the volume remembers of files nobody uses and nothing is
+/// cached of.
+fn tidy(vol: &Volume) {
+    for shared in vol.files() {
+        if let Some(cache) = shared.cache.try_lock() {
+            if cache.pages.is_empty() && cache.dirty == 0 && !cache.meta && cache.error.is_none() {
+                vol.forget(&shared, false);
+            }
+        }
+    }
+}
+
+/// Starts the thread that writes dirty pages back, commits what nobody
+/// synced, and keeps the cache within its share of memory.
+pub fn start(vol: &'static Arc<Volume>, read_only: bool) {
+    ZERO.call_once(|| Frame::alloc().expect("no memory for the page of zeros"));
+    let started = sched::spawn(
+        sched::Spawn {
+            name: "flusher",
+            process: None,
+            tls: None,
+            inherit: false,
+        },
+        move || flusher(vol, read_only),
+    );
+    if started.is_some() {
+        FLUSHER.store(true, Ordering::Release);
+    } else {
+        klog!("no memory for the flusher thread: writes go to the disk as they are made");
+    }
+}
+
+fn flusher(vol: &Arc<Volume>, read_only: bool) {
+    let mut committed = jk_hal::time::now_ns();
+    loop {
+        let now = jk_hal::time::now_ns();
+        WORK.wait(Some(now + TICK_NS), false, || {
+            KICKED.swap(false, Ordering::AcqRel)
+        });
+        let now = jk_hal::time::now_ns();
+        let due = now >= committed + COMMIT_INTERVAL_NS;
+        if !read_only && (due || DIRTY.load(Ordering::Relaxed) > dirty_limit() / 2) {
+            flush_all(vol, false);
+        }
+        vol.reap();
+        trim(vol);
+        if due {
+            committed = now;
+            tidy(vol);
+            if read_only {
+                continue;
+            }
+            let mut fs = vol.fs.lock();
+            if fs.dirty() {
+                if let Err(e) = fs.commit_at(time::realtime_ns()) {
+                    klog!("file system: commit failed: {e:?}; nothing more is written");
+                    drop(fs);
+                    FLUSHER.store(false, Ordering::Release);
+                    ROOM.wake_all();
+                    return;
+                }
+            }
+        }
+    }
+}

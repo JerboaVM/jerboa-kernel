@@ -420,6 +420,42 @@ const TESTS: &[Test] = &[
         reject: &["FAIL"],
         expect: &["files: ok"],
     },
+    // The page cache: files changed at random against a copy of what
+    // they must hold, and a file larger than the cache may keep. The host
+    // then reads every file the guest left and compares hashes.
+    Test {
+        name: "disk-churn",
+        program: "churn",
+        append: "",
+        args: &["/work", "160"],
+        smp: 4,
+        disk_mib: 0,
+        root: true,
+        exit: 0,
+        reject: &["FAIL"],
+        expect: &[
+            "ok: six files hold what six thousand operations left",
+            "ok: a write from a buffer that ends early is short",
+            "ok: and leaves the file as it was",
+            "ok: and reads back as written, start to end",
+            "ok: and in pieces from anywhere",
+            "ok: and the rest of those pages is still the file's",
+            "churn: ok",
+            "page cache: ",
+        ],
+    },
+    Test {
+        name: "disk-churn-one-cpu",
+        program: "churn",
+        append: "",
+        args: &["/work", "48"],
+        smp: 1,
+        disk_mib: 0,
+        root: true,
+        exit: 0,
+        reject: &["FAIL"],
+        expect: &["churn: ok"],
+    },
     Test {
         name: "disk-no-such-program",
         program: "",
@@ -517,7 +553,7 @@ fn root_image(image: &Path, name: &str, program: &Path) -> Result<(), String> {
 
 /// Checks an image a guest has used: every structure consistent, and, for
 /// the `files` program, the file it leaves behind intact.
-fn check_image(image: &Path, files: bool) -> Result<(), String> {
+fn check_image(image: &Path, program: &str) -> Result<(), String> {
     let mut fs = burrow::open(image)?;
     fs.check().map_err(|e| format!("the check fails: {e:?}"))?;
     let (used, _) = fs.journal_usage();
@@ -526,7 +562,39 @@ fn check_image(image: &Path, files: bool) -> Result<(), String> {
             "{used} journal blocks were left to replay after an orderly shutdown"
         ));
     }
-    if files {
+    if program == "churn" {
+        // The guest synced nothing at the end: what it wrote reached the
+        // disk because the shutdown was orderly.
+        let mut manifest = Vec::new();
+        burrow::cat(&mut fs, "/work/manifest", &mut manifest)?;
+        let manifest = String::from_utf8(manifest).map_err(|e| format!("the manifest: {e}"))?;
+        let mut files = 0;
+        for line in manifest.lines() {
+            let mut fields = line.split(' ');
+            let (Some(name), Some(size), Some(hash)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                return Err(format!("the manifest has the line {line:?}"));
+            };
+            let mut left = Vec::new();
+            burrow::cat(&mut fs, &format!("/work/{name}"), &mut left)?;
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for b in &left {
+                h = (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            if size.parse() != Ok(left.len()) || format!("{h:016x}") != hash {
+                return Err(format!(
+                    "/work/{name} has {} bytes with hash {h:016x}; the guest wrote {size} with {hash}",
+                    left.len()
+                ));
+            }
+            files += 1;
+        }
+        if files != 7 {
+            return Err(format!("the manifest lists {files} files, not 7"));
+        }
+    }
+    if program == "files" {
         let mut left = Vec::new();
         burrow::cat(&mut fs, "/work/persist.txt", &mut left)?;
         if left != "written by the guest\n".repeat(1000).as_bytes() {
@@ -629,9 +697,7 @@ pub fn run(o: &Options) -> Result<u8, String> {
             let out = vm.boot(Some(timeout), |_| {});
             // What the guest left on its root disk, seen from the host.
             let left = match (&out, t.root) {
-                (Ok(out), true) if !out.timed_out => {
-                    check_image(&disks[0], t.program == "files").err()
-                }
+                (Ok(out), true) if !out.timed_out => check_image(&disks[0], t.program).err(),
                 _ => None,
             };
             for disk in &disks {

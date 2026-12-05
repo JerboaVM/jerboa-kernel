@@ -35,6 +35,15 @@ impl<T> Mutex<T> {
         });
         MutexGuard { mutex: self, value }
     }
+
+    /// Takes the lock if nobody holds it.
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
+        let value = self.slot.lock().take()?;
+        Some(MutexGuard {
+            mutex: self,
+            value: Some(value),
+        })
+    }
 }
 
 /// Holds a [`Mutex`]; gives it back when dropped.

@@ -6,7 +6,6 @@ use jk_hal::addr::{PAGE_SIZE, USER_END};
 use super::{Caller, SysResult};
 use jk_core::abi::stat::S_IFREG;
 
-use crate::fs::disk;
 use crate::mm::{Backing, Perm, Place};
 use crate::uaccess;
 
@@ -71,12 +70,7 @@ pub fn mmap(c: &Caller, a: [usize; 6]) -> SysResult {
         let mut done = 0;
         while done < len {
             let want = (len - done).min(buf.len());
-            let n = node
-                .vol
-                .lock()
-                .fs
-                .read(node.ino, (a[5] + done) as u64, &mut buf[..want])
-                .map_err(disk::errno)?;
+            let n = node.read((a[5] + done) as u64, &mut buf[..want])?;
             if n == 0 {
                 // Past the end of the file the pages stay zero.
                 break;

@@ -139,18 +139,18 @@ pub fn open(c: &Caller, dirfd: usize, path: usize, flags: usize, mode: usize) ->
             S_IFDIR if writes || creating => return Err(Errno::EISDIR),
             S_IFDIR => {}
             _ if flags & fs::O_DIRECTORY != 0 => return Err(Errno::ENOTDIR),
-            S_IFREG => {
-                if flags & O_TRUNC != 0 && found.entry.is_some() {
-                    vol.fs.truncate(ino, 0, now).map_err(errno)?;
-                }
-            }
+            S_IFREG => {}
             // The link itself was asked for, and a link cannot be opened.
             S_IFLNK => return Err(Errno::ELOOP),
             // FIFOs, sockets and device nodes on disk are names only.
             _ => return Err(Errno::ENXIO),
         }
-        Ok(vol.node(ino, kind))
+        Ok((vol.node(ino, kind), found.entry.is_some()))
     })?;
+    let (node, existed) = node;
+    if flags & O_TRUNC != 0 && existed && node.kind == S_IFREG {
+        node.truncate(0)?;
+    }
     let file: Arc<dyn File> = Arc::new(DiskFile { node });
     c.process
         .files
@@ -469,9 +469,7 @@ fn set_attr(
     }
     with_path(c, dirfd, &path, follow, |vol, found| {
         let (ino, _) = found.entry.ok_or(Errno::ENOENT)?;
-        vol.fs
-            .setattr(ino, attr, time::realtime_ns())
-            .map_err(errno)?;
+        vol.set_attr(ino, attr)?;
         Ok(0)
     })
 }
@@ -549,17 +547,14 @@ pub fn truncate(c: &Caller, path: usize, len: usize) -> SysResult {
         return Err(Errno::EINVAL);
     }
     let path = read_path(path)?;
-    with_path(c, AT_FDCWD, &path, true, |vol, found| match found.entry {
-        Some((ino, S_IFREG)) => {
-            vol.fs
-                .truncate(ino, len as u64, time::realtime_ns())
-                .map_err(errno)?;
-            Ok(0)
-        }
+    let node = with_path(c, AT_FDCWD, &path, true, |vol, found| match found.entry {
+        Some((ino, S_IFREG)) => Ok(vol.node(ino, S_IFREG)),
         Some((_, S_IFDIR)) => Err(Errno::EISDIR),
         Some(_) => Err(Errno::EINVAL),
         None => Err(Errno::ENOENT),
-    })
+    })?;
+    node.truncate(len as u64)?;
+    Ok(0)
 }
 
 fn disk_file(file: &OpenFile) -> Result<&DiskFile, Errno> {

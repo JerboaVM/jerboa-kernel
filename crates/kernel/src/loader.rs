@@ -41,13 +41,15 @@ impl Image {
         if kind != S_IFREG {
             return Err(Errno::EACCES);
         }
-        let inode = vol.fs.getattr(ino).map_err(disk::errno)?;
-        if inode.mode & 0o111 == 0 {
+        // The size as the cache has it: the file may have just been
+        // written.
+        let stat = vol.stat(ino)?;
+        if stat.mode & 0o111 == 0 {
             return Err(Errno::EACCES);
         }
         Ok(Image::File {
             node: vol.node(ino, kind),
-            len: inode.size as usize,
+            len: stat.size as usize,
         })
     }
 
@@ -69,13 +71,12 @@ impl Image {
                 jk_hal::frame::read_phys(PhysAddr(addr.0 + off as u64), buf)
             }
             Image::File { node, .. } => {
-                let mut vol = node.vol.lock();
                 let mut done = 0;
                 while done < buf.len() {
-                    match vol.fs.read(node.ino, (off + done) as u64, &mut buf[done..]) {
+                    match node.read((off + done) as u64, &mut buf[done..]) {
                         Ok(n) if n > 0 => done += n,
                         Ok(_) => return Err(LoadError::Elf(ElfError::Truncated)),
-                        Err(e) => return Err(LoadError::Map(disk::errno(e))),
+                        Err(e) => return Err(LoadError::Map(e)),
                     }
                 }
             }

@@ -1156,6 +1156,55 @@ fn a_write_the_cache_accepted_fits_when_it_is_written_back() {
 }
 
 #[test]
+fn placed_blocks_cut_before_they_are_written_go_back() {
+    let dev = mem(256);
+    let mut fs = new_fs(&dev);
+    let file = fs
+        .create(ROOT_INODE, b"f", S_IFREG | 0o644, 0, 0, 0, 1)
+        .unwrap();
+    fs.write(file, 0, &[1; 2 * BLOCK], 2).unwrap();
+    let free = fs.stats().free_blocks;
+    // Blocks 0 and 1 are the file's; 2 to 9 are reserved now.
+    let mut runs = fs.place(file, 0, 10, None).unwrap();
+    assert_eq!(runs.iter().map(|r| r.len).sum::<u32>(), 10);
+    assert!(!runs[0].new && runs[0].len == 2 && runs[1].new);
+    assert_eq!(fs.stats().free_blocks, free - 8);
+    assert_eq!(fs.locate(file, 0, 10).unwrap(), vec![runs[0]]);
+    // Cut at block 5: three reserved blocks stay.
+    fs.unplace_from(&mut runs, 5);
+    assert_eq!(runs.iter().map(|r| r.len).sum::<u32>(), 5);
+    assert_eq!(fs.stats().free_blocks, free - 3);
+    let page = vec![7u8; BLOCK];
+    for run in runs.iter().filter(|r| r.new) {
+        for i in 0..u64::from(run.len) {
+            dev.write((run.physical + i) * BLOCK_SECTORS, &page)
+                .unwrap();
+        }
+    }
+    fs.written(file, &runs, 5 * BLOCK as u64, 3).unwrap();
+    let located = fs.locate(file, 0, 100).unwrap();
+    assert_eq!(located.iter().map(|r| r.len).sum::<u32>(), 5);
+    // A hole in the middle is skipped, not the end of the answer.
+    fs.write(file, 8 * BLOCK as u64, &[2; BLOCK], 4).unwrap();
+    let located = fs.locate(file, 0, 100).unwrap();
+    assert_eq!(located.last().map(|r| (r.block, r.len)), Some((8, 1)));
+    // Cut at the start of everything reserved: all of it goes back, and
+    // what the runs held back with it.
+    let before = fs.stats().free_blocks;
+    let mut runs = fs.place(file, 5, 3, None).unwrap();
+    fs.unplace_from(&mut runs, 0);
+    assert!(runs.is_empty());
+    assert_eq!(fs.stats().free_blocks, before);
+    let mut content = vec![0u8; 9 * BLOCK];
+    assert_eq!(fs.read(file, 0, &mut content).unwrap(), 9 * BLOCK);
+    assert!(content[..2 * BLOCK].iter().all(|b| *b == 1));
+    assert!(content[2 * BLOCK..5 * BLOCK].iter().all(|b| *b == 7));
+    assert!(content[5 * BLOCK..8 * BLOCK].iter().all(|b| *b == 0));
+    fs.sync().unwrap();
+    fs.check().unwrap();
+}
+
+#[test]
 fn a_crash_with_files_removed_but_not_released_leaves_a_commit() {
     // Nothing calls `release`: every removed file is still "open" when
     // the machine dies, and the next mount must free it.

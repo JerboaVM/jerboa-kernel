@@ -19,6 +19,7 @@ use crate::sched::wait::{WaitQueue, Wake};
 use crate::sync::Mutex;
 use crate::uaccess::UserIo;
 
+pub mod cache;
 pub mod devices;
 pub mod disk;
 pub mod epoll;

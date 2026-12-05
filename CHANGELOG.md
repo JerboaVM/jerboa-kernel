@@ -122,23 +122,45 @@ yet: what follows is the part that exists.
 - Boot from disk: without a program in memory, the kernel runs the file
   named by the first argument. Changes are committed every five seconds
   and when the VM stops in an orderly way.
+- The page cache (`fs/cache.rs`): reads come from memory and go to the
+  disk only for missing pages, 32 at a time; writes change pages and
+  return, and a flusher thread writes them back, up to 256 pages per
+  request and straight from the frames. Blocks are reserved when the
+  application writes, so a full disk is an error of `write`. Writers wait
+  when more than an eighth of memory is dirty; the cache keeps at most
+  half of memory and gives it back when little is free. A file's pages
+  outlive its last descriptor. `fsync` writes the file's pages and
+  commits; a write lost to a disk error is reported by the next `fsync`
+  of that file. The protocol a crash can interrupt (`Fs::place`,
+  `Fs::written`) is in `jk-core` and runs on the crash bench.
+- A read or write whose buffer ends part of the way transfers what fits
+  and returns the count, as on Linux, instead of failing with `EFAULT`.
 - `burrow`, a host tool (`tools/burrow`) that makes an image from a
   directory, checks one and reads one, with the kernel's own file system
   code. With a fixed UUID and time the image is a function of its inputs.
 - The test driver starts VMs on Spark as well as on QEMU (`--vmm`), and
   attaches disks (`--disk`).
 
-Verified on an Apple Silicon Mac: `cargo test -p jk-core` (85 passed) and
+Verified on an Apple Silicon Mac: `cargo test -p jk-core` (89 passed) and
 `cargo test -p burrow` (5 passed); the randomized crash tests with 700 seeds
 (`BURROW_SOAK=700 cargo test -p jk-core burrow`, 29 passed in 388 s; soaks
 of 150 and 400 seeds each found a bug that the default run did not, both
 fixed and described in `burrow/tests.rs`); `cargo xtask test` and `cargo
-xtask test --release` (53 passed, 3 skipped: glibc on x86_64), where the
+xtask test --release` (57 passed, 3 skipped: glibc on x86_64), where the
 tests with a disk run on QEMU for x86_64 (TCG) and on Spark for ARM64
 (HVF); and the whole ARM64 suite on Spark, `cargo xtask test --arch aarch64
---vmm spark` (28 passed), which B2 had left unverified. The tests that boot
-from a disk end with the host checking the image: every structure
-consistent, an empty journal, and the file the guest left intact.
+--vmm spark` (30 passed, also with `--release`), which B2 had left
+unverified. The tests that boot from a disk end with the host checking the
+image: every structure consistent, an empty journal, and the files the
+guest left intact. The cached write path was run on the crash bench with
+300 seeds (`BURROW_SOAK=300 cargo test -p jk-core cache`, 294 s), and
+removing the step that makes a pending truncation durable before its
+block is rewritten makes seed 2 fail. `disk-churn` applies six thousand
+random writes, reads, truncations, renames and removals to six files
+against a copy of what they must hold, then writes and reads back a
+160 MiB file in a VM of 256 MiB (24 thousand pages given back and 14
+thousand read again in one run), and syncs nothing at the end: the host
+then compares the hash of every file.
 
 Not verified: devices on ARM64 under QEMU, which cannot work there (its
 `virt` machine has no message-signalled interrupts under HVF), x86_64 on
@@ -146,9 +168,15 @@ Spark and with hardware virtualization, and a device that returns errors
 or breaks the queue's rules against the real driver (the queue's part is
 tested on the host).
 
-Not done: the page cache (every read and write goes to the disk, and a
-shared mapping of a file that can be written is refused), demand paging of
+Known limits of the page cache: a file's cache is locked while one batch
+of its pages (2 MiB) is written back, so a writer of that file waits for
+it; and memory the cache holds is given back by the cache's own threads,
+not by an allocation that fails, so a program that asks for more than
+half of memory faster than the flusher runs can be refused it.
+
+Not done: mapping files from the cache (a mapping is still a copy made at
+`mmap`, and a shared one that can be written is refused), demand paging of
 a program from disk, the control channel, fuzz targets for the formats, a
 test that cuts the power under the real kernel, and every measurement
-against the C kernel. Until the page cache exists the write benchmarks of
-the exit criterion are not worth running.
+against the C kernel: the write benchmarks of the exit criterion have not
+been run.

@@ -5,7 +5,7 @@
 //! a routine the trap handler knows, so a fault that cannot be resolved makes
 //! the copy fail instead of crashing the kernel.
 
-use crate::addr::USER_END;
+use crate::addr::{PAGE_SIZE, PhysAddr, USER_END};
 use crate::arch;
 
 /// The user address range was not accessible.
@@ -70,5 +70,37 @@ pub fn copy_out(dst: usize, src: &[u8]) -> Result<(), BadAddress> {
     check(dst, src.len())?;
     // SAFETY: as in `copy_in`, in the other direction.
     let failed = unsafe { arch::copy_user(dst as *mut u8, src.as_ptr(), src.len()) };
+    if failed == 0 { Ok(()) } else { Err(BadAddress) }
+}
+
+fn check_frame(pa: PhysAddr, off: usize, len: usize) {
+    assert!(
+        pa.0 as usize % PAGE_SIZE == 0 && off <= PAGE_SIZE && len <= PAGE_SIZE - off,
+        "frame access out of bounds"
+    );
+}
+
+/// Copies `len` bytes from user address `src` into the frame at `pa`,
+/// from byte `off` of it: a write to a file, straight into the page
+/// cache. The frame is one the caller owns or shares (the contract of
+/// [`crate::frame`]).
+pub fn copy_in_frame(pa: PhysAddr, off: usize, src: usize, len: usize) -> Result<(), BadAddress> {
+    check_frame(pa, off, len);
+    check(src, len)?;
+    // SAFETY: the destination is inside one frame of the direct map that
+    // the caller holds; the user range is below `USER_END` and faults in
+    // it are turned into a non-zero result. Nothing borrows the frame as
+    // a Rust reference, so a concurrent reader sees bytes, old or new.
+    let failed = unsafe { arch::copy_user(pa.as_ptr::<u8>().add(off), src as *const u8, len) };
+    if failed == 0 { Ok(()) } else { Err(BadAddress) }
+}
+
+/// Copies `len` bytes from byte `off` of the frame at `pa` to user
+/// address `dst`: a read of a file, straight from the page cache.
+pub fn copy_out_frame(dst: usize, pa: PhysAddr, off: usize, len: usize) -> Result<(), BadAddress> {
+    check_frame(pa, off, len);
+    check(dst, len)?;
+    // SAFETY: as in `copy_in_frame`, in the other direction.
+    let failed = unsafe { arch::copy_user(dst as *mut u8, pa.as_ptr::<u8>().add(off), len) };
     if failed == 0 { Ok(()) } else { Err(BadAddress) }
 }

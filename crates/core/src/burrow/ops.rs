@@ -1032,6 +1032,60 @@ impl Fs {
         Ok(runs)
     }
 
+    /// The blocks file `ino` has among the `count` from logical block
+    /// `block`, in order; what is missing between them is holes. Reads
+    /// only: this is how a cache finds what to read.
+    pub fn locate(&mut self, ino: u32, block: u32, count: u32) -> Result<Vec<Run>, FsError> {
+        let inode = self.iget(ino)?;
+        if inode.kind() != S_IFREG {
+            return Err(FsError::Invalid);
+        }
+        let root = self.extent_root(&inode)?;
+        let mut runs = Vec::new();
+        let end = u64::from(block) + u64::from(count);
+        let mut at = u64::from(block);
+        while at < end {
+            match self.tree_lookup(&root, ino, at as u32)? {
+                Mapping::Mapped { physical, len } => {
+                    let len = u64::from(len).min(end - at) as u32;
+                    runs.push(Run {
+                        block: at as u32,
+                        physical,
+                        len,
+                        new: false,
+                    });
+                    at += u64::from(len);
+                }
+                Mapping::Hole { until: Some(until) } if u64::from(until) > at => {
+                    at = u64::from(until);
+                }
+                Mapping::Hole { .. } => break,
+            }
+        }
+        Ok(runs)
+    }
+
+    /// Gives back what `runs` reserved from logical block `block` on,
+    /// when a file is cut before its data was written: the runs past the
+    /// cut leave the list and one that straddles it is shortened.
+    pub fn unplace_from(&mut self, runs: &mut Vec<Run>, block: u32) {
+        let mut kept = Vec::with_capacity(runs.len());
+        for mut run in runs.drain(..) {
+            if !run.new || run.block + run.len <= block {
+                kept.push(run);
+            } else if run.block >= block {
+                self.unplace(&[run]);
+            } else {
+                // The shortened run still holds its block back.
+                let keep = block - run.block;
+                self.unreserve(run.physical + u64::from(keep), u64::from(run.len - keep));
+                run.len = keep;
+                kept.push(run);
+            }
+        }
+        *runs = kept;
+    }
+
     /// Gives back the reserved blocks of `runs` that were not passed to
     /// [`Fs::written`].
     pub fn unplace(&mut self, runs: &[Run]) {

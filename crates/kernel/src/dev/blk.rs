@@ -44,12 +44,17 @@ const SLOT: usize = 64;
 const SLOT_RANGE: usize = 16;
 const SLOT_STATUS: usize = 32;
 
+/// Most pieces of memory one request carries.
+pub const PIECES_MAX: usize = 32;
 /// The largest piece of a request made through a copy: 2^5 pages.
 const BOUNCE_ORDER: usize = 5;
 /// What travels between the header and the status of a request.
 #[derive(Clone, Copy)]
-enum Payload {
+enum Payload<'a> {
     None,
+    /// Pieces of memory, each a physical address and a length, that the
+    /// device reads or writes one after the other.
+    Pieces(&'a [(u64, u32)]),
     /// `len` bytes at a physical address: read or written by the device.
     Data {
         addr: u64,
@@ -89,6 +94,8 @@ pub struct Disk {
     flush: bool,
     /// Sectors one discard may cover; 0 without discard.
     discard_max: u32,
+    /// Pieces of memory a request may carry here: what the queue holds.
+    pieces: usize,
     slot: u8,
 }
 
@@ -131,6 +138,7 @@ impl Disk {
             read_only: features & F_RO != 0,
             flush: features & F_FLUSH != 0,
             discard_max,
+            pieces: PIECES_MAX.min(size.saturating_sub(2)).max(1),
             slot: dev.slot(),
         });
         let handler = disk.clone();
@@ -208,17 +216,20 @@ impl Disk {
     /// memory of a [`Payload::Data`] is the device's until [`Disk::wait`]
     /// returns for the ticket.
     fn submit(&self, kind: u32, sector: u64, payload: Payload) -> Result<Ticket, IoError> {
-        let wanted = if matches!(payload, Payload::None) {
-            2
-        } else {
-            3
+        let wanted = match payload {
+            Payload::None => 2,
+            Payload::Pieces(pieces) if pieces.is_empty() || pieces.len() > self.pieces => {
+                return Err(IoError::OutOfRange);
+            }
+            Payload::Pieces(pieces) => 2 + pieces.len(),
+            _ => 3,
         };
         loop {
             let mut state = self.state.lock();
             if state.broken {
                 return Err(IoError::Device);
             }
-            if state.vq.queue.free() >= wanted && !state.free.is_empty() {
+            if usize::from(state.vq.queue.free()) >= wanted && !state.free.is_empty() {
                 let slot = state.free.pop().unwrap_or_default();
                 let at = slot as usize * SLOT;
                 let base = self.slots.phys().0 + at as u64;
@@ -236,29 +247,43 @@ impl Disk {
                     len: 1,
                     write: true,
                 };
-                let middle = match payload {
-                    Payload::None => None,
+                let mut segs = [header; PIECES_MAX + 2];
+                let mut count = 1;
+                match payload {
+                    Payload::None => {}
                     // The device writes the data of a read.
-                    Payload::Data { addr, len } => Some(Seg {
-                        addr,
-                        len,
-                        write: kind == T_IN,
-                    }),
+                    Payload::Data { addr, len } => {
+                        segs[count] = Seg {
+                            addr,
+                            len,
+                            write: kind == T_IN,
+                        };
+                        count += 1;
+                    }
+                    Payload::Pieces(pieces) => {
+                        for &(addr, len) in pieces {
+                            segs[count] = Seg {
+                                addr,
+                                len,
+                                write: kind == T_IN,
+                            };
+                            count += 1;
+                        }
+                    }
                     Payload::Range { sector, sectors } => {
                         self.slots.write_u64(at + SLOT_RANGE, sector);
                         self.slots.write_u32(at + SLOT_RANGE + 8, sectors);
                         self.slots.write_u32(at + SLOT_RANGE + 12, 0);
-                        Some(Seg {
+                        segs[count] = Seg {
                             addr: base + SLOT_RANGE as u64,
                             len: 16,
                             write: false,
-                        })
+                        };
+                        count += 1;
                     }
-                };
-                let added = match middle {
-                    Some(middle) => state.vq.queue.add(&[header, middle, status]),
-                    None => state.vq.queue.add(&[header, status]),
-                };
+                }
+                segs[count] = status;
+                let added = state.vq.queue.add(&segs[..=count]);
                 let Ok(head) = added else {
                     // Room was checked: the request itself is unusable.
                     state.free.push(slot);
@@ -276,7 +301,8 @@ impl Disk {
             drop(state);
             self.room.wait_until(|| {
                 let state = self.state.lock();
-                state.broken || (state.vq.queue.free() >= wanted && !state.free.is_empty())
+                state.broken
+                    || (usize::from(state.vq.queue.free()) >= wanted && !state.free.is_empty())
             });
         }
     }
@@ -303,6 +329,51 @@ impl Disk {
             Some(S_UNSUPPORTED) => Err(IoError::Unsupported),
             _ => Err(IoError::Device),
         }
+    }
+
+    /// Pieces of memory one request of [`Disk::begin`] may carry.
+    pub fn pieces_max(&self) -> usize {
+        self.pieces
+    }
+
+    /// Hands the device a read or a write of memory the caller owns: page
+    /// cache frames, with no copy. `pieces` are physical addresses and
+    /// lengths in bytes, whole sectors each. The memory is the device's
+    /// until [`Disk::finish`] returns for the ticket, and for good if
+    /// that fails and [`Disk::is_broken`]: it must then never be freed.
+    pub fn begin(
+        &self,
+        write: bool,
+        sector: u64,
+        pieces: &[(u64, u32)],
+    ) -> Result<Ticket, IoError> {
+        let mut len = 0usize;
+        for &(_, piece) in pieces {
+            if piece as usize % SECTOR != 0 {
+                return Err(IoError::OutOfRange);
+            }
+            len += piece as usize;
+        }
+        check_range(self.sectors, sector, len)?;
+        if write && self.read_only {
+            return Err(IoError::ReadOnly);
+        }
+        self.submit(
+            if write { T_OUT } else { T_IN },
+            sector,
+            Payload::Pieces(pieces),
+        )
+    }
+
+    /// Waits for a request of [`Disk::begin`] and says how it ended.
+    pub fn finish(&self, ticket: Ticket) -> Result<(), IoError> {
+        self.wait(ticket)
+    }
+
+    /// The device broke the rules and is no longer used: memory it was
+    /// given may still be written by it.
+    pub fn is_broken(&self) -> bool {
+        self.state.lock().broken
     }
 
     /// Reads or writes through memory of the driver's own, for callers
