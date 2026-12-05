@@ -1337,6 +1337,48 @@ fn trim(vol: &Volume) {
     }
 }
 
+/// Evicts up to `want` pages the disk has a copy of, from the files used
+/// longest ago. Returns how many.
+fn shed(vol: &Volume, want: usize) -> usize {
+    let mut files = vol.files();
+    files.sort_unstable_by_key(|shared| shared.used.load(Ordering::Relaxed));
+    let mut freed = 0;
+    for shared in files {
+        if freed >= want {
+            break;
+        }
+        if let Some(mut cache) = shared.cache.try_lock() {
+            freed += cache.evict(0..0, want - freed);
+        }
+    }
+    freed
+}
+
+/// How much an allocation that failed asks the cache for: enough that
+/// the next few thousand do not fail too.
+const RECLAIM: usize = 1024;
+
+/// Gives memory back now, for an allocation that just failed: the cache
+/// holds whatever nobody else has asked for, and the flusher's next look
+/// may be a second away. Pages the disk has go first; if there are none,
+/// the dirty ones are written and then go. Whether anything was freed.
+///
+/// May sleep, and takes the locks a write-back takes: for callers that
+/// hold nothing.
+pub fn reclaim() -> bool {
+    let Some(vol) = super::disk::root() else {
+        return false;
+    };
+    if shed(vol, RECLAIM) > 0 {
+        return true;
+    }
+    if DIRTY.load(Ordering::Relaxed) == 0 || !FLUSHER.load(Ordering::Acquire) {
+        return false;
+    }
+    flush_all(vol, false);
+    shed(vol, RECLAIM) > 0
+}
+
 /// Drops what the volume remembers of files nobody uses and nothing is
 /// cached of.
 fn tidy(vol: &Volume) {

@@ -185,6 +185,13 @@ its own metadata blocks.
   longest ago. A file's pages stay when its last descriptor closes.
 - **Errors.** A write the disk refuses is recorded on the file and
   returned by its next `fsync`; the pages stay readable while in memory.
+- **Memory.** The cache keeps what nobody else asks for, up to half of
+  memory, and its thread trims it. An allocation for a program's page
+  that fails does not wait for that thread: the fault evicts clean pages
+  itself, writes dirty ones if there are no clean ones, and tries again
+  for as long as that frees something. Pages of programs and of the
+  cache cannot take the last sixty-fourth of memory, so that the kernel
+  has some to do this with.
 - **Locks.** A file's cache, then the file system. Code that holds the
   file system's lock never takes a cache: the size and time of a file in
   use are atomics, and a file removed with nobody using it is let go

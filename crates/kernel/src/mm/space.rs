@@ -635,8 +635,20 @@ impl AddressSpace {
         let mut fetched = None;
         // A mapping that changes while the page is read asks again; one
         // that keeps changing is somebody's race with itself.
-        for _ in 0..8 {
-            match self.fault(addr, write, exec, fetched.take())? {
+        let mut tries = 0;
+        while tries < 8 {
+            tries += 1;
+            let step = match self.fault(addr, write, exec, fetched.take()) {
+                // The page cache holds the memory nobody had asked for:
+                // now somebody has. For as long as it gives some back,
+                // this is not a failure.
+                Err(FaultError::OutOfMemory) if crate::fs::cache::reclaim() => {
+                    tries -= 1;
+                    continue;
+                }
+                other => other?,
+            };
+            match step {
                 Step::Done => return Ok(()),
                 Step::Fetch(node, offset, want) => {
                     let page = node.frame(offset, want).map_err(|_| FaultError::Io)?;

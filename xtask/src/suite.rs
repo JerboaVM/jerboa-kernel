@@ -503,6 +503,29 @@ const TESTS: &[Test] = &[
             "large: ok",
         ],
     },
+    // A file of 40 MiB in the cache of a VM of 64, and then 40 MiB of
+    // memory asked for at once: the cache has to give its pages up when
+    // the memory is asked for, not when it next looks.
+    Test {
+        name: "disk-memory-pressure",
+        program: "pressure",
+        append: "",
+        // The second request, with dirty pages in the cache, is nearly
+        // all the memory there is.
+        args: &["/work", "40", "54"],
+        smp: 2,
+        mem_mib: 64,
+        disk_mib: 0,
+        root: true,
+        exit: 0,
+        reject: &["FAIL", "out of memory"],
+        expect: &[
+            "ok: memory the cache held clean",
+            "ok: memory the cache held dirty",
+            "ok: the file is whole after that",
+            "pressure: ok",
+        ],
+    },
     // The page cache: files changed at random against a copy of what
     // they must hold, and a file larger than the cache may keep. The host
     // then reads every file the guest left and compares hashes.

@@ -87,6 +87,11 @@ pub fn usage() -> (usize, usize) {
     (table().total, ALLOCATED.load(Ordering::Relaxed))
 }
 
+/// The frames no page of a program or of the page cache may take.
+fn reserve(total: usize) -> usize {
+    (total / 64).clamp(64, 1024)
+}
+
 /// References held on the frame at `pa`.
 pub fn refs(pa: PhysAddr) -> u32 {
     let t = table();
@@ -98,8 +103,15 @@ pub fn refs(pa: PhysAddr) -> u32 {
 pub struct Frame(PhysAddr);
 
 impl Frame {
-    /// A new zeroed frame with one reference.
+    /// A new zeroed frame with one reference: a page of a program or of
+    /// the page cache. `None` when memory is down to what is kept for
+    /// the kernel itself, which needs some to give memory back: lists
+    /// of pages to evict, requests to the disk.
     pub fn alloc() -> Option<Frame> {
+        let (total, used) = usage();
+        if total - used <= reserve(total) {
+            return None;
+        }
         let pa = alloc(0)?;
         let t = table();
         t.refs[pa.pfn() - t.base].store(1, Ordering::Release);

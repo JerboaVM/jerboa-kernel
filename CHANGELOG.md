@@ -152,6 +152,18 @@ yet: what follows is the part that exists.
   page, pages left after a truncate, `mprotect` opening a mapping of a
   file open only to read) each fail it. Not covered: a power cut with
   writes through a mapping in flight.
+- Memory the page cache holds is given back when a program's page finds
+  none: clean pages are evicted, and if there are none the dirty ones
+  are written first. Before, only the cache's own thread gave memory
+  back, about once a second, and a program that asked faster was killed
+  for lack of memory with half of it in the cache. The last sixty-fourth
+  of memory (between 256 KiB and 4 MiB) is kept from programs and the
+  cache for the kernel to do this with. `disk-memory-pressure` (a file of
+  40 MiB cached in a VM of 64, then 40 and 54 MiB asked for at once)
+  killed the program, and then the kernel, before; without the reclaim
+  or without the reserve it still does. Writing dirty pages to make room
+  is not shown by any test: with it left out the test passes, because
+  the flusher keeps few pages dirty.
 - A page of a mapping that its file ends before is `SIGBUS` when touched
   and `EFAULT` in a system call, and the file of the running program is
   `ETXTBSY` to open for writing or truncate: both as on Linux, both in
@@ -260,10 +272,7 @@ device where the C kernel makes one, because the data is flushed before
 the transaction that grows the file (24 µs of its 108 on the development
 machine); a write on a full disk that has to
 write the file's own pages back to make room unlocks the file meanwhile,
-so another thread's append can land between two parts of it; and memory
-the cache holds is given back by the cache's own threads,
-not by an allocation that fails, so a program that asks for more than
-half of memory faster than the flusher runs can be refused it.
+so another thread's append can land between two parts of it.
 
 Not done: the control channel. Measured against the C
 kernel on one machine and one monitor only: ARM64 on QEMU with HVF.
