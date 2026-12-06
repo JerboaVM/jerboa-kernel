@@ -197,6 +197,12 @@ yet: what follows is the part that exists.
   was full of the page cache's own requests. `disk.queue=N` on the command
   line narrows the queue for tests.
 - An orderly stop prints how many reads, writes and flushes the disk got.
+- `read` reads ahead only while a file is read in order: 32 pages, then
+  twice as many each time up to 256 while the reads go on from where the
+  last one ended. A read anywhere else brings what it asked for. Every
+  missing page used to bring 32, so a random read of 4 KiB read 128 KiB
+  from the disk: fio's random reads on Spark went from 63 to 103 MiB/s a
+  job, above the C kernel's 93 (`jk-core::readahead`, host tests).
 - `cargo xtask powercut`: a workload runs under the kernel while QEMU
   records every write, and each disk a power cut could have left is
   mounted and compared with what `fsync`, `fdatasync` and `sync` had

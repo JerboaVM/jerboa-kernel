@@ -26,6 +26,7 @@ pub mod net;
 pub mod netlink;
 pub mod p9;
 pub mod pci;
+pub mod readahead;
 pub mod runset;
 pub mod tfs;
 pub mod vdso;

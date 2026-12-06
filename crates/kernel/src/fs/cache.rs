@@ -26,6 +26,7 @@ use jk_core::abi::errno::Errno;
 use jk_core::block::{IoError, SECTOR};
 use jk_core::burrow::format::BLOCK;
 use jk_core::burrow::{FILE_MAX, Fs, FsError, Run};
+use jk_core::readahead::Window;
 use jk_core::runset::RunSet;
 use jk_hal::addr::{PAGE_SIZE, PhysAddr};
 use jk_hal::sync::{Once, SpinLock};
@@ -44,7 +45,9 @@ const PAGE: u64 = PAGE_SIZE as u64;
 const _: () = assert!(PAGE_SIZE == BLOCK);
 const SECTORS: u64 = (PAGE_SIZE / SECTOR) as u64;
 
-/// Pages read at once when one is missing.
+/// Pages read at once when one is missing: by a mapping always, by a
+/// read that goes on from the last one at first, doubling up to
+/// [`READ_MAX`] while it goes on in order.
 const READ_AHEAD: u32 = 32;
 /// Pages one read from the disk may bring.
 const READ_MAX: u32 = 256;
@@ -186,6 +189,8 @@ struct Cache {
     /// Why data that `write` accepted did not reach the disk: what the
     /// next `fsync` reports.
     error: Option<Errno>,
+    /// How far `read` reads ahead.
+    ahead: Window,
 }
 
 impl Shared {
@@ -210,6 +215,7 @@ impl Shared {
                 dirty: RunSet::new(),
                 meta: false,
                 error: None,
+                ahead: Window::default(),
             }),
         }
     }
@@ -1038,7 +1044,8 @@ pub fn read(
             Some(page) => Ok(Some(page.frame.addr())),
             None => {
                 let want = (within + len).div_ceil(PAGE_SIZE).min(READ_MAX as usize) as u32;
-                cache.fill(vol, shared, index, want.max(READ_AHEAD))
+                let count = cache.ahead.advance(index, want, READ_AHEAD, READ_MAX);
+                cache.fill(vol, shared, index, count)
             }
         };
         let moved = found.and_then(|frame| {
