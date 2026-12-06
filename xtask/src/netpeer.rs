@@ -28,13 +28,65 @@ pub enum Net {
     Peer(&'static [&'static str]),
 }
 
+/// A port of the host's loopback that leads to a port of the guest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Forward {
+    pub udp: bool,
+    pub host: u16,
+    pub guest: u16,
+}
+
+impl Forward {
+    /// `HOST:GUEST`, or `HOST:GUEST/udp`.
+    pub fn parse(s: &str) -> Result<Forward, String> {
+        let (ports, udp) = match s.split_once('/') {
+            None | Some((_, "tcp")) => (s.split('/').next().unwrap_or(s), false),
+            Some((ports, "udp")) => (ports, true),
+            Some((_, other)) => return Err(format!("--forward: {other} is not tcp or udp")),
+        };
+        let port = |s: &str| s.parse::<u16>().map_err(|e| format!("--forward: {s}: {e}"));
+        let (host, guest) = ports
+            .split_once(':')
+            .ok_or("--forward: expected HOST_PORT:GUEST_PORT[/udp]")?;
+        Ok(Forward {
+            udp,
+            host: port(host)?,
+            guest: port(guest)?,
+        })
+    }
+
+    fn protocol(&self) -> &'static str {
+        if self.udp { "udp" } else { "tcp" }
+    }
+
+    /// Spark's JSON for it.
+    pub fn spark(&self, guest_ip: &str) -> String {
+        format!(
+            r#"{{"protocol":"{}","host_addr":"127.0.0.1","host_port":{},"guest_addr":"{guest_ip}","guest_port":{}}}"#,
+            self.protocol(),
+            self.host,
+            self.guest
+        )
+    }
+
+    /// QEMU's `hostfwd`.
+    pub fn qemu(&self) -> String {
+        format!(
+            ",hostfwd={}:127.0.0.1:{}-:{}",
+            self.protocol(),
+            self.host,
+            self.guest
+        )
+    }
+}
+
 /// What a card is plugged into.
 #[derive(Clone)]
 pub enum Link {
     /// The VMM's user network: the guest is 10.0.2.15 and the host
     /// 10.0.2.2. `forward` is a port of the host that leads to a port of
     /// the guest.
-    User { forward: Option<(u16, u16)> },
+    User { forward: Vec<Forward> },
     /// A switch of the harness, on a socket.
     Switch(PathBuf),
     /// A tap device of the host that somebody else made and set up, by
@@ -54,7 +106,7 @@ pub struct Card {
 }
 
 impl Card {
-    pub fn user(forward: Option<(u16, u16)>) -> Card {
+    pub fn user(forward: Vec<Forward>) -> Card {
         Card {
             link: Link::User { forward },
             mac: GUEST_MAC,
@@ -284,4 +336,20 @@ fn attempt(port: u16, data: &[u8]) -> bool {
     let same = check.join().unwrap_or(false);
     let _ = stream.shutdown(std::net::Shutdown::Both);
     sent && same
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Forward;
+
+    #[test]
+    fn a_forward_is_tcp_unless_it_says_udp() {
+        let f = |udp, host, guest| Forward { udp, host, guest };
+        assert_eq!(Forward::parse("8080:80"), Ok(f(false, 8080, 80)));
+        assert_eq!(Forward::parse("8080:80/tcp"), Ok(f(false, 8080, 80)));
+        assert_eq!(Forward::parse("5353:53/udp"), Ok(f(true, 5353, 53)));
+        assert!(Forward::parse("5353:53/sctp").is_err());
+        assert!(Forward::parse("5353").is_err());
+        assert!(Forward::parse("70000:53").is_err());
+    }
 }

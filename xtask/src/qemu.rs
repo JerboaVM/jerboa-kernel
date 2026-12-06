@@ -256,11 +256,11 @@ impl Vm<'_> {
             match &card.link {
                 Link::User { forward } => {
                     let dns = card.dns().unwrap_or_default();
-                    let forwards = forward.map_or(String::new(), |(host, port)| {
-                        format!(
-                            r#"{{"protocol":"tcp","host_addr":"127.0.0.1","host_port":{host},"guest_addr":"{guest}","guest_port":{port}}}"#
-                        )
-                    });
+                    let forwards = forward
+                        .iter()
+                        .map(|f| f.spark(&guest))
+                        .collect::<Vec<_>>()
+                        .join(",");
                     // Spark's own user network, with the addresses QEMU's
                     // has. "development": the tests reach the host's
                     // loopback.
@@ -427,9 +427,7 @@ impl Vm<'_> {
             use crate::netpeer::Link;
             let netdev = match &card.link {
                 Link::User { forward } => {
-                    let forward = forward.map_or(String::new(), |(host, guest)| {
-                        format!(",hostfwd=tcp:127.0.0.1:{host}-:{guest}")
-                    });
+                    let forward: String = forward.iter().map(|f| f.qemu()).collect();
                     format!("user,id=net0{forward}")
                 }
                 Link::Switch(socket) => format!(
@@ -652,6 +650,11 @@ pub fn run_command(o: &Options) -> Result<u8, String> {
         return Err("run needs a program".into());
     };
     let kernel = build_kernel(arch, o.release)?;
+    // `image` alone is what the image's manifest says, arguments and all.
+    let whole = program == "image";
+    if whole && (o.disks.is_empty() || !args.is_empty()) {
+        return Err("image runs what the root disk says: --disk, and no arguments".into());
+    }
     // `image:/PATH` is a program of the root disk, loaded from there by
     // the kernel; anything else is brought from the host.
     let in_image = program
@@ -662,6 +665,7 @@ pub fn run_command(o: &Options) -> Result<u8, String> {
     }
     let payload = match in_image {
         Some(_) => None,
+        None if whole => None,
         None => Some(resolve_program(arch, program)?),
     };
     let vmm = Vmm::choose(o.vmm, arch, !o.disks.is_empty())?;
@@ -672,7 +676,7 @@ pub fn run_command(o: &Options) -> Result<u8, String> {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default(),
     };
-    let mut argv = vec![name];
+    let mut argv = if whole { Vec::new() } else { vec![name] };
     argv.extend(args.iter().cloned());
     let vm = Vm {
         arch,

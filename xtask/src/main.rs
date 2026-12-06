@@ -138,7 +138,7 @@ pub struct Options {
     /// Give it one on a tap device instead: `IFNAME,ADDR/PREFIX[,GATEWAY]`.
     pub net_tap: Option<String>,
     /// A port of the host's loopback that leads to a port of the guest.
-    pub forward: Option<(u16, u16)>,
+    pub forward: Vec<netpeer::Forward>,
     pub rest: Vec<String>,
 }
 
@@ -147,9 +147,8 @@ impl Options {
     pub fn card(&self) -> Result<Option<netpeer::Card>, String> {
         match &self.net_tap {
             Some(spec) => netpeer::Card::on_tap(spec).map(Some),
-            None => {
-                Ok((self.net || self.forward.is_some()).then(|| netpeer::Card::user(self.forward)))
-            }
+            None => Ok((self.net || !self.forward.is_empty())
+                .then(|| netpeer::Card::user(self.forward.clone()))),
         }
     }
 }
@@ -369,7 +368,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         shares: Vec::new(),
         net: false,
         net_tap: None,
-        forward: None,
+        forward: Vec::new(),
         rest: Vec::new(),
     };
     let mut it = args.iter();
@@ -388,12 +387,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--net" => o.net = true,
             "--net-tap" => o.net_tap = Some(value("--net-tap")?),
             "--forward" => {
-                let v = value("--forward")?;
-                let port = |s: &str| s.parse::<u16>().map_err(|e| format!("--forward: {e}"));
-                let (host, guest) = v
-                    .split_once(':')
-                    .ok_or("--forward: expected HOST_PORT:GUEST_PORT")?;
-                o.forward = Some((port(host)?, port(guest)?));
+                o.forward
+                    .push(netpeer::Forward::parse(&value("--forward")?)?);
             }
             "--append" => o.append = value("--append")?,
             "--filter" => o.filter = Some(value("--filter")?),
@@ -452,7 +447,8 @@ cargo xtask <command> [options]
   build      build the kernel and the test programs
   run        boot a program: run [options] PROGRAM [-- ARGUMENTS]
              PROGRAM is a test program's name, the path of a static ELF
-             on this machine, or image:/PATH for one of the root disk
+             on this machine, image:/PATH for one of the root disk, or
+             image for what the root disk's manifest says
   test       run the test suite under QEMU
   nbench     boot two VMs on a switch, one serving and one running the
              network benchmark against it: nbench [SCALE]
@@ -480,8 +476,8 @@ cargo xtask <command> [options]
   --gdb                       run: wait for a debugger on localhost:1234
   --net                       run: give the VM a network card on the VMM's user
                               network (the guest is 10.0.2.15, the host 10.0.2.2)
-  --forward HOST:GUEST        run: --net, and a port of the host's loopback that
-                              leads to a TCP port of the guest
+  --forward HOST:GUEST[/udp]  run: --net, and a port of the host's loopback that
+                              leads to a port of the guest; repeated for more
   --net-tap IF,ADDR/N[,GW]    run: give it one on a tap device that exists (QEMU)
   --timeout SECONDS           run: stop the VM after this long
   --filter TEXT               test: only the tests whose name contains TEXT";

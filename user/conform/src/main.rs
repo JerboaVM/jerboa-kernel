@@ -39,6 +39,7 @@ const MAP_FIXED_NOREPLACE: i32 = 0x100000;
 const ANON: i32 = MAP_PRIVATE | MAP_ANON;
 const MREMAP_MAYMOVE: i32 = 1;
 const MADV_DONTNEED: i32 = 4;
+const MADV_FREE: i32 = 8;
 const PAGE: usize = 4096;
 const FAILED: *mut c_void = usize::MAX as *mut c_void;
 
@@ -384,6 +385,15 @@ fn memory(probe: &Probe) {
         "madvise: MADV_DONTNEED gives the memory back as zeros",
         unsafe { madvise(p.cast(), 2 * PAGE, MADV_DONTNEED) } == 0
             && unsafe { p.read_volatile() } == 0,
+    );
+    // As a Linux before 4.5 and as the C kernel: Redis on ARM64 tests
+    // for a bug of Linux by forking when MADV_FREE exists, and stops if
+    // it cannot fork.
+    unsafe { p.write_volatile(7) };
+    check(
+        "madvise: MADV_FREE is EINVAL, and the memory stays",
+        fails(unsafe { madvise(p.cast(), PAGE, MADV_FREE) } as i64, EINVAL)
+            && unsafe { p.read_volatile() } == 7,
     );
     check(
         "madvise: unknown advice is EINVAL",

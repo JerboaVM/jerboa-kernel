@@ -585,6 +585,17 @@ the 41 official images start and pass their tests. Not met yet.
   modes, times and hard links kept, nothing written outside `DIR`.
 - `burrow convert` carries the program, arguments and environment of a
   C kernel image into the manifest of the new one.
+- `madvise(MADV_FREE)` is `EINVAL`, as in the C kernel and in Linux
+  before 4.5; it was the same as `MADV_DONTNEED`, which is what an
+  allocator told `EINVAL` uses instead. Redis on ARM64 forks at start to
+  test Linux for a bug when `MADV_FREE` exists, and stopped without the
+  fork capability.
+- `scripts/official.sh`: the official images as the registry publishes
+  them, converted with `burrow convert` and run with the `check.sh` of
+  each from jerboa-images: ready, exercise, data on a volume across a
+  power cut, and a console without crashes or missing calls.
+  `cargo xtask run image` runs what the disk's manifest says;
+  `--forward HOST:GUEST[/udp]` may be repeated.
 - Tests: `image-runs-what-it-says`, `image-command-line-wins`,
   `image-damaged-manifest`, `image-fork-capability` in the suite; the
   manifest's reader in `jk-core` and `fuzz/fuzz_targets/manifest.rs`.

@@ -2506,11 +2506,15 @@ pub fn run(o: &Options) -> Result<u8, String> {
             let mut switch = None;
             let card = match t.net {
                 Net::None => None,
-                Net::Echo => Some(Card::user(None)),
+                Net::Echo => Some(Card::user(Vec::new())),
                 Net::Serve(guest) => {
                     let host = netpeer::free_port()?;
                     netpeer::check_served(host, timeout, served.clone());
-                    Some(Card::user(Some((host, guest))))
+                    Some(Card::user(vec![crate::netpeer::Forward {
+                        udp: false,
+                        host,
+                        guest,
+                    }]))
                 }
                 Net::Peer(_) => {
                     switch = Some(netpeer::Switch::start(&socket)?);

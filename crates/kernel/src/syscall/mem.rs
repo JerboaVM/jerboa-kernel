@@ -376,9 +376,12 @@ pub fn madvise(c: &Caller, addr: usize, len: usize, advice: usize) -> SysResult 
         return Ok(0);
     }
     match advice {
-        // Both give the pages back now. MADV_FREE may do it later; doing
-        // it at once is one of the behaviours it allows.
-        MADV_DONTNEED | MADV_FREE => c.process.space.discard(addr, len).map(|()| 0),
+        MADV_DONTNEED => c.process.space.discard(addr, len).map(|()| 0),
+        // Not there, as before Linux 4.5 and in the C kernel. Allocators
+        // that are told so use MADV_DONTNEED, which is what it was here
+        // anyway; and Redis on ARM64, which forks to test Linux for a bug
+        // only when MADV_FREE exists, starts without the fork capability.
+        MADV_FREE => Err(Errno::EINVAL),
         // Read-ahead, huge pages, dump and fork hints: nothing to do.
         0..=3 | 9..=21 | 25 => Ok(0),
         _ => Err(Errno::EINVAL),
