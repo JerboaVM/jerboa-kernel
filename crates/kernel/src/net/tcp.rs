@@ -116,6 +116,9 @@ struct Inner {
     remote: Addr,
     /// Holds a count in [`PORTS`].
     bound: bool,
+    /// Bound as an IPv6-only socket: it has an address to report and no
+    /// packet can reach it, so it takes no port from the IPv4 sockets.
+    apart: bool,
     tcb: Option<Tcb<Bytes>>,
     route: Option<Route>,
     /// Written and not acknowledged.
@@ -167,6 +170,7 @@ impl TcpSock {
                 local: (ANY, 0),
                 remote: (ANY, 0),
                 bound: false,
+                apart: false,
                 tcb: None,
                 route: None,
                 snd: Bytes::new(),
@@ -243,7 +247,7 @@ impl TcpSock {
             return Err(Errno::EADDRNOTAVAIL);
         }
         let mut inner = self.inner.lock();
-        if inner.bound || inner.tcb.is_some() {
+        if inner.bound || inner.apart || inner.tcb.is_some() {
             return Err(Errno::EINVAL);
         }
         let port = if port == 0 {
@@ -265,6 +269,25 @@ impl TcpSock {
         Ok(())
     }
 
+    /// Binds an IPv6-only socket to an IPv6 address. The kernel speaks
+    /// IPv4 alone, so nothing will ever arrive: the socket keeps the port
+    /// to report it and leaves the IPv4 one free, which is what a server
+    /// that opens one socket per family counts on.
+    pub fn bind_apart(&self, port: u16) -> Result<(), Errno> {
+        let mut inner = self.inner.lock();
+        if inner.bound || inner.apart || inner.tcb.is_some() {
+            return Err(Errno::EINVAL);
+        }
+        let port = if port == 0 {
+            free_port(|_| true).ok_or(Errno::EADDRINUSE)?
+        } else {
+            port
+        };
+        inner.local = (ANY, port);
+        inner.apart = true;
+        Ok(())
+    }
+
     pub fn listen(self: &Arc<Self>, backlog: usize) -> Result<(), Errno> {
         let backlog = backlog.clamp(1, BACKLOG_MAX);
         let mut inner = self.inner.lock();
@@ -273,6 +296,15 @@ impl TcpSock {
         }
         if let Some(listen) = &mut inner.listen {
             listen.backlog = backlog;
+            return Ok(());
+        }
+        if inner.apart {
+            // Listening where nobody can call: accept waits for ever.
+            inner.listen = Some(Listen {
+                backlog,
+                queue: VecDeque::new(),
+                pending: 0,
+            });
             return Ok(());
         }
         if !inner.bound {
@@ -345,6 +377,10 @@ impl TcpSock {
                     inner.err = None;
                 }
                 Some(_) => return Err(Errno::EISCONN),
+            }
+            if inner.apart {
+                // IPv6 only, and there is no IPv6 to go out by.
+                return Err(Errno::ENETUNREACH);
             }
             let route = super::route(addr, inner.local.0)?;
             let remote = (if addr == ANY { super::LOCALHOST } else { addr }, port);

@@ -293,6 +293,19 @@ pub fn bind(c: &Caller, fd: usize, addr: usize, len: usize) -> SysResult {
                 }
             })?
             .ok_or(Errno::EAFNOSUPPORT)?;
+        if let (Proto::Tcp(t), true) = (&s.proto, s.v6only.load(Ordering::Relaxed)) {
+            // An IPv6-only socket has no IPv4 side: an IPv4 address in
+            // IPv6 clothes is refused, and a real one binds apart.
+            let raw = uaccess::read::<24>(addr)?;
+            if u16::from_le_bytes([raw[0], raw[1]]) == AF_INET6 {
+                let a = &raw[8..24];
+                if a[..10].iter().all(|b| *b == 0) && a[10] == 0xff && a[11] == 0xff {
+                    return Err(Errno::EINVAL);
+                }
+                t.bind_apart(port)?;
+                return Ok(0);
+            }
+        }
         match &s.proto {
             Proto::Tcp(t) => t.bind(ip, port)?,
             Proto::Udp(u) => u.bind(ip, port)?,
@@ -631,6 +644,7 @@ const SOL_SOCKET: usize = 1;
 const IPPROTO_IP: usize = 0;
 const IPPROTO_TCP: usize = 6;
 const IPPROTO_IPV6: usize = 41;
+const IPV6_V6ONLY: usize = 26;
 
 const SO_REUSEADDR: usize = 2;
 const SO_TYPE: usize = 3;
@@ -779,6 +793,9 @@ pub fn setsockopt(
                 }
                 t.set_options(|o| o.keep_count = n as u32);
             }
+            (IPPROTO_IPV6, IPV6_V6ONLY, _) if s.v6 => {
+                s.v6only.store(int()? != 0, Ordering::Relaxed);
+            }
             (IPPROTO_TCP, _, Proto::Tcp(_)) | (IPPROTO_IP | IPPROTO_IPV6, _, _) => {}
             _ => return Err(Errno::ENOPROTOOPT),
         }
@@ -899,6 +916,7 @@ pub fn getsockopt(
             // and falls back, which beats numbers that mean nothing.
             (IPPROTO_TCP, TCP_INFO) => return Err(Errno::ENOPROTOOPT),
             (IPPROTO_TCP, _) if s.tcp().is_some() => int(0),
+            (IPPROTO_IPV6, IPV6_V6ONLY) => int(i32::from(s.v6only.load(Ordering::Relaxed))),
             (IPPROTO_IP | IPPROTO_IPV6, _) => int(0),
             _ => return Err(Errno::ENOPROTOOPT),
         }

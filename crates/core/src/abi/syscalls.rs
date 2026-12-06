@@ -117,6 +117,7 @@ syscalls! {
     Statfs, "statfs", Some(137), Some(43), Full, "";
     Fstatfs, "fstatfs", Some(138), Some(44), Partial, "only for a file of a volume or of a folder of the host";
     Flock, "flock", Some(73), Some(32), Stub, "succeeds: one process has nobody to exclude";
+    SyncFileRange, "sync_file_range", Some(277), Some(84), Partial, "with both waits it is fdatasync of the whole file; without, the kernel writes out when it would anyway";
     Fadvise64, "fadvise64", Some(221), Some(223), Stub, "succeeds and changes nothing";
     Readahead, "readahead", Some(187), Some(213), Stub, "succeeds and changes nothing";
     Umask, "umask", Some(95), Some(166), Full, "";

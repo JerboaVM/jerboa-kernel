@@ -2,7 +2,7 @@
 
 use alloc::sync::Arc;
 use core::any::Any;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use jk_core::abi::errno::Errno;
 use jk_core::abi::stat::{S_IFSOCK, Stat};
@@ -30,6 +30,9 @@ pub struct Socket {
     /// Made as `AF_INET6`: addresses are given and taken in that form,
     /// though only the IPv4 ones inside it lead anywhere.
     pub v6: bool,
+    /// `IPV6_V6ONLY`: the socket wants no IPv4 traffic, which here is
+    /// all the traffic there is.
+    pub v6only: AtomicBool,
     pub proto: Proto,
     /// How long a read and a write wait, in nanoseconds; 0 for ever.
     pub rcv_timeout: AtomicU64,
@@ -50,6 +53,7 @@ impl Socket {
     pub fn new(v6: bool, proto: Proto) -> Arc<Socket> {
         Arc::new(Socket {
             v6,
+            v6only: AtomicBool::new(false),
             proto,
             rcv_timeout: AtomicU64::new(0),
             snd_timeout: AtomicU64::new(0),

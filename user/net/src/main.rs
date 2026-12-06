@@ -302,6 +302,53 @@ fn ipv6_names_for_ipv4() {
     ok("an IPv6 socket listens for IPv4, and says there is no way to an IPv6 address");
 }
 
+/// What a server does that opens one socket per family: the IPv6 one
+/// asks for IPv6 alone, and then the IPv4 one takes the same port.
+fn a_socket_per_family() {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    unsafe extern "C" {
+        fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
+        fn setsockopt(fd: i32, level: i32, name: i32, value: *const i32, len: u32) -> i32;
+        fn bind(fd: i32, addr: *const u8, len: u32) -> i32;
+        fn listen(fd: i32, backlog: i32) -> i32;
+    }
+    const AF_INET6: i32 = 10;
+    const IPPROTO_IPV6: i32 = 41;
+    const IPV6_V6ONLY: i32 = 26;
+    let (v4, addr) = listener();
+    let port = addr.port();
+    drop(v4);
+    // SAFETY: plain calls with arguments that outlive them.
+    let six = unsafe { OwnedFd::from_raw_fd(socket(AF_INET6, 1, 0)) };
+    assert!(six.as_raw_fd() >= 0);
+    let on = 1i32;
+    // SAFETY: `on` is four bytes that live through the call.
+    assert_eq!(
+        unsafe { setsockopt(six.as_raw_fd(), IPPROTO_IPV6, IPV6_V6ONLY, &on, 4) },
+        0
+    );
+    // `struct sockaddr_in6` for [::]:port.
+    let mut name = [0u8; 28];
+    name[..2].copy_from_slice(&(AF_INET6 as u16).to_ne_bytes());
+    name[2..4].copy_from_slice(&port.to_be_bytes());
+    // SAFETY: `name` is the 28 bytes the length says.
+    assert_eq!(unsafe { bind(six.as_raw_fd(), name.as_ptr(), 28) }, 0);
+    // SAFETY: a descriptor and a number.
+    assert_eq!(unsafe { listen(six.as_raw_fd(), 8) }, 0);
+    let l = TcpListener::bind(("0.0.0.0", port)).expect("the IPv4 port is not the IPv6 one");
+    let mut c = TcpStream::connect(("127.0.0.1", port)).expect("connect over IPv4");
+    let (mut s, _) = l.accept().expect("the IPv4 socket gets the connection");
+    s.write_all(b"4").unwrap();
+    let mut b = [0u8; 1];
+    c.read_exact(&mut b).unwrap();
+    // Without the option the two are one port, as before.
+    let both = TcpListener::bind("[::]:0").unwrap();
+    let port = both.local_addr().unwrap().port();
+    let e = TcpListener::bind(("0.0.0.0", port)).expect_err("one port for both families");
+    assert_eq!(e.kind(), ErrorKind::AddrInUse);
+    ok("an IPv6-only socket leaves the same IPv4 port to another socket");
+}
+
 fn bind_rules() {
     let (l, addr) = listener();
     let e = TcpListener::bind(addr).expect_err("somebody listens there");
@@ -611,6 +658,7 @@ fn main() {
             event_loop();
             udp();
             ipv6_names_for_ipv4();
+            a_socket_per_family();
             bind_rules();
         }
     }

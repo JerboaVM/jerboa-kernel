@@ -652,19 +652,33 @@ pub fn run_command(o: &Options) -> Result<u8, String> {
         return Err("run needs a program".into());
     };
     let kernel = build_kernel(arch, o.release)?;
-    let payload = resolve_program(arch, program)?;
+    // `image:/PATH` is a program of the root disk, loaded from there by
+    // the kernel; anything else is brought from the host.
+    let in_image = program
+        .strip_prefix("image:")
+        .filter(|p| p.starts_with('/'));
+    if in_image.is_some() && o.disks.is_empty() {
+        return Err("a program of the image needs the image: --disk".into());
+    }
+    let payload = match in_image {
+        Some(_) => None,
+        None => Some(resolve_program(arch, program)?),
+    };
     let vmm = Vmm::choose(o.vmm, arch, !o.disks.is_empty())?;
-    let name = Path::new(program)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let name = match in_image {
+        Some(path) => path.to_string(),
+        None => Path::new(program)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    };
     let mut argv = vec![name];
     argv.extend(args.iter().cloned());
     let vm = Vm {
         arch,
         vmm: &vmm,
         kernel: &kernel,
-        payload: Some(&payload),
+        payload: payload.as_deref(),
         disks: &o.disks,
         log_writes: None,
         fault: "",

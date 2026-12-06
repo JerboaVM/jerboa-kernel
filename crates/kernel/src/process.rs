@@ -160,6 +160,9 @@ pub struct Process {
     /// The process that made this one with `fork`; none for the first.
     /// Changed with [`TREE`] held.
     parent: SpinLock<Weak<Process>>,
+    /// The parent's number, 0 for the first: what `getppid` answers,
+    /// which programs ask often enough that it should cost nothing.
+    ppid: AtomicU32,
     /// The processes this one made, until it has waited for them: the
     /// running ones and the ended ones. Changed with [`TREE`] held.
     children: SpinLock<Vec<Arc<Process>>>,
@@ -263,6 +266,7 @@ impl Process {
             exit_code: AtomicI32::new(0),
             killed_by: AtomicU8::new(0),
             parent: SpinLock::new(Weak::new()),
+            ppid: AtomicU32::new(0),
             children: SpinLock::new(Vec::new()),
             child_ended: WaitQueue::new(),
             ended: AtomicBool::new(false),
@@ -309,6 +313,7 @@ impl Process {
             exit_code: AtomicI32::new(0),
             killed_by: AtomicU8::new(0),
             parent: SpinLock::new(Arc::downgrade(self)),
+            ppid: AtomicU32::new(self.pid),
             children: SpinLock::new(Vec::new()),
             child_ended: WaitQueue::new(),
             ended: AtomicBool::new(false),
@@ -375,6 +380,12 @@ impl Process {
     /// The process that made this one, if it is still there.
     pub fn parent(&self) -> Option<Arc<Process>> {
         self.parent.lock().upgrade()
+    }
+
+    /// The number of the process that made this one, or that took it
+    /// over; 0 for the first.
+    pub fn ppid(&self) -> u32 {
+        self.ppid.load(Ordering::Relaxed)
     }
 
     /// Whether this is the application as it started. When it ends the
@@ -491,6 +502,7 @@ impl Process {
             if let Some(first) = &first {
                 for orphan in &orphans {
                     *orphan.parent.lock() = Arc::downgrade(first);
+                    orphan.ppid.store(first.pid, Ordering::Relaxed);
                 }
                 first.children.lock().extend(orphans.iter().cloned());
             }

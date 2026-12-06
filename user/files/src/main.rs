@@ -29,6 +29,7 @@ unsafe extern "C" {
     fn signal(sig: i32, handler: usize) -> usize;
     fn ftruncate(fd: i32, len: i64) -> i32;
     fn msync(addr: *mut c_void, len: usize, flags: i32) -> i32;
+    fn sync_file_range(fd: i32, offset: i64, len: i64, flags: u32) -> i32;
     fn mremap(addr: *mut c_void, old: usize, new: usize, flags: i32, ...) -> *mut c_void;
 }
 
@@ -846,7 +847,10 @@ fn short_write(root: &Path) {
     };
     src[..2 * PAGE].copy_from_slice(&pattern(2 * PAGE, 77));
     // SAFETY: the last page of the mapping above; nothing refers to it.
-    assert_eq!(unsafe { munmap(src.as_mut_ptr().add(2 * PAGE).cast(), PAGE) }, 0);
+    assert_eq!(
+        unsafe { munmap(src.as_mut_ptr().add(2 * PAGE).cast(), PAGE) },
+        0
+    );
     let f = OpenOptions::new()
         .read(true)
         .write(true)
@@ -1026,6 +1030,41 @@ fn threads(root: &Path) {
     );
 }
 
+/// `sync_file_range`, the call a database makes to spread its writes.
+fn range_sync(root: &Path) {
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(root.join("ranges"))
+        .unwrap();
+    let data = pattern(64 * PAGE, 7);
+    f.write_all_at(&data, 0).unwrap();
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&f);
+    let errno = || std::io::Error::last_os_error().raw_os_error();
+    // SAFETY: a descriptor and numbers.
+    let (hint, order, bad, pipe) = unsafe {
+        let hint = sync_file_range(fd, 8 * PAGE as i64, 16 * PAGE as i64, 2);
+        let order = sync_file_range(fd, 0, 0, 1 | 2 | 4);
+        let bad = (sync_file_range(fd, 0, 0, 8), errno());
+        let pipe = (sync_file_range(0, 0, 0, 2), errno());
+        (hint, order, bad, pipe)
+    };
+    check(
+        "a range of a file is asked onto the disk, as a hint and as an order",
+        hint == 0 && order == 0,
+    );
+    check(
+        "an unknown way of asking is refused, and so is a descriptor with no ranges",
+        bad == (-1, Some(22)) && pipe.0 == -1 && matches!(pipe.1, Some(29 | 9)),
+    );
+    let mut back = vec![0u8; data.len()];
+    f.read_exact_at(&mut back, 0).unwrap();
+    check("and the file is what was written", back == data);
+    fs::remove_file(root.join("ranges")).unwrap();
+}
+
 fn main() {
     let root = PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| "/work".into()));
     let _ = fs::remove_dir_all(&root);
@@ -1051,6 +1090,7 @@ fn main() {
     removal(&root);
     errors(&root);
     short_write(&root);
+    range_sync(&root);
     attributes(&root);
     threads(&root);
     // For whoever reads the disk after the VM is gone.

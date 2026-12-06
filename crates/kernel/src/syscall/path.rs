@@ -950,6 +950,37 @@ pub fn fsync(c: &Caller, fd: usize, data_only: bool) -> SysResult {
     c.process.files.get(fd)?.file.sync(data_only).map(|()| 0)
 }
 
+/// `sync_file_range`: a hint to start writing a range out, or with both
+/// waits an order to have it on the disk. The hint needs nothing done,
+/// the kernel writes out on its own; the order is kept by syncing the
+/// file's data, which covers any range of it.
+pub fn sync_file_range(
+    c: &Caller,
+    fd: usize,
+    offset: usize,
+    len: usize,
+    flags: usize,
+) -> SysResult {
+    const WAIT_BEFORE: usize = 1;
+    const WRITE: usize = 2;
+    const WAIT_AFTER: usize = 4;
+    if flags & !(WAIT_BEFORE | WRITE | WAIT_AFTER) != 0
+        || (offset as i64) < 0
+        || (len as i64) < 0
+        || (offset as i64).checked_add(len as i64).is_none()
+    {
+        return Err(Errno::EINVAL);
+    }
+    let file = c.process.files.get(fd)?;
+    if !file.file.seekable() {
+        return Err(Errno::ESPIPE);
+    }
+    if flags & WRITE != 0 && flags & WAIT_AFTER != 0 {
+        file.file.sync(true)?;
+    }
+    Ok(0)
+}
+
 pub fn sync() -> SysResult {
     let mut result = Ok(0);
     for vol in disk::volumes() {

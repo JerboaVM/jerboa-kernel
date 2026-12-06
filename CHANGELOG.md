@@ -468,6 +468,31 @@ with the capability off. Not met yet.
   segments (`shmget`, `shmat`, `shmdt`, `shmctl`). A futex in shared
   memory is one futex for every process that maps it, so semaphores and
   locks that live there work across processes.
+- A user and a group per process: `setuid`, `setgid`, `setresuid`,
+  `setresgid`, `setreuid`, `setregid`, `setgroups` and what reads them
+  back keep real, effective and saved identities, with the rules of
+  Linux for who may change to what. Files are created as the caller's
+  effective user. `user=UID[:GID]` on the command line starts the program
+  as that user (servers that refuse to run as root). File permissions
+  are still not enforced.
+- `signalfd` reads the signals of the process that reads, so a child
+  that inherits the descriptor gets its own.
+- Programs linked against shared libraries: the interpreter the program
+  names (`PT_INTERP`) is mapped from the image and started with
+  `AT_BASE`. Verified with a glibc program that loads `libm` and a
+  library through `dlopen` and forks (`dynamic-program`, ARM64 only:
+  there is no x86_64 C compiler on the development machine).
+- An IPv6 socket with `IPV6_V6ONLY` bound to an IPv6 address leaves the
+  IPv4 port of the same number free: a server that opens one socket per
+  family got "address in use" on the second.
+- `sync_file_range`.
+- `scripts/postgres.sh`: the official `postgres:17` image, unmodified,
+  as a Burrow disk (`burrow mkfs --from`, files owned by the server's
+  user), started with `fork=128 user=999:999`. It checks that the server
+  answers, `pgbench` with sixteen clients, a query on four parallel
+  workers, and recovery after a power cut under load with the balances
+  in agreement. `cargo xtask run` takes `image:/PATH` to start a program
+  that is on the disk and `--forward HOST:GUEST` for a port.
 - No `vfork`, no `exec`, no stopped processes.
 
 ### B5. Volumes and compatibility (in progress)

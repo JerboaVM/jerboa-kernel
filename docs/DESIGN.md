@@ -381,6 +381,65 @@ either direction, no raw or packet sockets.
 - `/etc/resolv.conf` is served from the name servers the host gave when
   the image has none.
 
+## Processes
+
+A VM runs one application. Some applications are several processes that
+never run another program: a server that forks a worker per connection.
+That, and only that, is supported: `fork` without `exec`, as a capability
+an image asks for. It is off by default (`fork=N` on the kernel's command
+line turns it on, with N the most processes that exist at once, the first
+included; B7 puts it in the manifest).
+
+With the capability off the kernel is the one-process kernel it was:
+`fork` answers `ENOSYS`, shared anonymous memory is ordinary memory, and
+the paths every program takes (system call entry, page faults, switching
+threads, futexes) do no work for processes that cannot exist. The price
+was measured, see `docs/benchmarks/b6-processes.md`.
+
+- **The table** (`process.rs`). Processes are in a table by number, each
+  with its parent and its children under one lock for the whole tree. The
+  VM ends when the first process ends, whatever else runs; a child whose
+  parent ends becomes the first process's, which is the one that waits
+  for it, as `init` would.
+- **The copy** (`mm/space.rs`, `hal` paging). `fork` copies the address
+  space without copying memory: private pages become read-only in both
+  and are copied by the first write of either; the kernel's own writes
+  into user memory take the same fault (on x86_64 the kernel honours
+  write protection). Only the thread that called exists in the copy.
+  Descriptors point at the same open files, so positions and flags are
+  shared, as POSIX says.
+- **Ending and waiting**. `wait4` and `waitid` wait by process, by group
+  or for any child; `SIGCHLD` says who ended and how; a parent that
+  ignores it gets no zombies. Signals go to a process, to a group, to
+  every process. There are sessions and groups because servers call
+  `setsid`; there is no terminal behind them and no stopped state.
+- **Shared memory** (`mm/shm.rs`). One kind of object, memory that is
+  nobody's private copy, is behind four interfaces: a shared anonymous
+  mapping, the files of `/dev/shm`, `memfd_create` and System V segments.
+  A futex on such a page is keyed by the object and the offset, not by
+  the address, so it is one futex for every process that maps the page;
+  a futex the caller declares private keeps the cheap key.
+- **Users**. Each process has its real, effective and saved user and
+  group. They decide who owns the files it creates and who may signal
+  whom; file permissions are not enforced (there is one application, and
+  what it may touch is decided by what is put in its image). `user=UID:GID`
+  starts the first process as somebody other than root, which is what
+  servers that refuse to run as root need.
+- **Shared libraries**. A program that names an interpreter gets it
+  mapped next to itself and is started through it, so programs linked the
+  usual way run as they are, with the libraries of their image.
+
+What does not exist, on purpose: `exec`, `vfork`, `clone` with a mix of
+sharing that is neither a thread nor a `fork`, stopped processes and job
+control, `ptrace`. A program that needs one of these needs a general
+purpose kernel. `flock` and `fcntl` record locks succeed without locking:
+a lock file protects against a second instance, and a VM has one.
+
+The check is the official PostgreSQL image, unmodified:
+`scripts/postgres.sh` builds a disk from it, runs `pgbench` with sixteen
+clients, a parallel query, and a power cut under load followed by
+recovery.
+
 ## Compatibility with what exists today
 
 The rule from the project brief: stay compatible where it costs no

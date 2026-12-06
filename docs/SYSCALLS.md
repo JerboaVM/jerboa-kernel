@@ -10,7 +10,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 - **partial**: works for the common cases; the note says what is missing.
 - **stub**: accepted and answered with a fixed result; the note says which.
 
-192 calls: 112 full, 67 partial, 13 stubs.
+193 calls: 112 full, 68 partial, 13 stubs.
 
 | Call | x86_64 | ARM64 | Level | Note |
 |---|---|---|---|---|
@@ -83,6 +83,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `statfs` | 137 | 43 | full |  |
 | `fstatfs` | 138 | 44 | partial | only for a file of a volume or of a folder of the host |
 | `flock` | 73 | 32 | stub | succeeds: one process has nobody to exclude |
+| `sync_file_range` | 277 | 84 | partial | with both waits it is fdatasync of the whole file; without, the kernel writes out when it would anyway |
 | `fadvise64` | 221 | 223 | stub | succeeds and changes nothing |
 | `readahead` | 187 | 213 | stub | succeeds and changes nothing |
 | `umask` | 95 | 166 | full |  |
