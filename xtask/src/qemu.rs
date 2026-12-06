@@ -417,10 +417,12 @@ impl Vm<'_> {
         }
         // Free page reporting, in the contract's slot. A message for each
         // of the four queues and the configuration's.
-        c.args([
-            "-device",
-            "virtio-balloon-pci,addr=4,disable-legacy=on,free-page-reporting=on,vectors=5",
-        ]);
+        if balloon(self.arch) {
+            c.args([
+                "-device",
+                "virtio-balloon-pci,addr=4,disable-legacy=on,free-page-reporting=on,vectors=5",
+            ]);
+        }
         // The control channel in slot 1, as the contract puts it, on a
         // socket the harness answers.
         if self.control().is_some() {
@@ -802,6 +804,37 @@ pub fn nbench_command(o: &Options) -> Result<u8, String> {
     Ok(0)
 }
 
+/// Whether QEMU for `arch` has the balloon the contract's machine needs:
+/// with free page reporting and the `vectors` property. QEMU 8.2 (Ubuntu
+/// 24.04) has no `vectors` and refuses to start when it is given; without
+/// it the device has no MSI-X, which the kernel's drivers use. Asked once.
+pub fn balloon(arch: Arch) -> bool {
+    use std::sync::OnceLock;
+    static ANSWERS: [OnceLock<bool>; 2] = [OnceLock::new(), OnceLock::new()];
+    let i = match arch {
+        Arch::Aarch64 => 0,
+        Arch::X86_64 => 1,
+    };
+    *ANSWERS[i].get_or_init(|| {
+        Command::new(format!("qemu-system-{}", arch.name()))
+            .args(["-device", "virtio-balloon-pci,help"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|o| balloon_help_fits(&String::from_utf8_lossy(&o.stdout)))
+    })
+}
+
+/// Whether `help`, what `-device virtio-balloon-pci,help` prints, lists
+/// both properties the machine sets.
+fn balloon_help_fits(help: &str) -> bool {
+    let has = |name: &str| {
+        help.lines()
+            .any(|l| l.trim_start().starts_with(&format!("{name}=")))
+    };
+    has("free-page-reporting") && has("vectors")
+}
+
 /// Writes `contents` at `path`, making its directory first: a tree copied
 /// without `target/` (into a test host, say) has none.
 fn write_creating(path: &Path, contents: &str) -> Result<(), String> {
@@ -815,6 +848,17 @@ fn write_creating(path: &Path, contents: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_balloon_without_vectors_is_not_used() {
+        let new = "virtio-balloon-pci options:\n  free-page-reporting=<bool> - on/off (default: off)\n  vectors=<uint32>       -  (default: 4294967295)\n";
+        assert!(balloon_help_fits(new));
+        // QEMU 8.2.
+        let old =
+            "virtio-balloon-pci options:\n  free-page-reporting=<bool> - on/off (default: false)\n";
+        assert!(!balloon_help_fits(old));
+        assert!(!balloon_help_fits(""));
+    }
 
     #[test]
     fn a_file_is_written_where_its_directory_does_not_exist_yet() {

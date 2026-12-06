@@ -2503,6 +2503,13 @@ pub fn run(o: &Options) -> Result<u8, String> {
                     skipped += 1;
                     continue;
                 }
+                Ok(Vmm::Qemu) if t.program == "reclaim" && !crate::qemu::balloon(arch) => {
+                    println!(
+                        "SKIP  {label}: this QEMU's virtio-balloon has no free page reporting or no vectors property"
+                    );
+                    skipped += 1;
+                    continue;
+                }
                 Ok(vmm) => vmm,
                 Err(why) => {
                     println!("SKIP  {label}: {why}");
