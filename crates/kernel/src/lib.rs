@@ -94,6 +94,12 @@ fn parse_cmdline(cmdline: &str) -> Options {
             if let Ok(entries) = entries.parse() {
                 dev::blk::limit_queue(entries);
             }
+        } else if let Some(micros) = word.strip_prefix("idle.poll=") {
+            // `idle.poll=MICROSECONDS`: the longest an idle CPU stays
+            // awake before it halts; see `sched::idle_loop`.
+            if let Ok(micros) = micros.parse::<u64>() {
+                sched::set_idle_poll(micros.saturating_mul(1000));
+            }
         } else if let Some(seconds) = word.strip_prefix("time=") {
             options.time = seconds.parse().ok();
         }

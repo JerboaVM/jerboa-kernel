@@ -173,6 +173,7 @@ fn handle_interrupts() {
                 // end of interrupt, or it fires again at once.
                 super::set_timer(None);
                 gic::end(intid);
+                crate::time::timer_fired();
                 upcall::jk_timer();
             }
             gic::SGI_RESCHED => gic::end(intid),

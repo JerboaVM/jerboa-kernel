@@ -1,7 +1,7 @@
 //! Per-CPU state and interrupt masking.
 
 use core::cell::{Cell, UnsafeCell};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch;
 use crate::thread::Context;
@@ -29,14 +29,24 @@ pub(crate) struct PerCpu {
     pub running: Cell<*const Context>,
     /// Another CPU, or an interrupt, asked this CPU to reschedule.
     pub need_resched: AtomicBool,
+    /// This CPU idles awake and looks at `need_resched` by itself: it
+    /// needs no interrupt to be told.
+    pub polling: AtomicBool,
+    /// When this CPU's timer is set to fire, in nanoseconds since boot;
+    /// `u64::MAX` when it is not set.
+    pub timer_armed: Cell<u64>,
+    /// For the state dump: times this CPU's timer was programmed, and
+    /// interrupts it sent to other CPUs.
+    pub timer_writes: AtomicU64,
+    pub ipis: AtomicU64,
     /// Architecture state: descriptor tables, interrupt controller, timer.
     pub arch: arch::ArchCpu,
 }
 
 struct PerCpuSlot(UnsafeCell<PerCpu>);
 
-// SAFETY: a CPU only uses its own slot, except for `need_resched`, which is
-// atomic, and for the boot CPU filling a slot before its CPU starts.
+// SAFETY: a CPU only uses its own slot, except for `need_resched` and
+// `polling`, which are atomic, and for the boot CPU filling a slot before its CPU starts.
 unsafe impl Sync for PerCpuSlot {}
 
 static CPUS: [PerCpuSlot; MAX_CPUS] = [const {
@@ -49,6 +59,10 @@ static CPUS: [PerCpuSlot; MAX_CPUS] = [const {
         switched_from: Cell::new(core::ptr::null()),
         running: Cell::new(core::ptr::null()),
         need_resched: AtomicBool::new(false),
+        polling: AtomicBool::new(false),
+        timer_armed: Cell::new(u64::MAX),
+        timer_writes: AtomicU64::new(0),
+        ipis: AtomicU64::new(0),
         arch: arch::ArchCpu::new(),
     }))
 }; MAX_CPUS];
@@ -129,10 +143,25 @@ pub fn wait_for_interrupt() {
 
 /// Asks CPU `cpu` to reschedule as soon as it can.
 pub fn request_resched(cpu: usize) {
-    slot_peek(cpu).need_resched.store(true, Ordering::Release);
-    if cpu != id() {
+    let slot = slot_peek(cpu);
+    // The request is written before the look at `polling`, and the CPU
+    // that stops polling looks at the request after it said so: one of
+    // the two always sees the other.
+    slot.need_resched.store(true, Ordering::SeqCst);
+    if cpu != id() && !slot.polling.load(Ordering::SeqCst) {
+        this().ipis.fetch_add(1, Ordering::Relaxed);
         arch::send_resched_ipi(cpu);
     }
+}
+
+/// `(times the timer of CPU `cpu` was programmed, interrupts it sent to
+/// other CPUs)`, since boot.
+pub fn counts(cpu: usize) -> (u64, u64) {
+    let slot = slot_peek(cpu);
+    (
+        slot.timer_writes.load(Ordering::Relaxed),
+        slot.ipis.load(Ordering::Relaxed),
+    )
 }
 
 /// A random number from the processor's own generator (RDSEED or RDRAND
@@ -142,6 +171,13 @@ pub fn hardware_random() -> Option<u64> {
     arch::hardware_random()
 }
 
+/// Says whether this CPU idles awake, looking for a reschedule request
+/// by itself. After `set_polling(false)` the caller must look at
+/// [`resched_pending`] once more before it halts.
+pub fn set_polling(on: bool) {
+    this().polling.store(on, Ordering::SeqCst);
+}
+
 /// Reads and clears this CPU's reschedule request.
 pub fn take_resched() -> bool {
     this().need_resched.swap(false, Ordering::AcqRel)
@@ -149,7 +185,7 @@ pub fn take_resched() -> bool {
 
 /// Whether this CPU has a reschedule request pending.
 pub fn resched_pending() -> bool {
-    this().need_resched.load(Ordering::Acquire)
+    this().need_resched.load(Ordering::SeqCst)
 }
 
 /// The slot of another CPU, to read what it published.

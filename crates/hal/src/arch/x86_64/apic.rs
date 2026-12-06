@@ -116,7 +116,15 @@ pub(crate) fn init_cpu() -> u32 {
     write(REG_LVT_LINT0, LVT_MASKED);
     write(REG_LVT_LINT1, LVT_MASKED);
     write(REG_LVT_ERROR, LVT_MASKED);
-    write(REG_LVT_TIMER, LVT_MASKED);
+    // With a TSC deadline the timer's entry is written here, once: it
+    // never changes, and writing it with every deadline was a second
+    // visit to the hypervisor each time. Without a deadline set, the
+    // timer does not fire.
+    if features().tsc_deadline {
+        write(REG_LVT_TIMER, VECTOR_TIMER | (0b10 << 17));
+    } else {
+        write(REG_LVT_TIMER, LVT_MASKED);
+    }
     write(REG_SVR, 0x100 | VECTOR_SPURIOUS);
     let id = read(REG_ID);
     if X2APIC.load(Ordering::Relaxed) {
@@ -155,7 +163,6 @@ pub(crate) fn init_timer() {
 /// Arms or disarms the timer of the running CPU.
 pub(crate) fn set_timer(deadline_ns: Option<u64>) {
     if TSC_DEADLINE.load(Ordering::Relaxed) {
-        write(REG_LVT_TIMER, VECTOR_TIMER | (0b10 << 17));
         // A deadline of zero disarms; one in the past fires at once.
         let tsc = deadline_ns.map_or(0, |ns| tsc_at(ns).max(1));
         // SAFETY: the TSC deadline MSR exists (CPUID said so).

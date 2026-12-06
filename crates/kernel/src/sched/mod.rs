@@ -107,6 +107,10 @@ struct Cpu {
     /// When the running thread's slice ends.
     slice_end: AtomicU64,
     switches: AtomicU64,
+    /// Times the CPU stopped to wait for an interrupt.
+    halts: AtomicU64,
+    /// Nanoseconds it spent so.
+    halted_ns: AtomicU64,
 }
 
 static CPUS: [Cpu; MAX_CPUS] = [const {
@@ -119,6 +123,8 @@ static CPUS: [Cpu; MAX_CPUS] = [const {
         space: SpinLock::new(None),
         slice_end: AtomicU64::new(u64::MAX),
         switches: AtomicU64::new(0),
+        halts: AtomicU64::new(0),
+        halted_ns: AtomicU64::new(0),
     }
 }; MAX_CPUS];
 
@@ -259,7 +265,12 @@ fn enqueue(thread: Arc<Thread>) {
     // Prefer the CPU the thread last ran on, unless it is busy and another
     // one has nothing to do.
     let load = |c: usize| CPUS[c].queued.load(Ordering::Relaxed) + usize::from(!is_idle(c));
-    let target = if last < online && load(last) == 0 {
+    let here = cpu::id();
+    let target = if hands_over(here) {
+        // Here, and no other CPU is woken for it: a CPU that sleeps is
+        // an interrupt and, in a VM, a visit to the host away.
+        here
+    } else if last < online && load(last) == 0 {
         last
     } else {
         (0..online).min_by_key(|&c| load(c)).unwrap_or(0)
@@ -280,6 +291,36 @@ fn enqueue(thread: Arc<Thread>) {
     // CPU in that state the new thread would wait for ever.
     if is_idle(target) || cpu.slice_end.load(Ordering::Relaxed) == u64::MAX {
         cpu::request_resched(target);
+    }
+}
+
+/// Whether a thread made runnable from this CPU should run on it: the CPU
+/// has nothing waiting and what it runs is about to stop. That is so in
+/// an interrupt that found the CPU idle, and for a kernel thread, which
+/// wakes others as the last thing it does before it waits again (the
+/// network thread for whom a packet is for, the thread that writes files
+/// back for whom it made room). One that has more to do says so with
+/// [`share`].
+fn hands_over(here: usize) -> bool {
+    let cpu = &CPUS[here];
+    cpu.queued.load(Ordering::Relaxed) == 0
+        && cpu
+            .current
+            .try_lock()
+            .is_some_and(|c| c.as_ref().is_none_or(|t| t.idle || t.process.is_none()))
+}
+
+/// For a kernel thread that goes on working with threads waiting behind
+/// it on its CPU: a CPU with nothing to do is told to come and take them.
+pub fn share() {
+    let here = cpu::id();
+    if CPUS[here].queued.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let free = (0..cpu::online())
+        .find(|&c| c != here && is_idle(c) && CPUS[c].queued.load(Ordering::Relaxed) == 0);
+    if let Some(cpu) = free {
+        cpu::request_resched(cpu);
     }
 }
 
@@ -502,18 +543,84 @@ pub fn timer_added() {
     cpu::irq_restore(irq);
 }
 
+/// The longest an idle CPU stays awake looking for work before it halts,
+/// in nanoseconds. Nothing unless the command line says otherwise: what it
+/// saves depends on what a halt costs on the host, and where a halt is
+/// cheap it only takes a processor from the host.
+static POLL_MAX_NS: AtomicU64 = AtomicU64::new(0);
+/// The shortest such wait worth making.
+const POLL_MIN_NS: u64 = 10_000;
+/// A halt shorter than this was one worth waiting awake for.
+const SHORT_HALT_NS: u64 = 200_000;
+
+/// Sets the longest an idle CPU stays awake before it halts.
+pub fn set_idle_poll(ns: u64) {
+    POLL_MAX_NS.store(ns.min(10_000_000), Ordering::Relaxed);
+}
+
 /// The idle thread of a CPU: runs whatever becomes runnable, and halts the
 /// CPU when nothing is.
+///
+/// A halt and the interrupt that ends it cost little on hardware and much
+/// in a virtual machine, where each is a visit to the host; a thread woken
+/// for a CPU that halted a moment ago pays both. So a CPU whose halts turn
+/// out short stays awake a while before the next one, looking for work
+/// itself, and other CPUs need not interrupt it meanwhile. How long it
+/// stays awake follows what it sees: it doubles when a halt ends with work
+/// sooner than [`SHORT_HALT_NS`] and halves when a halt lasts longer, down
+/// to nothing: a machine with nothing to do halts at once and costs its
+/// host nothing. It never passes what the `idle.poll=` option allows,
+/// which is nothing unless the option is given.
 pub fn idle_loop() -> ! {
+    let mut window = 0u64;
     loop {
         cpu::irq_disable();
         if work_pending() || cpu::resched_pending() {
             cpu::irq_enable();
             schedule();
-        } else {
-            // An interrupt that arrives from here on ends the wait at once.
-            cpu::wait_for_interrupt();
+            continue;
+        }
+        if window != 0 {
+            cpu::set_polling(true);
             cpu::irq_enable();
+            let start = time::now_ns();
+            let mut found = false;
+            let own = &CPUS[cpu::id()].queued;
+            while time::now_ns() - start < window {
+                // Only what was given to this CPU: taking from another
+                // one what it is about to run moves threads for nothing.
+                if own.load(Ordering::Acquire) != 0 || cpu::resched_pending() {
+                    found = true;
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            cpu::set_polling(false);
+            if found {
+                continue;
+            }
+            cpu::irq_disable();
+            if work_pending() || cpu::resched_pending() {
+                cpu::irq_enable();
+                continue;
+            }
+        }
+        CPUS[cpu::id()].halts.fetch_add(1, Ordering::Relaxed);
+        let halted = time::now_ns();
+        // An interrupt that arrives from here on ends the wait at once.
+        cpu::wait_for_interrupt();
+        cpu::irq_enable();
+        let slept = time::now_ns() - halted;
+        CPUS[cpu::id()].halted_ns.fetch_add(slept, Ordering::Relaxed);
+        let most = POLL_MAX_NS.load(Ordering::Relaxed);
+        if slept > SHORT_HALT_NS {
+            window /= 2;
+        } else if work_pending() || cpu::resched_pending() {
+            window = (window * 2).max(POLL_MIN_NS);
+        }
+        window = window.min(most);
+        if window < POLL_MIN_NS {
+            window = 0;
         }
     }
 }
@@ -527,10 +634,14 @@ pub fn dump() {
             .try_lock()
             .and_then(|c| c.as_ref().map(|t| (t.tid, t.name.clone())));
         println!(
-            "cpu{c}: running {:?}, {} queued, {} switches",
+            "cpu{c}: running {:?}, {} queued, {} switches, {} halts ({} ms), {} timer writes, {} interrupts to other CPUs",
             current,
             cpu.queued.load(Ordering::Relaxed),
-            cpu.switches.load(Ordering::Relaxed)
+            cpu.switches.load(Ordering::Relaxed),
+            cpu.halts.load(Ordering::Relaxed),
+            cpu.halted_ns.load(Ordering::Relaxed) / 1_000_000,
+            cpu::counts(c).0,
+            cpu::counts(c).1
         );
     }
     let Some(threads) = THREADS.try_lock() else {

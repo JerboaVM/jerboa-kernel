@@ -301,6 +301,7 @@ extern "C" fn jk_hal_trap(frame: &mut TrapFrame) {
         }
         apic::VECTOR_TIMER => {
             apic::end_of_interrupt();
+            crate::time::timer_fired();
             upcall::jk_timer();
         }
         apic::VECTOR_RESCHED => apic::end_of_interrupt(),
