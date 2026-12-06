@@ -1,5 +1,6 @@
 //! Threads, identity, limits and what the system says about itself.
 
+use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
 use jk_core::abi::errno::Errno;
@@ -7,7 +8,7 @@ use jk_hal::TrapFrame;
 use jk_hal::time::now_ns;
 
 use super::{Caller, SysResult};
-use crate::process::{self, Which};
+use crate::process::{self, Process, Which};
 use crate::sched::{self, Spawn};
 use crate::signal::SIGCHLD;
 use crate::uaccess::{self, put_u32, put_u64};
@@ -633,6 +634,112 @@ pub fn sched_getaffinity(c: &Caller, pid: usize, len: usize, mask: usize) -> Sys
 
 pub fn sched_setaffinity(c: &Caller, pid: usize) -> SysResult {
     target_exists(c, pid)?;
+    Ok(0)
+}
+
+const SCHED_OTHER: u32 = 0;
+const SCHED_FIFO: u32 = 1;
+const SCHED_RR: u32 = 2;
+const SCHED_BATCH: u32 = 3;
+const SCHED_IDLE: u32 = 5;
+use crate::process::SCHED_RESET_ON_FORK;
+
+/// The process `pid` names for the scheduling calls: the caller's for 0.
+fn sched_target(c: &Caller, pid: usize) -> Result<Arc<Process>, Errno> {
+    if (pid as isize) < 0 {
+        return Err(Errno::EINVAL);
+    }
+    if pid == 0 {
+        return Ok(c.process.clone());
+    }
+    u32::try_from(pid)
+        .ok()
+        .and_then(sched::find)
+        .and_then(|t| t.process.clone())
+        .ok_or(Errno::ESRCH)
+}
+
+/// The priorities `policy` takes.
+fn priorities(policy: usize) -> Result<(i32, i32), Errno> {
+    match u32::try_from(policy).map_err(|_| Errno::EINVAL)? {
+        SCHED_FIFO | SCHED_RR => Ok((1, 99)),
+        SCHED_OTHER | SCHED_BATCH | SCHED_IDLE => Ok((0, 0)),
+        _ => Err(Errno::EINVAL),
+    }
+}
+
+pub fn sched_get_priority_max(policy: usize) -> SysResult {
+    Ok(priorities(policy)?.1 as usize)
+}
+
+pub fn sched_get_priority_min(policy: usize) -> SysResult {
+    Ok(priorities(policy)?.0 as usize)
+}
+
+/// Keeps `policy` and the priority at `param` for `pid`, after the checks
+/// Linux makes; nothing is scheduled differently. `None` keeps the policy
+/// the process has (`sched_setparam`).
+pub fn sched_set(c: &Caller, pid: usize, policy: Option<usize>, param: usize) -> SysResult {
+    if param == 0 {
+        return Err(Errno::EINVAL);
+    }
+    let process = sched_target(c, pid)?;
+    let policy = match policy {
+        Some(p) => u32::try_from(p).map_err(|_| Errno::EINVAL)?,
+        None => (process.sched.load(Ordering::Relaxed) >> 32) as u32,
+    };
+    let (low, high) = priorities((policy & !SCHED_RESET_ON_FORK) as usize)?;
+    let priority = uaccess::read_u32(param)? as i32;
+    if !(low..=high).contains(&priority) {
+        return Err(Errno::EINVAL);
+    }
+    process.sched.store(
+        (u64::from(policy) << 32) | u64::from(priority as u32),
+        Ordering::Relaxed,
+    );
+    Ok(0)
+}
+
+pub fn sched_getscheduler(c: &Caller, pid: usize) -> SysResult {
+    Ok((sched_target(c, pid)?.sched.load(Ordering::Relaxed) >> 32) as usize)
+}
+
+pub fn sched_getparam(c: &Caller, pid: usize, param: usize) -> SysResult {
+    if param == 0 {
+        return Err(Errno::EINVAL);
+    }
+    let priority = sched_target(c, pid)?.sched.load(Ordering::Relaxed) as u32;
+    uaccess::write_u32(param, priority)?;
+    Ok(0)
+}
+
+const PRIO_PROCESS: usize = 0;
+const PRIO_PGRP: usize = 1;
+const PRIO_USER: usize = 2;
+
+/// The process `getpriority` and `setpriority` act on. A group or a user
+/// is the caller's process: that is everything the VM runs unless it
+/// forks, and a forked copy keeps its own value.
+fn priority_target(c: &Caller, which: usize, who: usize) -> Result<Arc<Process>, Errno> {
+    match which {
+        PRIO_PROCESS => sched_target(c, who).map_err(|_| Errno::ESRCH),
+        PRIO_PGRP | PRIO_USER => Ok(c.process.clone()),
+        _ => Err(Errno::EINVAL),
+    }
+}
+
+/// The system call returns 20 minus the nice value, so that no answer
+/// is negative; the C library turns it back.
+pub fn getpriority(c: &Caller, which: usize, who: usize) -> SysResult {
+    let nice = priority_target(c, which, who)?.nice.load(Ordering::Relaxed);
+    Ok((20 - nice) as usize)
+}
+
+pub fn setpriority(c: &Caller, which: usize, who: usize, nice: usize) -> SysResult {
+    let process = priority_target(c, which, who)?;
+    process
+        .nice
+        .store((nice as i32).clamp(-20, 19), Ordering::Relaxed);
     Ok(0)
 }
 

@@ -120,6 +120,50 @@ unsafe extern "C" {
 }
 
 const SYS_PIDFD_OPEN: i64 = 434;
+#[cfg(target_arch = "x86_64")]
+const SYS: (i64, i64, i64, i64) = (140, 141, 144, 145);
+#[cfg(target_arch = "aarch64")]
+const SYS: (i64, i64, i64, i64) = (141, 140, 119, 120);
+
+/// A copy keeps its parent's nice value, and its policy unless the
+/// parent asked for the normal one in its copies.
+fn scheduling_in_copies() {
+    let (getpriority, setpriority, setscheduler, getscheduler) = SYS;
+    const SCHED_FIFO: i64 = 1;
+    const RESET_ON_FORK: i64 = 0x4000_0000;
+    let priority = Box::into_raw(Box::new(10i32));
+    // SAFETY: numbers, and a priority the box holds until the end.
+    let set = unsafe {
+        syscall(setpriority, 0i64, 0i64, 5i64) == 0
+            && syscall(setscheduler, 0i64, SCHED_FIFO, priority as i64) == 0
+    };
+    // 20 - nice: 15 for nice 5.
+    let child = spawn(|| unsafe {
+        (syscall(getpriority, 0i64, 0i64) == 15 && syscall(getscheduler, 0i64) == SCHED_FIFO) as i32
+    });
+    let kept = wait_for(child) == (1, 0);
+    let reset = unsafe {
+        syscall(
+            setscheduler,
+            0i64,
+            SCHED_FIFO | RESET_ON_FORK,
+            priority as i64,
+        )
+    } == 0;
+    let child = spawn(|| unsafe { (syscall(getscheduler, 0i64) == 0) as i32 });
+    let normal = wait_for(child) == (1, 0);
+    // SAFETY: back as it was, and the box freed.
+    unsafe {
+        *priority = 0;
+        syscall(setscheduler, 0i64, 0i64, priority as i64);
+        syscall(setpriority, 0i64, 0i64, 0i64);
+        drop(Box::from_raw(priority));
+    }
+    check(
+        "a copy keeps the nice value and the policy, but not with SCHED_RESET_ON_FORK",
+        set && kept && reset && normal,
+    );
+}
 const SYS_PIDFD_SEND_SIGNAL: i64 = 424;
 const P_PIDFD: i32 = 3;
 
@@ -789,5 +833,6 @@ fn main() {
         before.saturating_sub(after) < 64,
     );
     pidfds();
+    scheduling_in_copies();
     println!("forks: ok");
 }

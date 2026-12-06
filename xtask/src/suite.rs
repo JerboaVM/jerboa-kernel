@@ -1521,6 +1521,7 @@ const TESTS: &[Test] = &[
             "forks: waitid through it is ECHILD: no process is its own child",
             "forks: waitid through it gives the child's end",
             "forks: a signal through a descriptor ends the child",
+            "forks: a copy keeps the nice value and the policy, but not with SCHED_RESET_ON_FORK",
             "forks: ok",
         ],
         exit_or: &[],

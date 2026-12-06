@@ -658,3 +658,14 @@ Across phases:
   traefik the xattr calls, `mknodat` and a few more. A dynamically
   linked program's calls are in its C library and are not read. Fuzz
   target `uses`.
+- What that found in the official images, now in the kernel: the
+  `sched_*` family (`sched_setscheduler`, `sched_getscheduler`,
+  `sched_setparam`, `sched_getparam`, `sched_get_priority_max` and
+  `_min`), which check and keep the policy and priority per process and
+  tell them back, with `SCHED_RESET_ON_FORK`; `getpriority` and
+  `setpriority`, which keep the nice value (a copy made by fork keeps
+  it); and the twelve extended-attribute calls, which answer as a file
+  system without attributes does: an empty list, and `EOPNOTSUPP` for
+  the rest once the file is found. None changes how threads are
+  scheduled. qdrant's build no longer warns of anything. Checks in
+  `conform` and `forks`. 225 calls: 124 full, 89 partial, 12 stubs.

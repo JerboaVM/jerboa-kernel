@@ -10,7 +10,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 - **partial**: works for the common cases; the note says what is missing.
 - **stub**: accepted and answered with a fixed result; the note says which.
 
-205 calls: 119 full, 74 partial, 12 stubs.
+225 calls: 124 full, 89 partial, 12 stubs.
 
 | Call | x86_64 | ARM64 | Level | Note |
 |---|---|---|---|---|
@@ -49,6 +49,18 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `fstat` | 5 | 80 | full |  |
 | `newfstatat` | 262 | 79 | full |  |
 | `statx` | 332 | 291 | partial | the fields of stat; no birth time, attributes or mount id |
+| `setxattr` | 188 | 5 | partial | no file system here keeps extended attributes: reading, setting or removing one is EOPNOTSUPP, after the file is found |
+| `lsetxattr` | 189 | 6 | partial | as setxattr |
+| `fsetxattr` | 190 | 7 | partial | as setxattr |
+| `getxattr` | 191 | 8 | partial | as setxattr |
+| `lgetxattr` | 192 | 9 | partial | as setxattr |
+| `fgetxattr` | 193 | 10 | partial | as setxattr |
+| `listxattr` | 194 | 11 | full |  |
+| `llistxattr` | 195 | 12 | full |  |
+| `flistxattr` | 196 | 13 | full |  |
+| `removexattr` | 197 | 14 | partial | as setxattr |
+| `lremovexattr` | 198 | 15 | partial | as setxattr |
+| `fremovexattr` | 199 | 16 | partial | as setxattr |
 | `access` | 21 | n/a | partial | the program runs as root: only the execute bit and a read-only disk are checked |
 | `faccessat` | 269 | 48 | partial | as access |
 | `faccessat2` | 439 | 439 | partial | as access; the flags are ignored |
@@ -187,6 +199,14 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `sched_yield` | 24 | 124 | full |  |
 | `sched_getaffinity` | 204 | 123 | partial | every thread may run on every CPU |
 | `sched_setaffinity` | 203 | 122 | stub | accepted without effect: threads are not pinned |
+| `sched_setscheduler` | 144 | 119 | partial | the policy and priority are checked, kept per process and told back; every thread is scheduled alike |
+| `sched_setparam` | 142 | 118 | partial | as sched_setscheduler |
+| `sched_getscheduler` | 145 | 120 | partial | what sched_setscheduler kept, per process |
+| `sched_getparam` | 143 | 121 | partial | what sched_setscheduler kept, per process |
+| `sched_get_priority_max` | 146 | 125 | full |  |
+| `sched_get_priority_min` | 147 | 126 | full |  |
+| `getpriority` | 140 | 141 | partial | the nice value setpriority kept; a group or a user is the caller's process |
+| `setpriority` | 141 | 140 | partial | the nice value is kept and told back, without effect: every thread is scheduled alike |
 | `getcpu` | 309 | 168 | full |  |
 | `getrusage` | 98 | 165 | partial | CPU time only |
 | `times` | 100 | 153 | partial | CPU time is reported as user time |

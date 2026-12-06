@@ -267,8 +267,10 @@ calls are in its C library, which is not read: the list holds calls the
 program certainly makes, not every call it may make. Not warned of:
 what starts or prepares another program (`execve`, `mount`, `chroot`,
 `unshare` and the like, which Go links with `os/exec`; one program per
-VM) and what programs do without when told ENOSYS (`splice`,
-`copy_file_range`, `fchmodat2`). Code: `crates/core/src/abi/uses.rs`,
+VM), what programs do without when told ENOSYS (`splice`,
+`copy_file_range`, `fchmodat2`), and administration of the machine
+(`sethostname`, `settimeofday`, `adjtimex`, `syslog`, `acct`), which the
+host does for a VM. Code: `crates/core/src/abi/uses.rs`,
 `tools/burrow/src/calls.rs`; fuzz target `uses`.
 
 ## From TFS

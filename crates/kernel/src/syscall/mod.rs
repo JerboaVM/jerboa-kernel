@@ -338,6 +338,28 @@ fn call(sys: Sys, a: [usize; 6], c: &Caller) -> SysResult {
         }
         Sys::SchedGetaffinity => task::sched_getaffinity(c, a[0], a[1], a[2]),
         Sys::SchedSetaffinity => task::sched_setaffinity(c, a[0]),
+        Sys::SchedSetscheduler => task::sched_set(c, a[0], Some(a[1]), a[2]),
+        Sys::SchedSetparam => task::sched_set(c, a[0], None, a[1]),
+        Sys::SchedGetscheduler => task::sched_getscheduler(c, a[0]),
+        Sys::SchedGetparam => task::sched_getparam(c, a[0], a[1]),
+        Sys::SchedGetPriorityMax => task::sched_get_priority_max(a[0]),
+        Sys::SchedGetPriorityMin => task::sched_get_priority_min(a[0]),
+        Sys::Getpriority => task::getpriority(c, a[0], a[1]),
+        Sys::Setpriority => task::setpriority(c, a[0], a[1], a[2]),
+        Sys::Setxattr
+        | Sys::Lsetxattr
+        | Sys::Getxattr
+        | Sys::Lgetxattr
+        | Sys::Removexattr
+        | Sys::Lremovexattr => path::xattr(
+            c,
+            a[0],
+            !matches!(sys, Sys::Lsetxattr | Sys::Lgetxattr | Sys::Lremovexattr),
+            false,
+        ),
+        Sys::Listxattr | Sys::Llistxattr => path::xattr(c, a[0], sys == Sys::Listxattr, true),
+        Sys::Fsetxattr | Sys::Fgetxattr | Sys::Fremovexattr => path::fxattr(c, a[0], false),
+        Sys::Flistxattr => path::fxattr(c, a[0], true),
         Sys::Getcpu => task::getcpu(a[0], a[1]),
         Sys::Getrusage => task::getrusage(c, a[0] as i32, a[1]),
         Sys::Times => task::times(c, a[0]),

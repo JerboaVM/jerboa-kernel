@@ -369,6 +369,22 @@ fn write_stat(addr: usize, stat: &Stat) -> SysResult {
     Ok(0)
 }
 
+/// Extended attributes. No file system here keeps them, so a file has
+/// none, as on a Linux file system without them: a list is empty and
+/// anything else is `EOPNOTSUPP`, once the file is found. `follow` is
+/// false for the `l` calls, which act on a symlink itself.
+pub fn xattr(c: &Caller, path: usize, follow: bool, list: bool) -> SysResult {
+    let flags = if follow { 0 } else { AT_SYMLINK_NOFOLLOW };
+    stat_at(c, AT_FDCWD, path, flags)?;
+    if list { Ok(0) } else { Err(Errno::EOPNOTSUPP) }
+}
+
+/// As [`xattr`], for the file open at `fd`.
+pub fn fxattr(c: &Caller, fd: usize, list: bool) -> SysResult {
+    c.process.files.get(fd)?;
+    if list { Ok(0) } else { Err(Errno::EOPNOTSUPP) }
+}
+
 pub fn fstat(c: &Caller, fd: usize, buf: usize) -> SysResult {
     write_stat(buf, &c.process.files.get(fd)?.file.stat())
 }

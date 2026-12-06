@@ -49,6 +49,9 @@ pub enum Why {
     ByDesign,
     /// The standard libraries that make it do without when told ENOSYS.
     FallsBack,
+    /// Administration of the machine (its name, its clock, its log): the
+    /// host's to do for a VM, not the program's.
+    Host,
     /// A call a program may need.
     Missing,
 }
@@ -84,33 +87,13 @@ pub const KNOWN: &[Known] = known! {
     "tee" 276 77 FallsBack;
     "copy_file_range" 326 285 FallsBack;
     "fchmodat2" 452 452 FallsBack;
-    "sched_setparam" 142 118 Missing;
-    "sched_getparam" 143 121 Missing;
-    "sched_setscheduler" 144 119 Missing;
-    "sched_getscheduler" 145 120 Missing;
-    "sched_get_priority_max" 146 125 Missing;
-    "sched_get_priority_min" 147 126 Missing;
-    "getpriority" 140 141 Missing;
-    "setpriority" 141 140 Missing;
-    "sethostname" 170 161 Missing;
-    "setdomainname" 171 162 Missing;
-    "settimeofday" 164 170 Missing;
-    "adjtimex" 159 171 Missing;
-    "syslog" 103 116 Missing;
-    "acct" 163 89 Missing;
+    "sethostname" 170 161 Host;
+    "setdomainname" 171 162 Host;
+    "settimeofday" 164 170 Host;
+    "adjtimex" 159 171 Host;
+    "syslog" 103 116 Host;
+    "acct" 163 89 Host;
     "mknodat" 259 33 Missing;
-    "setxattr" 188 5 Missing;
-    "lsetxattr" 189 6 Missing;
-    "fsetxattr" 190 7 Missing;
-    "getxattr" 191 8 Missing;
-    "lgetxattr" 192 9 Missing;
-    "fgetxattr" 193 10 Missing;
-    "listxattr" 194 11 Missing;
-    "llistxattr" 195 12 Missing;
-    "flistxattr" 196 13 Missing;
-    "removexattr" 197 14 Missing;
-    "lremovexattr" 198 15 Missing;
-    "fremovexattr" 199 16 Missing;
 };
 
 /// The call the kernel lacks with number `n` on `arch`, if it is known.
@@ -219,17 +202,13 @@ mod tests {
 
     #[test]
     fn what_is_lacking_by_design_or_done_without_is_not_warned_about() {
-        // execve, copy_file_range and sched_setscheduler.
-        let words: Vec<u32> = [call(221), call(285), call(119)].concat();
+        // execve, copy_file_range and mknodat.
+        let words: Vec<u32> = [call(221), call(285), call(33)].concat();
         let r = check(&program(&words)).unwrap();
-        assert_eq!(r.missing, [119, 221, 285]);
+        assert_eq!(r.missing, [33, 221, 285]);
         let said = warnings("/program", &r);
         assert_eq!(said.len(), 1, "{said:?}");
-        assert!(
-            said[0].contains(": sched_setscheduler (119)."),
-            "{}",
-            said[0]
-        );
+        assert!(said[0].contains(": mknodat (33)."), "{}", said[0]);
     }
 
     #[test]

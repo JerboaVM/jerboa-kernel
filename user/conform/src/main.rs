@@ -25,6 +25,7 @@ const EINVAL: i32 = 22;
 const ENOTTY: i32 = 25;
 const ESPIPE: i32 = 29;
 const ENOSYS: i32 = 38;
+const EOPNOTSUPP: i32 = 95;
 const ETIMEDOUT: i32 = 110;
 
 const PROT_NONE: i32 = 0;
@@ -66,6 +67,18 @@ mod nr {
     pub const BRK: i64 = 12;
     pub const CLOCK_GETTIME: i64 = 228;
     pub const MPROTECT: i64 = 10;
+    pub const SCHED_SETPARAM: i64 = 142;
+    pub const SCHED_GETPARAM: i64 = 143;
+    pub const SCHED_SETSCHEDULER: i64 = 144;
+    pub const SCHED_GETSCHEDULER: i64 = 145;
+    pub const SCHED_GET_PRIORITY_MAX: i64 = 146;
+    pub const SCHED_GET_PRIORITY_MIN: i64 = 147;
+    pub const GETPRIORITY: i64 = 140;
+    pub const SETPRIORITY: i64 = 141;
+    pub const SETXATTR: i64 = 188;
+    pub const GETXATTR: i64 = 191;
+    pub const FGETXATTR: i64 = 193;
+    pub const LISTXATTR: i64 = 194;
 }
 #[cfg(target_arch = "aarch64")]
 mod nr {
@@ -75,6 +88,18 @@ mod nr {
     pub const BRK: i64 = 214;
     pub const CLOCK_GETTIME: i64 = 113;
     pub const MPROTECT: i64 = 226;
+    pub const SCHED_SETPARAM: i64 = 118;
+    pub const SCHED_GETPARAM: i64 = 121;
+    pub const SCHED_SETSCHEDULER: i64 = 119;
+    pub const SCHED_GETSCHEDULER: i64 = 120;
+    pub const SCHED_GET_PRIORITY_MAX: i64 = 125;
+    pub const SCHED_GET_PRIORITY_MIN: i64 = 126;
+    pub const GETPRIORITY: i64 = 141;
+    pub const SETPRIORITY: i64 = 140;
+    pub const SETXATTR: i64 = 5;
+    pub const GETXATTR: i64 = 8;
+    pub const FGETXATTR: i64 = 10;
+    pub const LISTXATTR: i64 = 11;
 }
 const NR_CLOSE_RANGE: i64 = 436;
 
@@ -801,6 +826,116 @@ fn time() {
     );
 }
 
+/// Policies, priorities and nice values: kept and told back, as a
+/// program that sets them reads them.
+fn scheduling() {
+    const SCHED_OTHER: i64 = 0;
+    const SCHED_FIFO: i64 = 1;
+    const SCHED_RESET_ON_FORK: i64 = 0x4000_0000;
+    let call = |nr: i64, a: i64, b: i64, c: i64| unsafe { syscall(nr, a, b, c) };
+    check(
+        "sched_get_priority_max/min: 1 to 99 for FIFO, 0 for the normal policy",
+        call(nr::SCHED_GET_PRIORITY_MAX, SCHED_FIFO, 0, 0) == 99
+            && call(nr::SCHED_GET_PRIORITY_MIN, SCHED_FIFO, 0, 0) == 1
+            && call(nr::SCHED_GET_PRIORITY_MAX, SCHED_OTHER, 0, 0) == 0,
+    );
+    check(
+        "sched_get_priority_max: an unknown policy is EINVAL",
+        fails(call(nr::SCHED_GET_PRIORITY_MAX, 4, 0, 0), EINVAL),
+    );
+    check(
+        "sched_getscheduler: the normal policy to begin with",
+        call(nr::SCHED_GETSCHEDULER, 0, 0, 0) == SCHED_OTHER,
+    );
+    // The priority the calls read and write, only through this pointer.
+    let cell = Box::into_raw(Box::new(10i32));
+    let at = cell as i64;
+    let set = |v: i32| unsafe { cell.write(v) };
+    let get = || unsafe { cell.read() };
+    check(
+        "sched_setscheduler: FIFO at 10 is kept and told back",
+        call(
+            nr::SCHED_SETSCHEDULER,
+            0,
+            SCHED_FIFO | SCHED_RESET_ON_FORK,
+            at,
+        ) == 0
+            && call(nr::SCHED_GETSCHEDULER, 0, 0, 0) == SCHED_FIFO | SCHED_RESET_ON_FORK
+            && {
+                set(0);
+                call(nr::SCHED_GETPARAM, 0, at, 0) == 0 && get() == 10
+            },
+    );
+    set(0);
+    check(
+        "sched_setparam: a priority FIFO does not take is EINVAL",
+        fails(call(nr::SCHED_SETPARAM, 0, at, 0), EINVAL),
+    );
+    set(5);
+    check(
+        "sched_setscheduler: the normal policy takes only 0",
+        fails(call(nr::SCHED_SETSCHEDULER, 0, SCHED_OTHER, at), EINVAL),
+    );
+    set(0);
+    check(
+        "sched_setscheduler: back to the normal policy; no such process is ESRCH",
+        call(nr::SCHED_SETSCHEDULER, 0, SCHED_OTHER, at) == 0
+            && call(nr::SCHED_GETSCHEDULER, 0, 0, 0) == SCHED_OTHER
+            && fails(call(nr::SCHED_GETSCHEDULER, 99999, 0, 0), ESRCH)
+            && fails(call(nr::SCHED_GETPARAM, 0, 0, 0), EINVAL),
+    );
+    drop(unsafe { Box::from_raw(cell) });
+    // The system call says 20 minus the nice value.
+    check(
+        "getpriority: nice 0 to begin with",
+        call(nr::GETPRIORITY, 0, 0, 0) == 20,
+    );
+    check(
+        "setpriority: nice 10 is kept; past 19 is 19",
+        call(nr::SETPRIORITY, 0, 0, 10) == 0
+            && call(nr::GETPRIORITY, 0, 0, 0) == 10
+            && call(nr::SETPRIORITY, 0, 0, 40) == 0
+            && call(nr::GETPRIORITY, 0, 0, 0) == 1
+            && call(nr::SETPRIORITY, 0, 0, 0) == 0,
+    );
+    check(
+        "getpriority: an unknown kind is EINVAL",
+        fails(call(nr::GETPRIORITY, 7, 0, 0), EINVAL),
+    );
+    // Extended attributes: none is kept anywhere.
+    let name = c"user.test".as_ptr() as i64;
+    let mut value = [0u8; 16];
+    let buf = value.as_mut_ptr() as i64;
+    check(
+        "getxattr: a file has no extended attributes (EOPNOTSUPP)",
+        fails(
+            unsafe { syscall(nr::GETXATTR, c"/".as_ptr(), name, buf, 16i64) },
+            EOPNOTSUPP,
+        ),
+    );
+    check(
+        "setxattr: none can be set (EOPNOTSUPP)",
+        fails(
+            unsafe { syscall(nr::SETXATTR, c"/".as_ptr(), name, buf, 1i64, 0i64) },
+            EOPNOTSUPP,
+        ),
+    );
+    check(
+        "listxattr: the list is empty",
+        unsafe { syscall(nr::LISTXATTR, c"/".as_ptr(), buf, 16i64) } == 0,
+    );
+    check(
+        "getxattr: a file that is not there is ENOENT; a closed descriptor EBADF",
+        fails(
+            unsafe { syscall(nr::GETXATTR, c"/no/such/file".as_ptr(), name, buf, 16i64) },
+            ENOENT,
+        ) && fails(
+            unsafe { syscall(nr::FGETXATTR, 999i64, name, buf, 16i64) },
+            EBADF,
+        ),
+    );
+}
+
 fn process() {
     let pid = unsafe { getpid() };
     let tid = unsafe { syscall(nr::GETTID) };
@@ -875,6 +1010,7 @@ fn process() {
         unsafe { sched_getaffinity(0, 128, mask.as_mut_ptr()) } == 0
             && mask.iter().map(|m| m.count_ones()).sum::<u32>() == cpus,
     );
+    scheduling();
     let mut name = [0u8; 16];
     check(
         "prctl: a thread name is kept",

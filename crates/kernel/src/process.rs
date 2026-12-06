@@ -132,6 +132,10 @@ pub enum Cwd {
 }
 
 /// A running program: an address space and the threads that share it.
+/// The flag of a scheduling policy that gives a forked child the normal
+/// policy instead of its parent's.
+pub const SCHED_RESET_ON_FORK: u32 = 0x4000_0000;
+
 pub struct Process {
     pub pid: Tid,
     pub name: String,
@@ -181,6 +185,13 @@ pub struct Process {
     pub sid: AtomicU32,
     /// CPU time of the children waited for.
     pub children_cpu_ns: AtomicU64,
+    /// The nice value `setpriority` set, -20 to 19. Kept and told; every
+    /// thread is scheduled alike.
+    pub nice: AtomicI32,
+    /// The scheduling policy (with `SCHED_RESET_ON_FORK`) in the high
+    /// half and its priority in the low, as `sched_setscheduler` set them;
+    /// kept and told, like `nice`.
+    pub sched: AtomicU64,
     /// The System V segments attached, by address: the segment and the
     /// length of the mapping.
     pub attached: SpinLock<BTreeMap<usize, (u32, usize)>>,
@@ -278,6 +289,8 @@ impl Process {
             pgid: AtomicU32::new(pid),
             sid: AtomicU32::new(pid),
             children_cpu_ns: AtomicU64::new(0),
+            nice: AtomicI32::new(0),
+            sched: AtomicU64::new(0),
             attached: SpinLock::new(BTreeMap::new()),
             creds: SpinLock::new(Creds {
                 uid: [uid; 3],
@@ -326,6 +339,13 @@ impl Process {
             pgid: AtomicU32::new(self.pgid.load(Ordering::Relaxed)),
             sid: AtomicU32::new(self.sid.load(Ordering::Relaxed)),
             children_cpu_ns: AtomicU64::new(0),
+            nice: AtomicI32::new(self.nice.load(Ordering::Relaxed)),
+            // A child is made with its parent's policy, or the normal one
+            // when the parent asked for that with SCHED_RESET_ON_FORK.
+            sched: AtomicU64::new(match self.sched.load(Ordering::Relaxed) {
+                s if (s >> 32) as u32 & SCHED_RESET_ON_FORK != 0 => 0,
+                s => s,
+            }),
             attached: SpinLock::new(BTreeMap::new()),
             creds: SpinLock::new(self.creds.lock().clone()),
         });

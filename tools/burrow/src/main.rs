@@ -287,6 +287,7 @@ fn syscalls(paths: &[String]) -> Result<(), String> {
                     ": starts or prepares another program; one program per VM"
                 }
                 Some(burrow::calls::Why::FallsBack) => ": programs do without it",
+                Some(burrow::calls::Why::Host) => ": the host's to do for a VM",
                 _ => "",
             };
             println!("  missing  {}{why}", burrow::calls::describe(r.arch, n));
