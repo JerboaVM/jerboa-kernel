@@ -4,7 +4,8 @@
 //! The first argument says what to do after printing those: `term` waits
 //! for SIGTERM and exits with 7, `usr1` waits for SIGUSR1 and exits with
 //! 0, `deaf` ignores SIGTERM and never exits, `nap` exits with 3 after
-//! half a second. Without one it exits with 3 at once.
+//! half a second, `missing` makes a system call no kernel has (400) and
+//! exits with 3. Without one it exits with 3 at once.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -14,6 +15,7 @@ unsafe extern "C" {
     fn signal(sig: i32, handler: usize) -> usize;
     fn gethostname(name: *mut c_void, len: usize) -> i32;
     fn pause() -> i32;
+    fn syscall(nr: i64, ...) -> i64;
 }
 
 const SIGUSR1: i32 = 10;
@@ -83,6 +85,11 @@ fn main() {
             // said when this program started listening.
             std::thread::sleep(Duration::from_millis(500));
             println!("ctl: still here");
+        }
+        "missing" => {
+            // SAFETY: a number no Linux assigns; the answer is ENOSYS.
+            let r = unsafe { syscall(400) };
+            println!("ctl: system call 400 gave {r}");
         }
         _ => {}
     }

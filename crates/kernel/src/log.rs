@@ -19,6 +19,14 @@ macro_rules! klog {
     ($($arg:tt)*) => { $crate::log::log(format_args!($($arg)*)) };
 }
 
+/// Writes a line to the console and, when the host listens on the control
+/// channel, sends it as `LOG` with a syslog level: what an operator of the
+/// VM must see even when the console is the program's.
+#[macro_export]
+macro_rules! report {
+    ($level:expr, $($arg:tt)*) => { $crate::log::report($level, format_args!($($arg)*)) };
+}
+
 /// Records a trace event of category `$cat` (a [`Cat`](crate::log::Cat) variant).
 #[macro_export]
 macro_rules! trace {
@@ -38,6 +46,15 @@ pub fn log(args: fmt::Arguments) {
         (ns / 1000) % 1_000_000,
         args
     );
+}
+
+/// The syslog levels `report!` uses.
+pub const ERR: u8 = 3;
+pub const WARNING: u8 = 4;
+
+pub fn report(level: u8, args: fmt::Arguments) {
+    log(args);
+    crate::control::log(level, args);
 }
 
 /// What a trace event is about.

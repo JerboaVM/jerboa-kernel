@@ -15,7 +15,7 @@ use crate::process::Process;
 use crate::sched::{self, Thread};
 use crate::signal::{self, SIGSEGV};
 use crate::uaccess::UserIo;
-use crate::{arch, klog, trace};
+use crate::{arch, klog, report, trace};
 use path::AT_FDCWD;
 
 mod file;
@@ -97,7 +97,8 @@ pub fn dispatch(frame: &mut TrapFrame) {
                 .get(nr / 64)
                 .is_none_or(|word| word.fetch_or(bit, Ordering::Relaxed) & bit != 0);
             if !seen {
-                klog!(
+                report!(
+                    crate::log::WARNING,
                     "unimplemented system call {nr} (args {:#x} {:#x} {:#x})",
                     args[0],
                     args[1],

@@ -21,7 +21,7 @@ use jk_hal::sync::{Once, SpinLock};
 use crate::dev::port::Port;
 use crate::process::Process;
 use crate::signal::{self, SigInfo};
-use crate::{klog, sched};
+use crate::{klog, report, sched};
 
 /// How long the host has to answer `HELLO`.
 const CONFIG_WAIT_NS: u64 = 5_000_000_000;
@@ -168,7 +168,10 @@ pub fn configure() -> Result<Option<Config>, Failure> {
         move || listen(inbox),
     );
     if listener.is_none() {
-        klog!("control: no memory for the thread that listens; the host cannot stop the program");
+        report!(
+            crate::log::WARNING,
+            "control: no memory for the thread that listens; the host cannot stop the program"
+        );
     }
     Ok(Some(config))
 }
@@ -270,6 +273,25 @@ pub fn started(process: &Arc<Process>) {
     if let Some((signo, grace_ms)) = pending {
         stop(process.clone(), signo, grace_ms);
     }
+}
+
+/// `LOG`: a line for the host's operator. Nothing when the channel is
+/// not open; a line too long for a message is cut.
+pub fn log(level: u8, args: core::fmt::Arguments) {
+    /// Well under what a frame may carry, and what a person reads.
+    const MAX: usize = 1024;
+    if !OPEN.load(Ordering::Acquire) {
+        return;
+    }
+    let mut message = alloc::format!("{args}");
+    if message.len() > MAX {
+        let mut end = MAX;
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        message.truncate(end);
+    }
+    send(&ToHost::Log { level, message });
 }
 
 /// The program ended with `code`: the last thing the host hears.

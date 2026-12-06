@@ -37,7 +37,7 @@ use crate::mm::frames::{self, Frame};
 use crate::sched::wait::WaitQueue;
 use crate::sync::Mutex;
 use crate::uaccess::UserIo;
-use crate::{klog, sched, time};
+use crate::{klog, report, sched, time};
 
 const PAGE: u64 = PAGE_SIZE as u64;
 // A page of the cache is a block of the file system.
@@ -1662,7 +1662,10 @@ fn flusher() {
             let mut fs = vol.fs.lock();
             if fs.dirty() {
                 if let Err(e) = fs.commit_at(time::realtime_ns()) {
-                    klog!("file system: commit failed: {e:?}; nothing more is written");
+                    report!(
+                        crate::log::ERR,
+                        "file system: commit failed: {e:?}; nothing more is written"
+                    );
                     drop(fs);
                     FLUSHER.store(false, Ordering::Release);
                     ROOM.wake_all();

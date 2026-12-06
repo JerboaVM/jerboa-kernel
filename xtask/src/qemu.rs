@@ -102,7 +102,13 @@ fn spark() -> Result<PathBuf, String> {
         let dir = copy.parent().expect("the copy has a directory");
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         std::fs::copy(&source, &copy).map_err(|e| format!("{}: {e}", source.display()))?;
-        let entitlements = sibling.join("entitlements.plist");
+        // The entitlements of the checkout the binary was built in: with
+        // JK_SPARK that need not be the sibling of this repository.
+        let entitlements = source
+            .ancestors()
+            .map(|dir| dir.join("entitlements.plist"))
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| sibling.join("entitlements.plist"));
         let signed = Command::new("codesign")
             .args(["--sign", "-", "--force", "--entitlements"])
             .arg(&entitlements)

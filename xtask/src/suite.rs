@@ -823,6 +823,42 @@ const TESTS: &[Test] = &[
             ],
         }),
     },
+    // What an operator must see reaches the host as LOG, with its level:
+    // here a system call the kernel lacks, a warning.
+    Test {
+        name: "control-log",
+        program: "ctl",
+        append: "",
+        args: &["missing"],
+        smp: 1,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: false,
+        exit: 3,
+        reject: &["FAIL"],
+        expect: &[
+            "unimplemented system call 400",
+            "ctl: system call 400 gave -1",
+        ],
+        exit_or: &[],
+        fault: "",
+        net: Net::None,
+        mounts: &[],
+        shares: &[],
+        control: Some(&Host {
+            answers: true,
+            hostname: "",
+            env: &[],
+            time: 1_000_000_000,
+            steps: &[],
+            heard: &[
+                "Hello {",
+                "Ready",
+                "Log { level: 4, message: \"unimplemented system call 400",
+                "Exit(3)",
+            ],
+        }),
+    },
     // An orderly stop: acknowledged, the signal to the program, and the
     // status the program chose to end with.
     Test {

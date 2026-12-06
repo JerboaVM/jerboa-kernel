@@ -219,7 +219,10 @@ fn start_program(payload: Option<loader::Image>) {
     let manifest = match fs::disk::root_manifest() {
         Ok(manifest) => manifest.unwrap_or_default(),
         Err(e) => {
-            klog!("the image's manifest cannot be read ({e:?}); not starting");
+            report!(
+                crate::log::ERR,
+                "the image's manifest cannot be read ({e:?}); not starting"
+            );
             shutdown(125);
         }
     };
@@ -273,7 +276,7 @@ fn start_program(payload: Option<loader::Image>) {
         (None, Some(path)) => match loader::Image::open(path) {
             Ok(image) => image,
             Err(e) => {
-                klog!("cannot run {path}: {}", e.name());
+                report!(crate::log::ERR, "cannot run {path}: {}", e.name());
                 shutdown(127);
             }
         },
@@ -304,7 +307,7 @@ fn start_program(payload: Option<loader::Image>) {
     let start = match loader::load(&space, image, &args, &env, seed) {
         Ok(start) => start,
         Err(e) => {
-            klog!("cannot run {name}: {e:?}");
+            report!(crate::log::ERR, "cannot run {name}: {e:?}");
             shutdown(126);
         }
     };
@@ -315,7 +318,7 @@ fn start_program(payload: Option<loader::Image>) {
         match fs::disk::working_directory(cwd) {
             Ok(dir) => *process.cwd.lock() = Some(dir),
             Err(e) => {
-                klog!("cannot start in {cwd}: {}", e.name());
+                report!(crate::log::ERR, "cannot start in {cwd}: {}", e.name());
                 shutdown(126);
             }
         }

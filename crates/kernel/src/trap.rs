@@ -5,7 +5,7 @@ use jk_hal::{TrapFrame, cpu};
 
 use crate::mm::space::FaultError;
 use crate::signal::{self, SigInfo};
-use crate::{klog, sched, syscall};
+use crate::{klog, report, sched, syscall};
 
 /// A system call from the application.
 pub fn syscall(frame: &mut TrapFrame) {
@@ -22,7 +22,8 @@ pub fn user_fault(frame: &mut TrapFrame, fault: Fault) {
             Ok(()) => return,
             Err(FaultError::OutOfMemory) => {
                 // No handler can run without memory either.
-                klog!(
+                report!(
+                    crate::log::ERR,
                     "{} (pid {}): out of memory at {addr:#x}",
                     process.name,
                     process.pid

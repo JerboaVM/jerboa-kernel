@@ -11,7 +11,7 @@ use crate::process::{self, Which};
 use crate::sched::{self, Spawn};
 use crate::signal::SIGCHLD;
 use crate::uaccess::{self, put_u32, put_u64};
-use crate::{arch, futex, klog, mm, time};
+use crate::{arch, futex, mm, report, time};
 
 /// The signal the parent gets when the child ends.
 const CSIGNAL: usize = 0xff;
@@ -49,7 +49,8 @@ pub fn clone(c: &Caller, frame: &TrapFrame, a: [usize; 6]) -> SysResult {
             static REPORTED: core::sync::atomic::AtomicBool =
                 core::sync::atomic::AtomicBool::new(false);
             if !REPORTED.swap(true, Ordering::Relaxed) {
-                klog!(
+                report!(
+                    crate::log::WARNING,
                     "{} (pid {}): clone({flags:#x}) asks for a new process, which {}",
                     c.process.name,
                     c.process.pid,

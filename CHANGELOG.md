@@ -633,3 +633,16 @@ passed; these are the reasons of the other 20):
   expirations after it as overruns. A CPU-time timer looks at the clock
   when it could have expired: never early, late by one look at most
   (HAProxy's watchdog).
+
+Across phases:
+
+- The kernel sends `LOG` on the control channel, with a syslog level,
+  for what the operator of a VM must see even when the console is the
+  program's: a system call it lacks and a `clone` that asks for a
+  process it will not make (warning, 4); a program out of memory, an
+  image that cannot run, a disk that cannot be mounted or a file system
+  that stopped writing (error, 3). Spark writes them to its standard
+  error as `guest: <4> ...`. Test `control-log`; checked by hand under
+  Spark on ARM64.
+- `xtask` signs a Spark given with `JK_SPARK` with the entitlements of
+  the checkout it was built in.

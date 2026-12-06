@@ -31,7 +31,7 @@ use crate::dev::blk::Disk;
 use crate::dev::p9::Channel;
 use crate::sync::{Mutex, MutexGuard};
 use crate::uaccess::UserIo;
-use crate::{klog, time};
+use crate::{klog, report, time};
 
 /// The root directory's inode.
 pub const ROOT: u32 = 2;
@@ -277,7 +277,7 @@ impl Volume {
         cache::flush_all(self, true);
         let mut fs = self.fs.lock();
         if let Err(e) = fs.sync().and_then(|()| fs.checkpoint()) {
-            klog!("file system: the last sync failed: {e:?}");
+            report!(crate::log::ERR, "file system: the last sync failed: {e:?}");
         }
         let [reads, writes, flushes] = self.disk.counts();
         klog!("disk: {reads} reads, {writes} writes, {flushes} flushes");
@@ -840,7 +840,7 @@ pub fn mount_root() {
             VOLUMES.lock().push(ROOT_VOLUME.call_once(|| vol).clone());
             cache::start();
         }
-        Err(e) => klog!("disk 0 cannot be mounted: {e:?}"),
+        Err(e) => report!(crate::log::ERR, "disk 0 cannot be mounted: {e:?}"),
     }
 }
 
