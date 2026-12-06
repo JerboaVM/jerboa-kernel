@@ -34,6 +34,11 @@ cargo xtask syscalls                   # regenerate docs/SYSCALLS.md
 
 `cargo xtask run` exits with the program's exit status.
 
+The kernel to give a VMM, and to `jerboad --jerboa-kernel`, is
+`target/<target>/release/jkernel.boot`: the build without its debug
+sections. `jkernel` beside it keeps them, for gdb and for
+`cargo xtask symbolize`.
+
 A guest of the host's architecture runs with hardware virtualization (HVF on
 macOS, KVM on Linux); the other one is emulated and an order of magnitude
 slower.

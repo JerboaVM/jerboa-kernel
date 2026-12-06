@@ -5,6 +5,7 @@
 //! machines started here are the ones of the VMM contract (`../contract`):
 //! `virt` with GICv3 on ARM64, `q35` booted through PVH on x86_64.
 
+mod boot;
 mod control;
 mod netpeer;
 mod powercut;
@@ -224,7 +225,9 @@ pub fn build_kernel(arch: Arch, release: bool) -> Result<PathBuf, String> {
         c.arg("--release");
     }
     run(&mut c)?;
-    Ok(kernel_path(arch, release))
+    let boot = boot::boot_path(arch, release);
+    boot::make(arch, &kernel_path(arch, release), &boot)?;
+    Ok(boot)
 }
 
 /// The C cross compiler for static glibc programs, if it is installed.

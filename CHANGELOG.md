@@ -642,6 +642,14 @@ the 41 official images start and pass their tests. Not met yet.
   program; what the command line says wins, setting by setting. A
   manifest with both copies damaged stops the boot with status 125;
   a directory that cannot be entered, with 126.
+- `cargo xtask build` writes `jkernel.boot` beside `jkernel`: the same
+  ELF without its debug sections, 1.5 MB instead of 25 MB on ARM64, and
+  the build checks that it loads the same segments, bytes and entry.
+  It is the file to give a VMM (`jerboad --jerboa-kernel`); `jkernel`
+  stays for gdb and for the names of a backtrace. Spark keeps the whole
+  kernel file in memory for the machine's life: with `jkernel` a
+  machine of the jerboa.dev test app took 68 MB on the host, with
+  `jkernel.boot` 44 MB, the C kernel 52 MB (xtask `boot` tests).
 - `burrow manifest IMAGE [--json]` prints it; `burrow dump IMAGE DIR`
   writes the tree of an image back into an empty directory, holes,
   modes, times and hard links kept, nothing written outside `DIR`.
