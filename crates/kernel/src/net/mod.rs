@@ -262,9 +262,41 @@ pub fn init(nets: &[control::Net], dns: &[String]) {
         run,
     );
     assert!(started.is_some(), "no memory for the network thread");
-    // Whoever had this address before is told where it is now.
     for (i, iface) in ifaces().iter().enumerate() {
+        // Whoever had this address before is told where it is now.
         send_arp(i, ARP_REQUEST, BROADCAST, iface.addr);
+        if let Some(gateway) = iface.gateway {
+            ask(i, gateway);
+        }
+    }
+}
+
+/// Asks for `hop`'s address before anything is sent to it. Done for the
+/// gateway when the card comes up: the request is aimed at the gateway,
+/// the one ARP message every stack learns the sender from (the
+/// announcement above is ignored by most). A host that tried to reach this
+/// machine while its card was still coming up got no answer and may only
+/// ask again a second later: Spark's user network does, and the first
+/// connection to a published port waited that second.
+fn ask(index: usize, hop: Ip4) {
+    let fresh = {
+        let mut table = ifaces()[index].neighbours.lock();
+        let fresh = !table.contains_key(&hop);
+        if fresh {
+            table.insert(
+                hop,
+                Neighbour {
+                    mac: None,
+                    at: now_ns(),
+                    tries: 1,
+                    pending: Vec::new(),
+                },
+            );
+        }
+        fresh
+    };
+    if fresh {
+        send_arp(index, ARP_REQUEST, BROADCAST, hop);
     }
 }
 

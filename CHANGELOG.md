@@ -447,6 +447,14 @@ measurement on KVM is pending.
   the host over a wire that loses, repeats and reorders, and fuzzed
   (`net_wire`, `net_tcp`). Checksums and large segments are left to the
   device when it offers them. One pair of queues.
+- The card asks for its gateway when it comes up. The request is aimed
+  at the gateway, the one ARP message every stack learns the sender
+  from. Spark's user network asks for the guest before its card is up
+  when a published port is reached during the boot, gets no answer, and
+  asked again only a second later: the first answer of jerboa-bench's
+  test app came at 1030 ms, now at 42-83 ms (C kernel: 1030). Test
+  `net-jumbo-two-machines`, whose cards now have a gateway as Jerboa's
+  networks do.
 - Sockets as Linux programs use them: `socket`, `bind`, `listen`,
   `accept4`, `connect`, `send*`, `recv*`, `shutdown`, the options the
   standard libraries set, `poll` and `epoll` on them

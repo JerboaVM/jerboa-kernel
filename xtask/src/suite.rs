@@ -2762,6 +2762,26 @@ pub fn run(o: &Options) -> Result<u8, String> {
                 let out = vm.boot(Some(timeout), |_| {});
                 (out, peer.map(|p| p.join().expect("the peer's thread")))
             });
+            // A machine on a network with a gateway asks for it when its card
+            // comes up: the request teaches the gateway its address, which
+            // a gateway that asked first, while the card was not up, would
+            // otherwise wait for (a second on Spark's user network).
+            let silent = switch.as_ref().and_then(|switch| {
+                let cards: Vec<&Card> = vm
+                    .net
+                    .iter()
+                    .chain(peer.as_ref().and_then(|p| p.net.as_ref()))
+                    .collect();
+                cards
+                    .into_iter()
+                    .find(|card| card.gateway != [0; 4] && !switch.asked(card.ip, card.gateway))
+                    .map(|card| {
+                        format!(
+                            "{:?} never asked for its gateway {:?}",
+                            card.ip, card.gateway
+                        )
+                    })
+            });
             drop(switch);
             // What the guest left on its root disk, seen from the host.
             let left = match (&out, t.root) {
@@ -2824,6 +2844,7 @@ pub fn run(o: &Options) -> Result<u8, String> {
                         })
                     }))
                     .or(left.map(|e| format!("the disk afterwards: {e}")))
+                    .or(silent)
                     .or(unreported(t, &out.console))
                     .or((matches!(t.net, Net::Serve(_))
                         && !served.load(std::sync::atomic::Ordering::Acquire))

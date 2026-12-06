@@ -2,7 +2,7 @@
 //! sends back what it is sent, and a client that checks a guest does the
 //! same.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -135,10 +135,12 @@ impl Card {
     }
 
     /// The card of machine `n` on a switch that carries the jumbo frames
-    /// Jerboa's networks on macOS have.
+    /// Jerboa's networks on macOS have, and has a gateway as they do,
+    /// though nobody answers for it here.
     pub fn on_jumbo_switch(socket: &Path, n: u8) -> Card {
         Card {
             mtu: JUMBO_MTU,
+            gateway: JUMBO_GATEWAY,
             ..Card::on_switch(socket, n)
         }
     }
@@ -183,10 +185,17 @@ impl Card {
 /// the others.
 pub struct Switch {
     path: PathBuf,
+    asked: Asked,
 }
+
+/// The ARP requests a switch saw: (who asked, for whom).
+type Asked = Arc<Mutex<HashSet<([u8; 4], [u8; 4])>>>;
 
 /// The MTU of Jerboa's networks on macOS (`netconst.NativeMTU`).
 pub const JUMBO_MTU: u16 = 9000;
+
+/// The gateway of the cards on a jumbo switch.
+pub const JUMBO_GATEWAY: [u8; 4] = [10, 0, 3, 254];
 
 /// The frame of Jerboa's switch that tells Spark it carries whole TSO
 /// frames, so Spark does not cut them into segments of the MTU.
@@ -223,6 +232,8 @@ impl Switch {
         // Spark connects only to a socket nobody else can reach.
         std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
             .map_err(|e| format!("{}: {e}", path.display()))?;
+        let asked: Asked = Arc::default();
+        let heard = asked.clone();
         std::thread::spawn(move || {
             // A port and whether it may be sent frames: on a switch that
             // announces itself, only once the announcement went first,
@@ -239,7 +250,7 @@ impl Switch {
                     ports.push(Some((Arc::new(Mutex::new(writer)), !large)));
                     ports.len() - 1
                 };
-                let (ports, learned) = (ports.clone(), learned.clone());
+                let (ports, learned, heard) = (ports.clone(), learned.clone(), heard.clone());
                 std::thread::spawn(move || {
                     let mut stream = stream;
                     let mut frame = Vec::new();
@@ -259,9 +270,16 @@ impl Switch {
                         }
                         let dst: [u8; 6] = frame[..6].try_into().unwrap();
                         let src: [u8; 6] = frame[6..12].try_into().unwrap();
-                        if u16::from_be_bytes([frame[12], frame[13]]) == CAPS_TYPE {
+                        let kind = u16::from_be_bytes([frame[12], frame[13]]);
+                        if kind == CAPS_TYPE {
                             // Spark's answer to the announcement.
                             continue;
+                        }
+                        // An ARP request: who asked for whom.
+                        if kind == 0x0806 && frame.len() >= 42 && frame[20..22] == [0, 1] {
+                            let who: [u8; 4] = frame[28..32].try_into().unwrap();
+                            let whom: [u8; 4] = frame[38..42].try_into().unwrap();
+                            heard.lock().unwrap().insert((who, whom));
                         }
                         {
                             let mut ports = ports.lock().unwrap();
@@ -305,7 +323,13 @@ impl Switch {
         });
         Ok(Switch {
             path: path.to_path_buf(),
+            asked,
         })
+    }
+
+    /// Whether the machine at `who` asked the switch for `whom`'s address.
+    pub fn asked(&self, who: [u8; 4], whom: [u8; 4]) -> bool {
+        self.asked.lock().unwrap().contains(&(who, whom))
     }
 }
 
