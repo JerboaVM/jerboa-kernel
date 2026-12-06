@@ -8,7 +8,7 @@
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
 use jk_core::block::{BlockDevice, IoError, SECTOR, check_range};
 use jk_core::virtq::Seg;
@@ -103,6 +103,8 @@ pub struct Disk {
     slot: u8,
     /// Requests handed to the device: reads, writes, flushes.
     counts: [AtomicU64; 3],
+    /// A write or a discard was handed to the device since boot.
+    changed: AtomicBool,
 }
 
 /// Most entries of a disk's queue: what `disk.queue=` on the command line
@@ -171,6 +173,7 @@ impl Disk {
             pieces: PIECES_MAX.min(seg_max).min(size.saturating_sub(2)).max(1),
             slot: dev.slot(),
             counts: [const { AtomicU64::new(0) }; 3],
+            changed: AtomicBool::new(false),
         });
         let handler = disk.clone();
         dev.listen(irq, Arc::new(move || handler.interrupt()));
@@ -360,6 +363,9 @@ impl Disk {
                 state.done[slot as usize] = None;
                 let tell = state.vq.queue.needs_notify();
                 drop(state);
+                if kind == T_OUT || kind == T_DISCARD {
+                    self.changed.store(true, Ordering::Release);
+                }
                 if let Some(count) = match kind {
                     T_IN => Some(0),
                     T_OUT => Some(1),
@@ -536,6 +542,13 @@ impl BlockDevice for Disk {
     fn flush(&self) -> Result<(), IoError> {
         if !self.flush {
             // A device without the feature has no cache to empty.
+            return Ok(());
+        }
+        if !self.changed.load(Ordering::Acquire) {
+            // Nothing was ever written or discarded: the cache holds nothing of this
+            // machine's. A disk only read (the root of most programs)
+            // was flushed at every stop, which on Spark is a full sync
+            // of the host's file.
             return Ok(());
         }
         let ticket = self.submit(T_FLUSH, 0, Payload::None)?;

@@ -621,6 +621,9 @@ const TESTS: &[Test] = &[
             "arg 0: /bin/hello-std",
             "arg 1: one",
             "std: ok",
+            // A disk only read is not flushed at the stop: on Spark that
+            // is a full sync of the host's file, 20 ms of every start.
+            " writes, 0 flushes",
         ],
         exit_or: &[],
         fault: "",

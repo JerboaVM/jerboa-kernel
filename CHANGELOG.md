@@ -209,6 +209,12 @@ yet: what follows is the part that exists.
   missing page used to bring 32, so a random read of 4 KiB read 128 KiB
   from the disk: fio's random reads on Spark went from 63 to 103 MiB/s a
   job, above the C kernel's 93 (`jk-core::readahead`, host tests).
+- A disk nothing was written to or discarded from is not flushed at the
+  stop. The root of most programs is only read, and its flush is a full
+  sync of the host's file on Spark: about 20 ms added to one start in
+  two. The start of `jerboa run` (benchmark-regressions, 3 x 20 runs)
+  went from a median of 75-87 ms to 67-72, the C kernel 67 (test
+  `disk-hello`).
 - A writer held back for too many dirty pages first writes a batch of
   its own file, unless the flusher is on that file, and waits only if
   that was not enough. The flusher alone kept at most eight requests in
