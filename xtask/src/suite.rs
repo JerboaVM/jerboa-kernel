@@ -1327,6 +1327,7 @@ const TESTS: &[Test] = &[
             "ok: three hundred connections, a hundred of them at once, each answered",
             "ok: one thread serves twenty connections with epoll",
             "ok: datagrams keep their edges, a connected socket hears only its peer",
+            "ok: UDP sockets that ask share a port, each datagram to the one connected to its sender",
             "ok: an IPv6 socket listens for IPv4, and says there is no way to an IPv6 address",
             "ok: an IPv6-only socket leaves the same IPv4 port to another socket",
             "ok: a port is one listener's, is free once given up, and an address must be the machine's",

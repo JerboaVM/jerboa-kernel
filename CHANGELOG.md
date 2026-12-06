@@ -435,6 +435,10 @@ measurement on KVM is pending.
   between two VMs on Spark stood still for seconds at a time at about
   1 Gbit/s; it now runs at 3.4 Gbit/s with no interval empty (host test
   `a_full_queue_on_the_way_costs_no_timeout`).
+- UDP sockets share a port when each asked to with `SO_REUSEADDR` or
+  `SO_REUSEPORT`, a datagram going to the socket connected to its
+  sender, else to one that is not connected, as on Linux. iperf3 accepts
+  a UDP test that way and timed out without it.
 - `TCP_INFO` reports the connection's state, round-trip time, timeout,
   segment size, congestion window and retransmissions, the rest of
   `struct tcp_info` as 0. It used to be refused, and iperf3, which reads

@@ -277,6 +277,72 @@ fn udp() {
     ok("datagrams keep their edges, a connected socket hears only its peer");
 }
 
+/// A UDP socket bound to `port` of the loopback after asking with
+/// `SO_REUSEADDR` to share it, when `reuse`.
+fn udp_on(port: u16, reuse: bool) -> std::io::Result<UdpSocket> {
+    use std::os::fd::FromRawFd;
+    unsafe extern "C" {
+        fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
+        fn setsockopt(fd: i32, level: i32, name: i32, value: *const i32, len: u32) -> i32;
+        fn bind(fd: i32, addr: *const u8, len: u32) -> i32;
+    }
+    const AF_INET: i32 = 2;
+    const SOCK_DGRAM: i32 = 2;
+    const SOL_SOCKET: i32 = 1;
+    const SO_REUSEADDR: i32 = 2;
+    // SAFETY: plain calls with arguments that outlive them.
+    let fd = unsafe { socket(AF_INET, SOCK_DGRAM, 0) };
+    assert!(fd >= 0);
+    // SAFETY: `fd` is a socket nobody else owns.
+    let sock = unsafe { UdpSocket::from_raw_fd(fd) };
+    let on = 1i32;
+    // SAFETY: `on` is four bytes that live through the call.
+    if reuse && unsafe { setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, 4) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // `struct sockaddr_in` for 127.0.0.1:port.
+    let mut name = [0u8; 16];
+    name[..2].copy_from_slice(&(AF_INET as u16).to_ne_bytes());
+    name[2..4].copy_from_slice(&port.to_be_bytes());
+    name[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    // SAFETY: `name` is the 16 bytes the length says.
+    if unsafe { bind(fd, name.as_ptr(), 16) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(sock)
+}
+
+/// What iperf3 does to accept a UDP test: the socket that heard the
+/// client connects to it, and a new one takes the port for the next
+/// client. Each datagram goes to the socket connected to its sender, the
+/// rest to the one that is not connected.
+fn udp_shared_port() {
+    let first = udp_on(0, true).expect("bind");
+    let port = first.local_addr().unwrap().port();
+    let one = UdpSocket::bind("127.0.0.1:0").unwrap();
+    one.send_to(b"hello", ("127.0.0.1", port)).unwrap();
+    let mut buf = [0u8; 16];
+    let (_, from) = first.recv_from(&mut buf).unwrap();
+    first.connect(from).unwrap();
+    let e = udp_on(port, false).expect_err("a socket that did not ask shares no port");
+    assert_eq!(e.kind(), ErrorKind::AddrInUse);
+    let next = udp_on(port, true).expect("the port is shared with who asks");
+    let two = UdpSocket::bind("127.0.0.1:0").unwrap();
+    two.send_to(b"two", ("127.0.0.1", port)).unwrap();
+    one.send_to(b"one", ("127.0.0.1", port)).unwrap();
+    let (n, from) = next.recv_from(&mut buf).unwrap();
+    assert_eq!((&buf[..n], from), (&b"two"[..], two.local_addr().unwrap()));
+    let n = first.recv(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"one");
+    first.send(b"reply").unwrap();
+    let n = one.recv(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"reply");
+    // Once both are gone the port is free for anyone.
+    drop((first, next));
+    udp_on(port, false).expect("the port was given back");
+    ok("UDP sockets that ask share a port, each datagram to the one connected to its sender");
+}
+
 fn ipv6_names_for_ipv4() {
     let l = TcpListener::bind("[::]:0").expect("bind to any, written as IPv6");
     let port = l.local_addr().unwrap().port();
@@ -657,6 +723,7 @@ fn main() {
             many_connections();
             event_loop();
             udp();
+            udp_shared_port();
             ipv6_names_for_ipv4();
             a_socket_per_family();
             bind_rules();

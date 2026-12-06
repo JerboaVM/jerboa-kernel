@@ -1,7 +1,10 @@
 //! UDP sockets.
 //!
 //! A datagram is small and is copied: into the packet when it is sent,
-//! out of the page it arrived in when it is queued. One socket per port.
+//! out of the page it arrived in when it is queued. Sockets share a port
+//! when every one of them asked to with `SO_REUSEADDR` or `SO_REUSEPORT`:
+//! a datagram goes to the one connected to its sender, else to one that
+//! is not connected, as on Linux.
 //! A datagram larger than the way out carries is refused, not cut into
 //! fragments.
 
@@ -9,6 +12,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use jk_core::abi::errno::Errno;
 use jk_core::net::wire::{Ip4, PROTO_UDP, Sum, UDP_LEN, Udp};
@@ -26,7 +30,8 @@ type Addr = (Ip4, u16);
 const MAX: usize = 65535 - 20 - UDP_LEN;
 const RCV_DEFAULT: usize = 256 * 1024;
 
-static SOCKS: SpinLock<BTreeMap<u16, Arc<UdpSock>>> = SpinLock::new(BTreeMap::new());
+/// The sockets bound to each port, in the order they were bound.
+static SOCKS: SpinLock<BTreeMap<u16, Vec<Arc<UdpSock>>>> = SpinLock::new(BTreeMap::new());
 
 struct Inner {
     local: Addr,
@@ -40,6 +45,9 @@ struct Inner {
 
 pub struct UdpSock {
     pub hub: Arc<PollHub>,
+    /// The port may be shared. Outside `inner`: a bind reads it of the
+    /// other sockets while it holds its own.
+    reuse: AtomicBool,
     inner: SpinLock<Inner>,
 }
 
@@ -54,6 +62,7 @@ impl UdpSock {
     pub fn new() -> Arc<UdpSock> {
         Arc::new(UdpSock {
             hub: Arc::new(PollHub::new()),
+            reuse: AtomicBool::new(false),
             inner: SpinLock::new(Inner {
                 local: (ANY, 0),
                 bound: false,
@@ -82,6 +91,14 @@ impl UdpSock {
         self.inner.lock().rcv_buf
     }
 
+    pub fn set_reuse(&self, on: bool) {
+        self.reuse.store(on, Ordering::Relaxed);
+    }
+
+    pub fn reuse(&self) -> bool {
+        self.reuse.load(Ordering::Relaxed)
+    }
+
     pub fn bind(self: &Arc<Self>, addr: Ip4, port: u16) -> Result<(), Errno> {
         if addr != ANY && addr != [255; 4] && !super::is_local(addr) {
             return Err(Errno::EADDRNOTAVAIL);
@@ -99,12 +116,15 @@ impl UdpSock {
                 .map(|i| (32768 + (start + i) % 28232) as u16)
                 .find(|p| !socks.contains_key(p))
                 .ok_or(Errno::EADDRINUSE)?
-        } else if socks.contains_key(&port) {
+        } else if socks
+            .get(&port)
+            .is_some_and(|held| !(self.reuse() && held.iter().all(|s| s.reuse())))
+        {
             return Err(Errno::EADDRINUSE);
         } else {
             port
         };
-        socks.insert(port, self.clone());
+        socks.entry(port).or_default().push(self.clone());
         inner.local = (addr, port);
         inner.bound = true;
         Ok(())
@@ -239,11 +259,11 @@ impl UdpSock {
         let inner = self.inner.lock();
         if inner.bound {
             let mut socks = SOCKS.lock();
-            if socks
-                .get(&inner.local.1)
-                .is_some_and(|s| Arc::ptr_eq(s, self))
-            {
-                socks.remove(&inner.local.1);
+            if let Some(held) = socks.get_mut(&inner.local.1) {
+                held.retain(|s| !Arc::ptr_eq(s, self));
+                if held.is_empty() {
+                    socks.remove(&inner.local.1);
+                }
             }
         }
     }
@@ -260,15 +280,30 @@ impl UdpSock {
 
 /// A datagram arrived.
 pub fn input(src: Ip4, dst: Ip4, h: &Udp, data: Bytes) {
-    let Some(sock) = SOCKS.lock().get(&h.dst).cloned() else {
+    let Some(held) = SOCKS.lock().get(&h.dst).cloned() else {
         return;
     };
     let from = (src, h.src);
+    // The socket connected to the sender, else the first that takes
+    // anyone's.
+    let mut best: Option<(bool, &Arc<UdpSock>)> = None;
+    for sock in &held {
+        let inner = sock.inner.lock();
+        let for_it = inner.local.0 == ANY || inner.local.0 == dst || dst == [255; 4];
+        let connected = inner.remote == Some(from);
+        if for_it
+            && (connected || inner.remote.is_none())
+            && best.is_none_or(|(c, _)| !c && connected)
+        {
+            best = Some((connected, sock));
+        }
+    }
+    let Some((_, sock)) = best else {
+        return;
+    };
     {
         let mut inner = sock.inner.lock();
-        let for_it = inner.local.0 == ANY || inner.local.0 == dst || dst == [255; 4];
-        let from_peer = inner.remote.is_none_or(|r| r == from);
-        if !for_it || !from_peer || inner.shut_rd || inner.queued + data.len() > inner.rcv_buf {
+        if inner.shut_rd || inner.queued + data.len() > inner.rcv_buf {
             return;
         }
         let mut copy = vec![0u8; data.len()];

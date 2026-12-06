@@ -843,6 +843,7 @@ pub fn setsockopt(
                 let on = int()? != 0;
                 t.set_options(|o| o.reuse = on);
             }
+            (SOL_SOCKET, SO_REUSEADDR | SO_REUSEPORT, Proto::Udp(u)) => u.set_reuse(int()? != 0),
             (SOL_SOCKET, SO_KEEPALIVE, Proto::Tcp(t)) => {
                 let on = int()? != 0;
                 t.set_options(|o| o.keepalive = on);
@@ -867,11 +868,7 @@ pub fn setsockopt(
             }
             // Accepted: what they ask for is how this kernel behaves, or
             // changes nothing an application in a VM can observe.
-            (
-                SOL_SOCKET,
-                SO_REUSEADDR | SO_REUSEPORT | SO_BROADCAST | SO_KEEPALIVE | SO_SNDBUF | SO_LINGER,
-                _,
-            ) => {
+            (SOL_SOCKET, SO_BROADCAST | SO_KEEPALIVE | SO_SNDBUF | SO_LINGER, _) => {
                 int().or_else(|e| if name == SO_LINGER { Ok(0) } else { Err(e) })?;
             }
             (IPPROTO_TCP, TCP_NODELAY, Proto::Tcp(t)) => {
@@ -1004,9 +1001,10 @@ pub fn getsockopt(
             (SOL_SOCKET, SO_ACCEPTCONN) => {
                 int(i32::from(s.tcp().is_some_and(|t| t.is_listening())))
             }
-            (SOL_SOCKET, SO_REUSEADDR | SO_REUSEPORT) => {
-                int(i32::from(opts.is_some_and(|o| o.reuse)))
-            }
+            (SOL_SOCKET, SO_REUSEADDR | SO_REUSEPORT) => int(i32::from(match &s.proto {
+                Proto::Tcp(_) => opts.is_some_and(|o| o.reuse),
+                Proto::Udp(u) => u.reuse(),
+            })),
             (SOL_SOCKET, SO_KEEPALIVE) => int(i32::from(opts.is_some_and(|o| o.keepalive))),
             (SOL_SOCKET, SO_SNDBUF) => int(opts.map_or(212_992, |o| o.snd_buf as i32)),
             (SOL_SOCKET, SO_RCVBUF) => int(match &s.proto {
