@@ -240,7 +240,18 @@ fn posix_timers() {
         std::hint::black_box((0..1000).sum::<u64>());
     }
     let used = clock_ns(CLOCK_THREAD_CPUTIME_ID) - start;
+    let mut left = spec_ms(0, 0);
+    unsafe { timer_gettime(id, &mut left) };
     let (got, info) = take(0);
+    // What a failure on one machine needs to be understood elsewhere:
+    // whether the clock moved, the timer still waits, or the signal was
+    // sent and lost.
+    println!(
+        "posix_timers: thread CPU {} ms in {} ms of wall time, {} ms left on the timer, signal {got}",
+        used / 1_000_000,
+        wall.elapsed().as_millis(),
+        (left.value.sec * 1_000_000_000 + left.value.nsec) / 1_000_000,
+    );
     check(
         "and fires once it has run for that long",
         got == SIGUSR1 && info.code == SI_TIMER && used >= 25_000_000,
