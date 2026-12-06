@@ -20,6 +20,7 @@ pub const TYPE_CONSOLE: u16 = 3;
 pub const TYPE_ENTROPY: u16 = 4;
 pub const TYPE_BALLOON: u16 = 5;
 pub const TYPE_9P: u16 = 9;
+pub const TYPE_VSOCK: u16 = 19;
 
 /// Buffers may be described in a table of their own.
 pub const F_INDIRECT_DESC: u64 = 1 << 28;

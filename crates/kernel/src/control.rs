@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use jk_core::control::{Config, FEATURE_SIGNAL, Frames, ToGuest, ToHost, VERSION};
 use jk_hal::sync::{Once, SpinLock};
 
-use crate::dev::port::Port;
+use crate::dev::Stream;
 use crate::process::Process;
 use crate::signal::{self, SigInfo};
 use crate::{klog, report, sched};
@@ -26,7 +26,7 @@ use crate::{klog, report, sched};
 /// How long the host has to answer `HELLO`.
 const CONFIG_WAIT_NS: u64 = 5_000_000_000;
 
-static PORT: Once<Arc<Port>> = Once::new();
+static PORT: Once<Arc<dyn Stream>> = Once::new();
 /// `HELLO` was sent and answered: the host follows what the kernel says.
 static OPEN: AtomicBool = AtomicBool::new(false);
 static HOSTNAME: Once<String> = Once::new();
@@ -44,8 +44,8 @@ static PROGRAM: SpinLock<Program> = SpinLock::new(Program {
     pending: None,
 });
 
-/// Takes the port the channel runs over. The first one found is it.
-pub fn attach(port: Arc<Port>) {
+/// Takes the stream the channel runs over. The first one found is it.
+pub fn attach(port: Arc<dyn Stream>) {
     PORT.call_once(|| port);
 }
 
@@ -75,7 +75,11 @@ struct Inbox {
 impl Inbox {
     /// The next message, waiting until `deadline` for the bytes of it.
     /// `Ok(None)` when the time passed first.
-    fn next(&mut self, port: &Port, deadline: Option<u64>) -> Result<Option<ToGuest>, Failure> {
+    fn next(
+        &mut self,
+        port: &dyn Stream,
+        deadline: Option<u64>,
+    ) -> Result<Option<ToGuest>, Failure> {
         loop {
             let mut input = &self.bytes[self.at..];
             let before = input.len();
@@ -136,7 +140,7 @@ pub fn configure() -> Result<Option<Config>, Failure> {
     };
     let deadline = jk_hal::time::now_ns() + CONFIG_WAIT_NS;
     let config = loop {
-        match inbox.next(port, Some(deadline)) {
+        match inbox.next(port.as_ref(), Some(deadline)) {
             Ok(Some(ToGuest::Config(config))) => break config,
             Ok(Some(ToGuest::Ping(_))) => {}
             // Nothing else comes before the configuration.
@@ -182,7 +186,7 @@ fn listen(mut inbox: Inbox) {
         return;
     };
     loop {
-        match inbox.next(port, None) {
+        match inbox.next(port.as_ref(), None) {
             Ok(Some(ToGuest::Shutdown {
                 id,
                 grace_ms,

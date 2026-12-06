@@ -27,6 +27,8 @@ pub struct Bus {
     /// per device.
     ecam: Mmio,
     window: (u64, u64),
+    /// Where ranges the VMM placed above 4 GiB are kept.
+    high: (u64, u64),
 }
 
 /// A device found on the bus.
@@ -43,6 +45,7 @@ impl Bus {
         Bus {
             ecam: Mmio::map(host.ecam, 1 << 20),
             window: (host.mmio.0, host.mmio.0.saturating_add(host.mmio.1)),
+            high: (host.high.0, host.high.0.saturating_add(host.high.1)),
         }
     }
 
@@ -162,23 +165,28 @@ impl Bus {
             self.write16(slot, OFFSET_COMMAND, command);
         }
 
-        // Keep what the VMM placed well: inside the window, aligned, and
-        // clear of the ranges kept before it.
+        // Keep what the VMM placed well: inside the window, or a wide
+        // range in the high window and clear of RAM; aligned; and clear of
+        // the ranges kept before it.
         let (start, end) = self.window;
+        let inside = |addr: u64, size: u64, (start, end): (u64, u64)| {
+            addr >= start && addr.checked_add(size).is_some_and(|e| e <= end)
+        };
         for i in 0..ranges.len() {
             let r = &ranges[i];
-            let fits = r.addr >= start
-                && r.addr.checked_add(r.size).is_some_and(|e| e <= end)
-                && r.addr % r.size == 0;
+            let high = r.wide
+                && inside(r.addr, r.size, self.high)
+                && !jk_hal::boot::is_ram(r.addr, r.addr + r.size);
+            let fits = (inside(r.addr, r.size, self.window) || high) && r.addr % r.size == 0;
             let clear = ranges[..i]
                 .iter()
                 .all(|o| !o.placed || o.addr + o.size <= r.addr || r.addr + r.size <= o.addr);
             ranges[i].placed = fits && clear;
         }
-        // Place the rest above them.
+        // Place the rest above them, in the window.
         let mut next = ranges
             .iter()
-            .filter(|r| r.placed)
+            .filter(|r| r.placed && r.addr < end)
             .map(|r| r.addr + r.size)
             .max()
             .unwrap_or(start);

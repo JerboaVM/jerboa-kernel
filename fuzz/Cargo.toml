@@ -107,3 +107,10 @@ path = "fuzz_targets/uses.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "vsock"
+path = "fuzz_targets/vsock.rs"
+test = false
+doc = false
+bench = false

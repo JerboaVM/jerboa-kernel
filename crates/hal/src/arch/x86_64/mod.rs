@@ -574,6 +574,11 @@ pub(crate) fn exit(code: i32) -> ! {
     // VM ends with status `(code << 1) | 1`.
     // SAFETY: writing the exit port ends the VM.
     unsafe { outb(0x501, code as u8) };
+    // A machine without that port, Firecracker's, ends at the keyboard
+    // controller's reset: the status then reaches the host only over the
+    // control channel, which `jk-kernel` closes first.
+    // SAFETY: pulsing the reset line ends or restarts the VM.
+    unsafe { outb(0x64, 0xfe) };
     halt()
 }
 

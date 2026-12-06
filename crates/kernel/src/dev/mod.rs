@@ -20,8 +20,22 @@ pub mod pci;
 pub mod port;
 pub mod selftest;
 pub mod virtio;
+pub mod vsock;
 
 pub type Handler = Arc<dyn Fn() + Send + Sync>;
+
+/// Two streams of bytes to the host, which the control channel runs
+/// over: the console port of the contract, or a vsock connection.
+pub trait Stream: Send + Sync {
+    /// Appends to `out` what the host has sent, waiting for some until
+    /// `deadline` (nanoseconds since boot; `None` for ever). `Ok(0)` when
+    /// the time passed first.
+    fn receive(&self, out: &mut Vec<u8>, deadline: Option<u64>) -> Result<usize, port::Closed>;
+    /// Sends `bytes`, whole, and waits until the host has taken them.
+    fn send(&self, bytes: &[u8]) -> Result<(), port::Closed>;
+    /// Gives the stream up: whoever waits on it stops.
+    fn close(&self);
+}
 
 /// Devices that may share one wired interrupt.
 const SHARED_MAX: usize = 8;
@@ -78,6 +92,7 @@ pub fn init(boot: &BootInfo) {
     let mut disks = Vec::new();
     let mut shares = Vec::new();
     let mut control = false;
+    let mut vsock = None;
     if let Some(host) = boot.pci {
         let bus: &'static pci::Bus =
             alloc::boxed::Box::leak(alloc::boxed::Box::new(pci::Bus::new(host)));
@@ -128,8 +143,18 @@ pub fn init(boot: &BootInfo) {
                         klog!("virtio-balloon in slot {slot}: {e:?}");
                     }
                 }
+                // The control channel when there is no console: kept for
+                // after the scan, which may find one in a later slot.
+                virtio::TYPE_VSOCK if vsock.is_none() => vsock = Some(function),
                 // Drivers of later phases.
                 _ => {}
+            }
+        }
+        if !control && let Some(function) = vsock {
+            let slot = function.slot;
+            match vsock::Socket::start(bus, function) {
+                Ok(socket) => crate::control::attach(socket),
+                Err(e) => klog!("virtio-vsock in slot {slot}: {e:?}"),
             }
         }
     }

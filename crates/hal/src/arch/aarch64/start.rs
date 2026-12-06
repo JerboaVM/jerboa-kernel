@@ -221,17 +221,22 @@ extern "C" fn jk_hal_start(x0: u64) -> ! {
             // says what kind), the address the CPU sees and the size.
             let parent = cells.address as usize;
             let width = 12 + parent * 4 + 8;
-            let mmio = host.prop("ranges")?.chunks_exact(width).find_map(|range| {
-                let kind = fdt::read_cells(range, 0, 1)? >> 24 & 3;
-                let start = fdt::read_cells(range, 12, parent)?;
-                let len = fdt::read_cells(range, 12 + parent * 4, 2)?;
-                // 32-bit memory space: every register block fits there.
-                (kind == 2 && start.checked_add(len)? <= 1 << 32).then_some((start, len))
-            })?;
+            let range_of = |want: u64| {
+                host.prop("ranges")?.chunks_exact(width).find_map(|range| {
+                    let kind = fdt::read_cells(range, 0, 1)? >> 24 & 3;
+                    let start = fdt::read_cells(range, 12, parent)?;
+                    let len = fdt::read_cells(range, 12 + parent * 4, 2)?;
+                    start.checked_add(len)?;
+                    (kind == want).then_some((start, len))
+                })
+            };
+            // 32-bit memory space: every register block fits there.
+            let mmio = range_of(2).filter(|&(start, len)| start + len <= 1 << 32)?;
             Some(boot::PciHost {
                 ecam: PhysAddr(ecam),
                 buses: (ecam_len >> 20).clamp(1, 256) as u32,
                 mmio,
+                high: range_of(3).unwrap_or((0, 0)),
             })
         });
 

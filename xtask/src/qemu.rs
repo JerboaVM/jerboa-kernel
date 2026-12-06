@@ -1,5 +1,5 @@
-//! Starting a VM, under QEMU or under Spark (the Jerboa VMM), and reading
-//! its console.
+//! Starting a VM, under QEMU, under Spark (the Jerboa VMM) or under
+//! Firecracker, and reading its console.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -44,6 +44,7 @@ fn arm_payload_addr(mem_mib: u32, size: u64) -> Result<u64, String> {
 pub enum VmmKind {
     Qemu,
     Spark,
+    Firecracker,
 }
 
 /// The VMM a VM runs on.
@@ -51,6 +52,9 @@ pub enum Vmm {
     Qemu,
     /// The path of a Spark binary that can start VMs.
     Spark(PathBuf),
+    /// The path of a Firecracker binary, which starts VMs on Linux with
+    /// KVM and has PCI (1.13 and later).
+    Firecracker(PathBuf),
 }
 
 impl Vmm {
@@ -65,6 +69,7 @@ impl Vmm {
         let needs_spark = arch == Arch::Aarch64 && disks;
         match asked {
             Some(VmmKind::Qemu) => Ok(Vmm::Qemu),
+            Some(VmmKind::Firecracker) => firecracker(arch).map(Vmm::Firecracker),
             None if !needs_spark => Ok(Vmm::Qemu),
             _ if arch != Arch::host() => Err(format!(
                 "Spark only runs {} guests here",
@@ -74,6 +79,32 @@ impl Vmm {
         }
     }
 }
+
+/// Finds a Firecracker binary: `$JK_FIRECRACKER`, or `firecracker` on the
+/// path. It runs x86_64 guests only: its ARM64 machine loads a Linux
+/// `Image`, takes message-signalled interrupts through an ITS and has a
+/// 16550 for a console, none of which the kernel has.
+fn firecracker(arch: Arch) -> Result<PathBuf, String> {
+    if !cfg!(target_os = "linux") || !Path::new("/dev/kvm").exists() {
+        return Err("Firecracker runs on Linux with KVM".into());
+    }
+    if arch != Arch::X86_64 || Arch::host() != Arch::X86_64 {
+        return Err("the kernel boots on Firecracker on x86_64 only".into());
+    }
+    if let Some(path) = std::env::var_os("JK_FIRECRACKER") {
+        return Ok(PathBuf::from(path));
+    }
+    std::env::var_os("PATH")
+        .iter()
+        .flat_map(std::env::split_paths)
+        .map(|dir| dir.join("firecracker"))
+        .find(|p| p.is_file())
+        .ok_or_else(|| "no firecracker on the path (set JK_FIRECRACKER)".into())
+}
+
+/// The vsock port of the host the kernel connects its control channel
+/// to when the machine has no console device: Firecracker's.
+const CONTROL_PORT: u32 = 0x4a4b_4354;
 
 /// Finds a Spark binary and makes it able to start VMs.
 fn spark() -> Result<PathBuf, String> {
@@ -220,7 +251,84 @@ impl Vm<'_> {
         match self.vmm {
             Vmm::Qemu => self.qemu(),
             Vmm::Spark(spark) => self.spark(spark),
+            Vmm::Firecracker(firecracker) => self.firecracker(firecracker),
         }
+    }
+
+    /// Firecracker with its devices on PCI, configured from a file. Its
+    /// serial port is the console; the kernel reaches the control
+    /// channel over vsock.
+    fn firecracker(&self, firecracker: &Path) -> Result<Command, String> {
+        if !self.shares.is_empty() {
+            return Err("Firecracker has no virtio-9p".into());
+        }
+        let quote = |p: &Path| format!("{:?}", p.display().to_string());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        // Firecracker's own options first: its PCI root port and serial
+        // driver take none of the kernel's.
+        let cmdline = self.cmdline(&format!("time={now} "))?;
+        let mut boot = format!(
+            r#""kernel_image_path":{},"boot_args":{:?}"#,
+            quote(self.kernel),
+            cmdline
+        );
+        if let Some(payload) = self.payload {
+            boot.push_str(&format!(r#","initrd_path":{}"#, quote(payload)));
+        }
+        let drives: Vec<String> = self
+            .disks
+            .iter()
+            .enumerate()
+            .map(|(i, disk)| {
+                format!(
+                    r#"{{"drive_id":"disk{i}","path_on_host":{},"is_root_device":{},"is_read_only":false}}"#,
+                    quote(disk),
+                    i == 0
+                )
+            })
+            .collect();
+        let mut config = format!(
+            r#"{{"boot-source":{{{boot}}},"drives":[{}],"machine-config":{{"vcpu_count":{},"mem_size_mib":{}}}"#,
+            drives.join(","),
+            self.smp,
+            self.mem_mib
+        );
+        if let Some(card) = &self.net {
+            use crate::netpeer::Link;
+            let Link::Tap(tap) = &card.link else {
+                return Err("Firecracker's network is a tap device: --net-tap".into());
+            };
+            let mac = card.mac.map(|b| format!("{b:02x}")).join(":");
+            config.push_str(&format!(
+                r#","network-interfaces":[{{"iface_id":"net0","host_dev_name":{tap:?},"guest_mac":"{mac}"}}]"#
+            ));
+        }
+        if self.control().is_some() {
+            // Firecracker connects a guest's connection to port P to
+            // `uds_path` followed by `_P`: the harness listens there.
+            let socket = self.control_socket();
+            let uds = socket
+                .to_str()
+                .and_then(|s| s.strip_suffix(&format!("_{CONTROL_PORT}")))
+                .ok_or("the control socket's path does not end in its port")?;
+            config.push_str(&format!(r#","vsock":{{"guest_cid":3,"uds_path":{uds:?}}}"#));
+            let _ = std::fs::remove_file(uds);
+        }
+        config.push('}');
+        let path = self.net_file().with_extension("fc.json");
+        write_creating(&path, &config)?;
+        let mut c = Command::new(firecracker);
+        c.args([
+            "--no-api",
+            "--enable-pci",
+            "--level",
+            "Warning",
+            "--config-file",
+        ])
+        .arg(&path);
+        Ok(c)
     }
 
     fn spark(&self, spark: &Path) -> Result<Command, String> {
@@ -491,7 +599,8 @@ impl Vm<'_> {
             .map(|(i, (label, path))| jk_core::control::Mount {
                 class: jk_core::control::MOUNT_VOLUME,
                 read_only: false,
-                slot: if i % 2 == 0 {
+                // Firecracker puts devices in slots of its own choosing.
+                slot: if i % 2 == 0 && matches!(self.vmm, Vmm::Qemu) {
                     DISK_SLOT + 1 + i as u8
                 } else {
                     0
@@ -519,12 +628,16 @@ impl Vm<'_> {
     /// Where the control channel's socket is: short, because a socket's
     /// path has little room, and this VM's own.
     fn control_socket(&self) -> PathBuf {
-        std::env::temp_dir().join(format!(
+        let mut name = format!(
             "jk-{}-{}-{}.ctl",
             std::process::id(),
             self.arch.name(),
             self.number()
-        ))
+        );
+        if matches!(self.vmm, Vmm::Firecracker(_)) {
+            name.push_str(&format!("_{CONTROL_PORT}"));
+        }
+        std::env::temp_dir().join(name)
     }
 
     /// What tells this VM's files from those of another the same harness
@@ -553,7 +666,7 @@ impl Vm<'_> {
         let mut command = self.command()?;
         // Before the VMM starts: it connects as it does.
         let mut session = match self.control() {
-            Some(host) if matches!(self.vmm, Vmm::Qemu) => Some(Session::listen(
+            Some(host) if !matches!(self.vmm, Vmm::Spark(_)) => Some(Session::listen(
                 &self.control_socket(),
                 host,
                 self.net.as_ref(),
@@ -630,8 +743,10 @@ impl Vm<'_> {
             .iter()
             .rev()
             .find_map(|l| l.strip_prefix("jk: exit ")?.trim().parse().ok());
-        // What the VMM was told about its network, if it was a file.
+        // What the VMM was told about its network, or all of its
+        // configuration, if it was a file.
         let _ = std::fs::remove_file(self.net_file());
+        let _ = std::fs::remove_file(self.net_file().with_extension("fc.json"));
         Ok(Outcome {
             console,
             heard: session.map(Session::finish).unwrap_or_default(),

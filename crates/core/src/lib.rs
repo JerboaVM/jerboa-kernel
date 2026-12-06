@@ -30,3 +30,4 @@ pub mod runset;
 pub mod tfs;
 pub mod vdso;
 pub mod virtq;
+pub mod vsock;

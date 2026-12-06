@@ -136,6 +136,15 @@ pub struct PciHost {
     pub buses: u32,
     /// The window device registers are placed in: start and length.
     pub mmio: (u64, u64),
+    /// Where the VMM may have placed 64-bit registers itself (start and
+    /// length; empty for nowhere): kept there, but the kernel places
+    /// nothing there. Firecracker puts every register block above 4 GiB.
+    pub high: (u64, u64),
+}
+
+/// Whether any of the physical range `start..end` is RAM.
+pub fn is_ram(start: u64, end: u64) -> bool {
+    crate::arch::is_ram(start, end)
 }
 
 /// Most seed bytes kept from the VMM.

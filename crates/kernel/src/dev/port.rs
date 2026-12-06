@@ -134,7 +134,7 @@ impl Port {
     /// Appends to `out` what the device has sent, waiting for some until
     /// `deadline` (nanoseconds since boot; `None` for ever). `Ok(0)` when
     /// the time passed first.
-    pub fn receive(&self, out: &mut Vec<u8>, deadline: Option<u64>) -> Result<usize, Closed> {
+    fn receive(&self, out: &mut Vec<u8>, deadline: Option<u64>) -> Result<usize, Closed> {
         loop {
             let mut got = 0;
             let notify = {
@@ -184,7 +184,7 @@ impl Port {
     }
 
     /// Sends `bytes`, whole, and waits until the device has taken them.
-    pub fn send(&self, bytes: &[u8]) -> Result<(), Closed> {
+    fn send(&self, bytes: &[u8]) -> Result<(), Closed> {
         let _one = self.sending.lock();
         for piece in bytes.chunks(PAGE_SIZE) {
             self.tx_buffer.write(0, piece);
@@ -236,9 +236,23 @@ impl Port {
     }
 
     /// Gives the port up: whoever waits on it stops.
-    pub fn close(&self) {
+    fn close(&self) {
         self.rx.lock().closed = true;
         self.tx.lock().closed = true;
         self.interrupt();
+    }
+}
+
+impl super::Stream for Port {
+    fn receive(&self, out: &mut Vec<u8>, deadline: Option<u64>) -> Result<usize, Closed> {
+        Port::receive(self, out, deadline)
+    }
+
+    fn send(&self, bytes: &[u8]) -> Result<(), Closed> {
+        Port::send(self, bytes)
+    }
+
+    fn close(&self) {
+        Port::close(self)
     }
 }

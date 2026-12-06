@@ -403,7 +403,12 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 o.vmm = Some(match value("--vmm")?.as_str() {
                     "qemu" => qemu::VmmKind::Qemu,
                     "spark" => qemu::VmmKind::Spark,
-                    other => return Err(format!("--vmm: {other:?} is not qemu or spark")),
+                    "firecracker" => qemu::VmmKind::Firecracker,
+                    other => {
+                        return Err(format!(
+                            "--vmm: {other:?} is not qemu, spark or firecracker"
+                        ));
+                    }
                 })
             }
             "--disk" => o.disks.push(PathBuf::from(value("--disk")?)),
@@ -466,10 +471,13 @@ cargo xtask <command> [options]
   --smp N  --mem MiB          virtual CPUs (4) and memory (256)
   --append 'OPTIONS'          kernel options: trace=sched,syscall,mm,irq,proc,all,echo
                               env.KEY=VALUE  dump
-  --vmm qemu|spark            the VMM. Default: QEMU, except for ARM64 VMs with
+  --vmm qemu|spark|firecracker
+                              the VMM. Default: QEMU, except for ARM64 VMs with
                               disks, which need Spark (QEMU's ARM64 machine has
                               no message-signalled interrupts under HVF). Spark
-                              is ../spark/target/{release,debug}/spark or $JK_SPARK
+                              is ../spark/target/{release,debug}/spark or $JK_SPARK.
+                              firecracker: x86_64 on Linux with KVM, version 1.13
+                              or later; $JK_FIRECRACKER or firecracker on the path
   --disk IMAGE                run: attach a disk image (repeatable; first is root)
   --mount LABEL:/PATH         run: mount a volume there (repeatable; the first is
                               the disk after the root disk, and LABEL the label

@@ -664,6 +664,24 @@ Across phases:
   so the server stopped at start ("could not open directory
   \"pg_notify\""). Checked by `disk-files` on both architectures and by
   `scripts/postgres.sh --arch x86_64`.
+- Boots on Firecracker on x86_64 (1.13 and later, with `--enable-pci`).
+  Firecracker has no virtio-console, so on a machine without one the
+  control channel runs over virtio-vsock: a stream connection to port
+  `0x4a4b4354` of the host, with the same frames (`dev/vsock.rs`; the
+  header and the credit of the connection in `jk-core::vsock`, host
+  tests and fuzz target `vsock`). A range a VMM placed above 4 GiB is
+  kept when it is 64-bit, aligned and clear of RAM: Firecracker puts
+  every register block at 256 GiB, which the kernel used to leave
+  unused. On x86_64 without the debug exit port the kernel powers off by
+  the keyboard controller's reset, which ends Firecracker. `cargo xtask
+  test --vmm firecracker` runs the suite there (`$JK_FIRECRACKER` or
+  `firecracker` on the path), without the tests of the user network,
+  the switch, 9p and the balloon, which Firecracker does not have. Not
+  on ARM64: Firecracker's machine there loads a Linux `Image`, takes
+  message-signalled interrupts through an ITS and has a 16550 for a
+  console, none of which the kernel has.
+  Checked on ARM64 that nothing else changed (Spark 70/0/8, QEMU
+  74/0/4). Not yet run on Firecracker.
 - Free page reporting. With a virtio-balloon that offers it (slot 4 of
   the contract; Spark with `memory_reclaim`, QEMU with
   `free-page-reporting=on`), the kernel tells the host about free blocks

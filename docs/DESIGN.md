@@ -560,7 +560,16 @@ The channel is the virtio console in PCI slot 1. Its format (frames of
 host's tests and under a fuzzer; `dev/port.rs` moves the bytes and
 `control.rs` in the kernel decides what they mean.
 
-- A machine without the device runs as before: program and environment
+- On a machine without the console but with a virtio-vsock device,
+  Firecracker's, the channel is a stream connection to port `0x4a4b4354`
+  ("JKCT") of the host (CID 2), opened when the device is found. The
+  frames are the same. `jk-core::vsock` keeps the connection's
+  bookkeeping: the kernel offers the host 64 KiB, sends no more than the
+  host has room for, asks for room when it has none, and closes the
+  channel on a packet that breaks the rules or on the device's transport
+  reset. A host that refuses the connection or does not answer within
+  five seconds leaves the kernel without a channel.
+- A machine without either device runs as before: program and environment
   from the command line, the status on the console.
 - With the device, the kernel says `HELLO` before the program is loaded and
   waits five seconds for `CONFIG`. Without an answer, or with one it cannot

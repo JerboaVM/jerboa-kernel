@@ -2503,6 +2503,19 @@ pub fn run(o: &Options) -> Result<u8, String> {
                     skipped += 1;
                     continue;
                 }
+                // Firecracker has none of the harness's networks, no
+                // 9p, and a balloon the kernel is not tested with.
+                Ok(Vmm::Firecracker(_))
+                    if !matches!(t.net, Net::None)
+                        || !t.shares.is_empty()
+                        || t.program == "reclaim" =>
+                {
+                    println!(
+                        "SKIP  {label}: Firecracker has no user network, switch, 9p or tested balloon"
+                    );
+                    skipped += 1;
+                    continue;
+                }
                 Ok(Vmm::Qemu) if t.program == "reclaim" && !crate::qemu::balloon(arch) => {
                     println!(
                         "SKIP  {label}: this QEMU's virtio-balloon has no free page reporting or no vectors property"

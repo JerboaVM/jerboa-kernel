@@ -275,6 +275,15 @@ fn find_table(rsdp: u64, signature: &[u8; 4]) -> Option<&'static [u8]> {
 /// fixes it, and it is free on the QEMU machine the tests use as well.
 const PCI_MMIO: (u64, u64) = (0xc000_0000, 0x2000_0000);
 
+/// Bits of a physical address the CPU has.
+fn phys_bits() -> u32 {
+    if super::cpuid(0x8000_0000, 0)[0] >= 0x8000_0008 {
+        (super::cpuid(0x8000_0008, 0)[0] & 0xff).clamp(32, 52)
+    } else {
+        36
+    }
+}
+
 /// Reads where the PCI configuration space is from the MCFG table.
 fn find_pci(rsdp: u64) -> Option<boot::PciHost> {
     let mcfg = find_table(rsdp, b"MCFG")?;
@@ -286,6 +295,7 @@ fn find_pci(rsdp: u64) -> Option<boot::PciHost> {
             ecam: PhysAddr(base),
             buses: u32::from(last) + 1,
             mmio: PCI_MMIO,
+            high: (1 << 32, (1u64 << phys_bits()).saturating_sub(1 << 32)),
         })
     })
 }
