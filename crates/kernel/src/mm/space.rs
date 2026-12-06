@@ -105,6 +105,12 @@ impl Mapping {
 }
 
 impl Backing {
+    /// Whether the pages are somebody's besides the address space that
+    /// maps them: a write goes to them, not to a copy.
+    fn is_shared(&self) -> bool {
+        matches!(self, Backing::File { shared: true, .. })
+    }
+
     /// What backs the memory `skip` bytes into a mapping backed by this.
     fn after(&self, skip: usize) -> Backing {
         match self {
@@ -282,6 +288,91 @@ impl AddressSpace {
             }),
             id: NEXT_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
         }))
+    }
+
+    /// A copy of this address space for a new process (`fork`): the same
+    /// mappings, and the same frames until one of the two writes to a
+    /// page, which then gets its own. `None` without memory for the page
+    /// table.
+    pub fn fork(&self) -> Option<Arc<Self>> {
+        let mut inner = self.inner.lock();
+        let mut copy = Inner {
+            table: PageTable::new()?,
+            mappings: inner.mappings.clone(),
+            hidden: BTreeMap::new(),
+            brk_start: inner.brk_start,
+            brk: inner.brk,
+            layout: inner.layout,
+            shared: true,
+        };
+        let Inner {
+            table,
+            mappings,
+            hidden,
+            shared,
+            ..
+        } = &mut *inner;
+        // From here on a page of either may be the other's as well.
+        *shared = true;
+        let mut complete = true;
+        for (start, m) in mappings.iter() {
+            // A page of a shared mapping is not copied on a write: the
+            // copy finds it again when it touches it, as this one did.
+            if m.backing.is_shared() {
+                continue;
+            }
+            table.update(*start, m.end, &mut |va, pa, prot| {
+                if !complete {
+                    return None;
+                }
+                let read_only = prot.without(Prot::WRITE).without(Prot::USER);
+                let frame = Frame::share(pa);
+                match copy.table.map(va, pa, read_only) {
+                    Ok(()) => {
+                        let _ = frame.into_raw();
+                    }
+                    Err(_) => {
+                        complete = false;
+                        return None;
+                    }
+                }
+                prot.contains(Prot::WRITE).then_some(read_only)
+            });
+        }
+        if !complete {
+            // What was copied goes with `copy`; the pages made read-only
+            // here become writable again at their next write.
+            return None;
+        }
+        for (va, frame) in hidden.iter() {
+            copy.hidden.insert(*va, frame.clone());
+        }
+        drop(inner);
+        let copy = Arc::new(Self {
+            inner: SpinLock::new(copy),
+            id: NEXT_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+        });
+        // A file that is mapped has to find the new address space too
+        // when a page of it is written back or cut off.
+        let files: alloc::vec::Vec<Arc<Node>> = copy
+            .inner
+            .lock()
+            .mappings
+            .values()
+            .filter_map(|m| match &m.backing {
+                Backing::File { node, .. } => Some(node.clone()),
+                _ => None,
+            })
+            .collect();
+        for node in files {
+            node.shared.add_mapper(&copy);
+        }
+        Some(copy)
+    }
+
+    /// Unmaps everything: the end of the process whose memory this is.
+    pub fn clear(&self) {
+        self.inner.lock().remove(0, USER_END);
     }
 
     /// Where the movable parts are.

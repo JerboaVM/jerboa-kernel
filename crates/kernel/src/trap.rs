@@ -27,7 +27,7 @@ pub fn user_fault(frame: &mut TrapFrame, fault: Fault) {
                     process.name,
                     process.pid
                 );
-                process.begin_exit(128 + i32::from(signal::SIGKILL));
+                process.kill_by(signal::SIGKILL);
                 return;
             }
             Err(FaultError::Unmapped) => SigInfo::fault(signal::SIGSEGV, signal::SEGV_MAPERR, addr),

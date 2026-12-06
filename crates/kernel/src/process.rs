@@ -1,17 +1,23 @@
 //! Processes and what a thread of one carries.
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 
 use jk_hal::sync::SpinLock;
 
 use crate::fs::FdTable;
 use crate::mm::AddressSpace;
+use crate::sched::wait::{WaitQueue, Wake};
 use crate::sched::{self, Thread, Tid};
-use crate::signal::{ProcessSignals, ThreadSignals};
+use crate::signal::{self, ProcessSignals, SigInfo, ThreadSignals};
 use crate::time::Periodic;
+use jk_core::abi::errno::Errno;
+
 use crate::{futex, uaccess};
 
 /// What a thread of a process has besides its registers.
@@ -119,12 +125,94 @@ pub struct Process {
     /// return to user mode.
     exiting: AtomicBool,
     exit_code: AtomicI32,
+    /// The signal that ended it, or 0 for one that left by itself.
+    killed_by: AtomicU8,
+    /// The process that made this one with `fork`; none for the first.
+    /// Changed with [`TREE`] held.
+    parent: SpinLock<Weak<Process>>,
+    /// The processes this one made, until it has waited for them: the
+    /// running ones and the ended ones. Changed with [`TREE`] held.
+    children: SpinLock<Vec<Arc<Process>>>,
+    /// Woken when a child ends.
+    child_ended: WaitQueue,
+    /// Set when the last thread has gone and the parent has not asked yet.
+    ended: AtomicBool,
+    /// The signal the parent gets when this one ends; 0 for none.
+    exit_signal: AtomicU8,
+    /// The signal this one gets when its parent ends (`PR_SET_PDEATHSIG`).
+    pub parent_death_signal: AtomicU8,
+    /// Process group and session.
+    pub pgid: AtomicU32,
+    pub sid: AtomicU32,
+    /// CPU time of the children waited for.
+    pub children_cpu_ns: AtomicU64,
+}
+
+/// Every process there is, the ended ones nobody has waited for included.
+static TABLE: SpinLock<BTreeMap<Tid, Arc<Process>>> = SpinLock::new(BTreeMap::new());
+/// Held to change who is whose parent or child. Taken before the lists
+/// it guards and before [`TABLE`].
+static TREE: SpinLock<()> = SpinLock::new(());
+/// The identifier of the first process: the application as it started.
+static FIRST: AtomicU32 = AtomicU32::new(0);
+/// Most processes at once. 1 is a kernel that does not make processes:
+/// the default, changed by the image's `fork` capability.
+static LIMIT: AtomicU32 = AtomicU32::new(1);
+
+/// Lets the application make processes with `fork`, up to `most` at once
+/// with the first.
+pub fn allow_fork(most: u32) {
+    LIMIT.store(most.max(1), Ordering::Relaxed);
+}
+
+/// Whether the application may make processes.
+pub fn fork_allowed() -> bool {
+    LIMIT.load(Ordering::Relaxed) > 1
+}
+
+/// The process with identifier `pid`: running, or ended and not waited
+/// for.
+pub fn find(pid: Tid) -> Option<Arc<Process>> {
+    TABLE.lock().get(&pid).cloned()
+}
+
+/// Every process, in order of identifier.
+pub fn all() -> Vec<Arc<Process>> {
+    TABLE.lock().values().cloned().collect()
+}
+
+/// Which children a wait is for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Which {
+    Any,
+    Pid(Tid),
+    Group(Tid),
+}
+
+/// A child that ended, as `wait4` reports it.
+pub struct Ended {
+    pub pid: Tid,
+    /// The exit code, or the signal that killed it.
+    pub code: i32,
+    pub killed_by: u8,
+    pub cpu_ns: u64,
+}
+
+impl Ended {
+    /// The status word of `wait4`.
+    pub fn status(&self) -> i32 {
+        if self.killed_by != 0 {
+            i32::from(self.killed_by)
+        } else {
+            (self.code & 0xff) << 8
+        }
+    }
 }
 
 impl Process {
-    /// A process with no threads yet.
+    /// The first process, with no threads yet: the application.
     pub fn new(pid: Tid, name: &str, space: Arc<AddressSpace>) -> Arc<Self> {
-        Arc::new(Self {
+        let process = Arc::new(Self {
             pid,
             name: name.into(),
             space,
@@ -138,7 +226,240 @@ impl Process {
             dead_cpu_ns: AtomicU64::new(0),
             exiting: AtomicBool::new(false),
             exit_code: AtomicI32::new(0),
-        })
+            killed_by: AtomicU8::new(0),
+            parent: SpinLock::new(Weak::new()),
+            children: SpinLock::new(Vec::new()),
+            child_ended: WaitQueue::new(),
+            ended: AtomicBool::new(false),
+            exit_signal: AtomicU8::new(0),
+            parent_death_signal: AtomicU8::new(0),
+            pgid: AtomicU32::new(pid),
+            sid: AtomicU32::new(pid),
+            children_cpu_ns: AtomicU64::new(0),
+        });
+        FIRST.store(pid, Ordering::Relaxed);
+        TABLE.lock().insert(pid, process.clone());
+        process
+    }
+
+    /// A copy of this process with `space`, a copy of its memory, and no
+    /// threads yet: what `fork` makes. `exit_signal` is what this one is
+    /// sent when the copy ends. `EAGAIN` at the limit of processes, or
+    /// when this one is ending.
+    pub fn fork(
+        self: &Arc<Self>,
+        pid: Tid,
+        space: Arc<AddressSpace>,
+        exit_signal: u8,
+    ) -> Result<Arc<Self>, Errno> {
+        let child = Arc::new(Self {
+            pid,
+            name: self.name.clone(),
+            space,
+            threads: SpinLock::new(Vec::new()),
+            signals: self.signals.fork(),
+            files: self.files.fork(),
+            sigreturn: AtomicUsize::new(self.sigreturn_addr()),
+            umask: AtomicU32::new(self.umask.load(Ordering::Relaxed)),
+            cwd: SpinLock::new(self.cwd.lock().clone()),
+            itimer: SpinLock::new(None),
+            dead_cpu_ns: AtomicU64::new(0),
+            exiting: AtomicBool::new(false),
+            exit_code: AtomicI32::new(0),
+            killed_by: AtomicU8::new(0),
+            parent: SpinLock::new(Arc::downgrade(self)),
+            children: SpinLock::new(Vec::new()),
+            child_ended: WaitQueue::new(),
+            ended: AtomicBool::new(false),
+            exit_signal: AtomicU8::new(exit_signal),
+            parent_death_signal: AtomicU8::new(0),
+            pgid: AtomicU32::new(self.pgid.load(Ordering::Relaxed)),
+            sid: AtomicU32::new(self.sid.load(Ordering::Relaxed)),
+            children_cpu_ns: AtomicU64::new(0),
+        });
+        let _tree = TREE.lock();
+        if self.exiting() {
+            return Err(Errno::EAGAIN);
+        }
+        {
+            let mut table = TABLE.lock();
+            if table.len() >= LIMIT.load(Ordering::Relaxed) as usize {
+                return Err(Errno::EAGAIN);
+            }
+            table.insert(pid, child.clone());
+        }
+        self.children.lock().push(child.clone());
+        Ok(child)
+    }
+
+    /// Takes back a copy that never got a thread: `fork` failed after
+    /// making it.
+    pub fn abandon(self: &Arc<Self>) {
+        self.files.close_all();
+        self.space.clear();
+        let _tree = TREE.lock();
+        if let Some(parent) = self.parent() {
+            parent.children.lock().retain(|c| !Arc::ptr_eq(c, self));
+        }
+        TABLE.lock().remove(&self.pid);
+    }
+
+    /// The process that made this one, if it is still there.
+    pub fn parent(&self) -> Option<Arc<Process>> {
+        self.parent.lock().upgrade()
+    }
+
+    /// Whether this is the application as it started. When it ends the
+    /// VM ends.
+    pub fn is_first(&self) -> bool {
+        self.pid == FIRST.load(Ordering::Relaxed)
+    }
+
+    /// Whether the last thread has gone.
+    pub fn ended(&self) -> bool {
+        self.ended.load(Ordering::Acquire)
+    }
+
+    /// Ends the process as a signal that nobody handles does.
+    pub fn kill_by(&self, sig: u8) {
+        self.finish(128 + i32::from(sig), sig);
+    }
+
+    /// Takes a child that has ended and that `which` names, waiting for
+    /// one unless `nohang`. `Ok(None)` when none has ended and the caller
+    /// would not wait; `ECHILD` when there is no such child. With `keep`
+    /// the child stays to be waited for again (`WNOWAIT`).
+    pub fn wait_child(
+        self: &Arc<Self>,
+        which: Which,
+        nohang: bool,
+        keep: bool,
+    ) -> Result<Option<Ended>, Errno> {
+        loop {
+            let mut any = false;
+            let found = {
+                let _tree = TREE.lock();
+                let mut children = self.children.lock();
+                let at = children.iter().position(|c| {
+                    let named = match which {
+                        Which::Any => true,
+                        Which::Pid(pid) => c.pid == pid,
+                        Which::Group(pgid) => c.pgid.load(Ordering::Relaxed) == pgid,
+                    };
+                    any |= named;
+                    named && c.ended()
+                });
+                at.map(|at| {
+                    let child = if keep {
+                        children[at].clone()
+                    } else {
+                        let child = children.remove(at);
+                        TABLE.lock().remove(&child.pid);
+                        child
+                    };
+                    Ended {
+                        pid: child.pid,
+                        code: child.exit_code(),
+                        killed_by: child.killed_by.load(Ordering::Acquire),
+                        cpu_ns: child.cpu_time() + child.children_cpu_ns.load(Ordering::Relaxed),
+                    }
+                })
+            };
+            if let Some(ended) = found {
+                if !keep {
+                    self.children_cpu_ns
+                        .fetch_add(ended.cpu_ns, Ordering::Relaxed);
+                }
+                return Ok(Some(ended));
+            }
+            if !any {
+                return Err(Errno::ECHILD);
+            }
+            if nohang {
+                return Ok(None);
+            }
+            // Any child that ends wakes this; which one it was is looked
+            // at again above, and so is whether there is still one.
+            let wake = self.child_ended.wait(None, true, || {
+                let (any, ended) = self.children_named(which);
+                ended || !any
+            });
+            if wake == Wake::Interrupted {
+                return Err(Errno::ERESTARTSYS);
+            }
+        }
+    }
+
+    /// Whether there is a child that `which` names, and whether one of
+    /// them has ended.
+    fn children_named(&self, which: Which) -> (bool, bool) {
+        let mut found = (false, false);
+        for c in self.children.lock().iter() {
+            let named = match which {
+                Which::Any => true,
+                Which::Pid(pid) => c.pid == pid,
+                Which::Group(pgid) => c.pgid.load(Ordering::Relaxed) == pgid,
+            };
+            found.0 |= named;
+            found.1 |= named && c.ended();
+        }
+        found
+    }
+
+    /// The children, running or ended.
+    pub fn children(&self) -> Vec<Arc<Process>> {
+        self.children.lock().clone()
+    }
+
+    /// What is left to do when the last thread has gone, for a process
+    /// that is not the first: its memory goes now, its children pass to
+    /// the first process, and its parent is told.
+    fn end(self: &Arc<Self>) {
+        self.space.clear();
+        let first = find(FIRST.load(Ordering::Relaxed));
+        let (parent, orphans) = {
+            let _tree = TREE.lock();
+            let orphans = core::mem::take(&mut *self.children.lock());
+            if let Some(first) = &first {
+                for orphan in &orphans {
+                    *orphan.parent.lock() = Arc::downgrade(first);
+                }
+                first.children.lock().extend(orphans.iter().cloned());
+            }
+            self.ended.store(true, Ordering::Release);
+            (self.parent(), orphans)
+        };
+        for orphan in &orphans {
+            let sig = orphan.parent_death_signal.load(Ordering::Relaxed);
+            if sig != 0 {
+                signal::send_process(orphan, SigInfo::user(sig, signal::SI_USER, self.pid));
+            }
+        }
+        if let Some(first) = &first
+            && orphans.iter().any(|o| o.ended())
+        {
+            first.child_ended.wake_all();
+        }
+        let Some(parent) = parent else {
+            TABLE.lock().remove(&self.pid);
+            return;
+        };
+        if parent.signals.discards_children() {
+            // The parent said it does not want to hear: nobody will wait.
+            let _tree = TREE.lock();
+            parent.children.lock().retain(|c| !Arc::ptr_eq(c, self));
+            TABLE.lock().remove(&self.pid);
+        } else {
+            let sig = self.exit_signal.load(Ordering::Relaxed);
+            if sig != 0 {
+                let killed = self.killed_by.load(Ordering::Acquire);
+                signal::send_process(
+                    &parent,
+                    SigInfo::child(sig, self.pid, self.exit_code(), killed),
+                );
+            }
+        }
+        parent.child_ended.wake_all();
     }
 
     /// Adds a thread. Refused once the process is ending.
@@ -170,12 +491,17 @@ impl Process {
     /// Every thread leaves at its next return to user mode; sleeping ones
     /// are woken for it.
     pub fn begin_exit(&self, code: i32) {
+        self.finish(code, 0);
+    }
+
+    fn finish(&self, code: i32, sig: u8) {
         let threads = {
             let threads = self.threads.lock();
             if self.exiting.swap(true, Ordering::AcqRel) {
                 return;
             }
             self.exit_code.store(code, Ordering::Release);
+            self.killed_by.store(sig, Ordering::Release);
             threads.clone()
         };
         for thread in &threads {
@@ -206,7 +532,7 @@ impl Process {
 }
 
 /// Ends the running user thread. When it is the last of its process the
-/// process ends, and the VM with it: one application per VM.
+/// process ends; and the VM with it, when the process is the first.
 pub fn exit_current_thread() -> ! {
     let me = sched::current();
     let Some(process) = me.process.clone() else {
@@ -246,7 +572,11 @@ pub fn exit_current_thread() -> ! {
         // to it, but there is nobody left to signal.
         process.itimer.lock().take();
         process.files.close_all();
-        crate::shutdown(code);
+        if process.is_first() {
+            // One application per VM: with it go the processes it made.
+            crate::shutdown(code);
+        }
+        process.end();
     }
     drop(process);
     drop(me);

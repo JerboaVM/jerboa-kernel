@@ -60,12 +60,18 @@ pub fn dispatch(frame: &mut TrapFrame) {
                     process.name,
                     process.pid
                 );
-                process.begin_exit(128 + i32::from(SIGSEGV));
+                process.kill_by(SIGSEGV);
             }
             trace!(Syscall, "rt_sigreturn() -> pc {:#x}", frame.pc());
             return;
         }
-        Some(info) if info.sys == Sys::Clone => {
+        Some(info) if info.sys == Sys::Clone || info.sys == Sys::Fork => {
+            // `fork` is `clone` with nothing shared and `SIGCHLD` at the end.
+            let args = if info.sys == Sys::Fork {
+                [usize::from(signal::SIGCHLD), 0, 0, 0, 0, 0]
+            } else {
+                args
+            };
             let result = task::clone(&caller, frame, args);
             trace!(
                 Syscall,
@@ -269,7 +275,9 @@ fn call(sys: Sys, a: [usize; 6], c: &Caller) -> SysResult {
             c.process.begin_exit(a[0] as i32 & 0xff);
             Ok(0)
         }
-        Sys::Clone => unreachable!("handled by dispatch"),
+        Sys::Clone | Sys::Fork => unreachable!("handled by dispatch"),
+        Sys::Wait4 => task::wait4(c, a[0] as i32, a[1], a[2], a[3]),
+        Sys::Waitid => task::waitid(c, a[0], a[1], a[2], a[3], a[4]),
         Sys::Clone3 | Sys::Rseq => Err(Errno::ENOSYS),
         Sys::Futex => task::futex(c, a),
         Sys::SetTidAddress => {
@@ -279,13 +287,15 @@ fn call(sys: Sys, a: [usize; 6], c: &Caller) -> SysResult {
         Sys::SetRobustList => task::set_robust_list(c, a[0], a[1]),
         Sys::GetRobustList => task::get_robust_list(c, a[0], a[1], a[2]),
         Sys::Getpid => Ok(c.process.pid as usize),
-        Sys::Getppid => Ok(0),
+        Sys::Getppid => Ok(c.process.parent().map_or(0, |p| p.pid as usize)),
         Sys::Gettid => Ok(c.thread.tid as usize),
         Sys::Getuid | Sys::Geteuid | Sys::Getgid | Sys::Getegid | Sys::Getgroups => Ok(0),
         Sys::Getresuid | Sys::Getresgid => task::getres(a[0], a[1], a[2]),
-        Sys::Getpgid | Sys::Getsid => task::group_of(c, a[0]),
-        Sys::Getpgrp => Ok(c.process.pid as usize),
-        Sys::Setsid => Err(Errno::EPERM),
+        Sys::Getpgid => task::group_of(c, a[0], false),
+        Sys::Getsid => task::group_of(c, a[0], true),
+        Sys::Getpgrp => task::group_of(c, 0, false),
+        Sys::Setsid => task::setsid(c),
+        Sys::Setpgid => task::setpgid(c, a[0], a[1]),
         Sys::ArchPrctl => task::arch_prctl(a[0], a[1]),
         Sys::Prctl => task::prctl(c, a[0], a[1]),
         Sys::Prlimit64 => task::prlimit(c, a[0], a[1], a[3]),

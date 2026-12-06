@@ -247,7 +247,7 @@ fn stop(process: Arc<Process>, signo: u8, grace_ms: u32) {
                     process.name,
                     process.pid
                 );
-                process.begin_exit(128 + i32::from(signal::SIGKILL));
+                process.kill_by(signal::SIGKILL);
             }
         },
     );

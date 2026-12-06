@@ -7,10 +7,14 @@ use jk_hal::TrapFrame;
 use jk_hal::time::now_ns;
 
 use super::{Caller, SysResult};
+use crate::process::{self, Which};
 use crate::sched::{self, Spawn};
+use crate::signal::SIGCHLD;
 use crate::uaccess::{self, put_u32, put_u64};
 use crate::{arch, futex, klog, mm, time};
 
+/// The signal the parent gets when the child ends.
+const CSIGNAL: usize = 0xff;
 const CLONE_VM: usize = 0x100;
 const CLONE_SIGHAND: usize = 0x800;
 const CLONE_THREAD: usize = 0x1_0000;
@@ -19,7 +23,8 @@ const CLONE_PARENT_SETTID: usize = 0x10_0000;
 const CLONE_CHILD_CLEARTID: usize = 0x20_0000;
 const CLONE_CHILD_SETTID: usize = 0x100_0000;
 
-/// `clone`: a new thread of the calling process.
+/// `clone`: a new thread of the calling process or, with the capability,
+/// a copy of the process (`fork`).
 pub fn clone(c: &Caller, frame: &TrapFrame, a: [usize; 6]) -> SysResult {
     let (flags, stack, parent_tid) = (a[0], a[1], a[2]);
     // The last two arguments come in a different order on each architecture.
@@ -29,20 +34,34 @@ pub fn clone(c: &Caller, frame: &TrapFrame, a: [usize; 6]) -> SysResult {
     let (tls, child_tid) = (a[3], a[4]);
 
     let thread_flags = CLONE_VM | CLONE_THREAD | CLONE_SIGHAND;
-    if flags & thread_flags != thread_flags {
-        // fork, vfork and anything else that makes a process. One
-        // application per VM: this needs the fork capability, which does
-        // not exist yet.
-        static REPORTED: core::sync::atomic::AtomicBool =
-            core::sync::atomic::AtomicBool::new(false);
-        if !REPORTED.swap(true, Ordering::Relaxed) {
-            klog!(
-                "{} (pid {}): clone({flags:#x}) asks for a new process, which this kernel does not create",
-                c.process.name,
-                c.process.pid
-            );
+    let thread = flags & thread_flags == thread_flags;
+    if !thread {
+        // A copy of the process shares nothing with it. Anything in
+        // between (`vfork`, a thread group of its own on shared memory,
+        // namespaces) is for a program about to `exec`, which there is
+        // none of.
+        const FORK: usize = CSIGNAL
+            | CLONE_SETTLS
+            | CLONE_PARENT_SETTID
+            | CLONE_CHILD_CLEARTID
+            | CLONE_CHILD_SETTID;
+        if !process::fork_allowed() || flags & !FORK != 0 {
+            static REPORTED: core::sync::atomic::AtomicBool =
+                core::sync::atomic::AtomicBool::new(false);
+            if !REPORTED.swap(true, Ordering::Relaxed) {
+                klog!(
+                    "{} (pid {}): clone({flags:#x}) asks for a new process, which {}",
+                    c.process.name,
+                    c.process.pid,
+                    if process::fork_allowed() {
+                        "this kernel only makes as a copy that shares nothing (fork)"
+                    } else {
+                        "needs the fork capability of the image"
+                    }
+                );
+            }
+            return Err(Errno::ENOSYS);
         }
-        return Err(Errno::ENOSYS);
     }
     if tls >= jk_hal::addr::USER_END {
         return Err(Errno::EINVAL);
@@ -54,24 +73,38 @@ pub fn clone(c: &Caller, frame: &TrapFrame, a: [usize; 6]) -> SysResult {
     if stack != 0 {
         child.set_sp(stack);
     }
-    // The address space is shared, so the parent can store the identifier
-    // for both before the child exists.
     if flags & CLONE_PARENT_SETTID != 0 {
         uaccess::write_u32(parent_tid, tid)?;
-    }
-    if flags & CLONE_CHILD_SETTID != 0 {
-        uaccess::write_u32(child_tid, tid)?;
     }
     let clear_tid = if flags & CLONE_CHILD_CLEARTID != 0 {
         child_tid
     } else {
         0
     };
-    let mask = c.thread.user.signals.lock().mask;
+    let (mask, altstack) = {
+        let signals = c.thread.user.signals.lock();
+        (signals.mask, signals.altstack)
+    };
+    let process = if thread {
+        // The address space is shared, so the parent can store the
+        // identifier for both before the child exists.
+        if flags & CLONE_CHILD_SETTID != 0 {
+            uaccess::write_u32(child_tid, tid)?;
+        }
+        c.process.clone()
+    } else {
+        let exit_signal = (flags & CSIGNAL) as u8;
+        if usize::from(exit_signal) > crate::signal::NSIG {
+            return Err(Errno::EINVAL);
+        }
+        let space = c.process.space.fork().ok_or(Errno::ENOMEM)?;
+        c.process.fork(tid, space, exit_signal)?
+    };
+    let set_tid = (!thread && flags & CLONE_CHILD_SETTID != 0).then_some(child_tid);
     let spawned = sched::spawn(
         Spawn {
             name: &c.thread.name,
-            process: Some((c.process.clone(), tid)),
+            process: Some((process.clone(), tid)),
             tls: (flags & CLONE_SETTLS != 0).then_some(tls),
             inherit: true,
         },
@@ -80,15 +113,131 @@ pub fn clone(c: &Caller, frame: &TrapFrame, a: [usize; 6]) -> SysResult {
             // else: nobody can see the thread without them.
             let me = sched::current();
             me.user.clear_tid.store(clear_tid, Ordering::Release);
-            me.user.signals.lock().mask = mask;
+            {
+                let mut signals = me.user.signals.lock();
+                signals.mask = mask;
+                if !thread {
+                    // A copy of the process runs on a copy of the stack
+                    // its handlers were given.
+                    signals.altstack = altstack;
+                }
+            }
             drop(me);
+            if let Some(addr) = set_tid {
+                // In the copy's own memory, which is the one loaded now.
+                // A bad address is the program's loss, as on Linux.
+                let _ = uaccess::write_u32(addr, tid);
+            }
             jk_hal::thread::enter_user(&child)
         },
     );
     match spawned {
         Some(_) => Ok(tid as usize),
-        None => Err(Errno::EAGAIN),
+        None if thread => Err(Errno::EAGAIN),
+        None => {
+            // No thread ever ran in it: it goes as if it had not been.
+            process.abandon();
+            Err(Errno::EAGAIN)
+        }
     }
+}
+
+const WNOHANG: usize = 1;
+const WUNTRACED: usize = 2;
+const WEXITED: usize = 4;
+const WCONTINUED: usize = 8;
+const WNOWAIT: usize = 0x0100_0000;
+/// Which kinds of child to wait for (`__WNOTHREAD`, `__WALL`, `__WCLONE`):
+/// every child here is of the one kind there is.
+const WKINDS: usize = 0xe000_0000;
+
+fn rusage_bytes(ns: u64) -> [u8; 144] {
+    // `struct rusage`: user time, system time, then fourteen longs.
+    let mut out = [0u8; 144];
+    put_u64(&mut out, 0, ns / 1_000_000_000);
+    put_u64(&mut out, 8, ns % 1_000_000_000 / 1000);
+    out
+}
+
+pub fn wait4(c: &Caller, pid: i32, status: usize, options: usize, usage: usize) -> SysResult {
+    if options & !(WNOHANG | WUNTRACED | WCONTINUED | WKINDS) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let which = match pid {
+        -1 => Which::Any,
+        0 => Which::Group(c.process.pgid.load(Ordering::Relaxed)),
+        pid if pid > 0 => Which::Pid(pid as u32),
+        pid => Which::Group(pid.unsigned_abs()),
+    };
+    let Some(ended) = c.process.wait_child(which, options & WNOHANG != 0, false)? else {
+        return Ok(0);
+    };
+    if status != 0 {
+        uaccess::write_u32(status, ended.status() as u32)?;
+    }
+    if usage != 0 {
+        uaccess::write(usage, &rusage_bytes(ended.cpu_ns))?;
+    }
+    Ok(ended.pid as usize)
+}
+
+pub fn waitid(
+    c: &Caller,
+    kind: usize,
+    id: usize,
+    info: usize,
+    options: usize,
+    usage: usize,
+) -> SysResult {
+    const P_ALL: usize = 0;
+    const P_PID: usize = 1;
+    const P_PGID: usize = 2;
+    if options & !(WNOHANG | WUNTRACED | WEXITED | WCONTINUED | WNOWAIT | WKINDS) != 0
+        || options & (WEXITED | WUNTRACED | WCONTINUED) == 0
+    {
+        return Err(Errno::EINVAL);
+    }
+    let id = u32::try_from(id).map_err(|_| Errno::EINVAL)?;
+    let which = match kind {
+        P_ALL => Which::Any,
+        P_PID => Which::Pid(id),
+        P_PGID if id == 0 => Which::Group(c.process.pgid.load(Ordering::Relaxed)),
+        P_PGID => Which::Group(id),
+        _ => return Err(Errno::EINVAL),
+    };
+    if options & WEXITED == 0 {
+        // Stopped or continued children only: there are never any. With
+        // children it is a wait that nothing ends but a signal.
+        c.process.wait_child(which, true, true)?;
+        if options & WNOHANG == 0 {
+            crate::signal::suspend(None);
+            return Err(Errno::ERESTARTSYS);
+        }
+        if info != 0 {
+            uaccess::write(info, &[0u8; 128])?;
+        }
+        return Ok(0);
+    }
+    let ended = c
+        .process
+        .wait_child(which, options & WNOHANG != 0, options & WNOWAIT != 0)?;
+    if info != 0 {
+        let bytes = match &ended {
+            Some(ended) => {
+                crate::signal::SigInfo::child(SIGCHLD, ended.pid, ended.code, ended.killed_by)
+                    .to_bytes()
+            }
+            // Nothing yet: `si_pid` of zero says so.
+            None => [0u8; 128],
+        };
+        uaccess::write(info, &bytes)?;
+    }
+    if usage != 0
+        && let Some(ended) = &ended
+    {
+        uaccess::write(usage, &rusage_bytes(ended.cpu_ns))?;
+    }
+    Ok(0)
 }
 
 const FUTEX_WAIT: usize = 0;
@@ -178,13 +327,73 @@ pub fn getres(real: usize, effective: usize, saved: usize) -> SysResult {
     Ok(0)
 }
 
-/// `getpgid`, `getsid`: the one group and session there is.
-pub fn group_of(c: &Caller, pid: usize) -> SysResult {
+/// The process a call names: the caller for 0.
+fn named(c: &Caller, pid: usize) -> Result<alloc::sync::Arc<process::Process>, Errno> {
     if pid == 0 || pid == c.process.pid as usize {
-        Ok(c.process.pid as usize)
-    } else {
-        Err(Errno::ESRCH)
+        return Ok(c.process.clone());
     }
+    u32::try_from(pid)
+        .ok()
+        .and_then(process::find)
+        .ok_or(Errno::ESRCH)
+}
+
+/// `getpgid`, `getsid`, `getpgrp`.
+pub fn group_of(c: &Caller, pid: usize, session: bool) -> SysResult {
+    let process = named(c, pid)?;
+    let id = if session { &process.sid } else { &process.pgid };
+    Ok(id.load(Ordering::Relaxed) as usize)
+}
+
+/// `setsid`: the caller starts a session and a group of its own.
+pub fn setsid(c: &Caller) -> SysResult {
+    let pid = c.process.pid;
+    // Not for who leads a group: its members would be left in a group
+    // of another session. The application as it starts leads one.
+    if process::all()
+        .iter()
+        .any(|p| p.pgid.load(Ordering::Relaxed) == pid)
+    {
+        return Err(Errno::EPERM);
+    }
+    c.process.sid.store(pid, Ordering::Relaxed);
+    c.process.pgid.store(pid, Ordering::Relaxed);
+    Ok(pid as usize)
+}
+
+/// `setpgid`: moves the caller or a child of it to a group of its
+/// session, or to a new one of its own.
+pub fn setpgid(c: &Caller, pid: usize, pgid: usize) -> SysResult {
+    let target = named(c, pid)?;
+    let own = alloc::sync::Arc::ptr_eq(&target, c.process);
+    if !own
+        && !target
+            .parent()
+            .is_some_and(|p| alloc::sync::Arc::ptr_eq(&p, c.process))
+    {
+        return Err(Errno::ESRCH);
+    }
+    let pgid = if pgid == 0 {
+        target.pid
+    } else {
+        u32::try_from(pgid).map_err(|_| Errno::EINVAL)?
+    };
+    let session = c.process.sid.load(Ordering::Relaxed);
+    if target.sid.load(Ordering::Relaxed) != session
+        || target.sid.load(Ordering::Relaxed) == target.pid
+    {
+        // In another session, or the leader of this one.
+        return Err(Errno::EPERM);
+    }
+    if pgid != target.pid
+        && !process::all().iter().any(|p| {
+            p.pgid.load(Ordering::Relaxed) == pgid && p.sid.load(Ordering::Relaxed) == session
+        })
+    {
+        return Err(Errno::EPERM);
+    }
+    target.pgid.store(pgid, Ordering::Relaxed);
+    Ok(0)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -212,6 +421,7 @@ pub fn arch_prctl(_code: usize, _value: usize) -> SysResult {
 
 pub fn prctl(c: &Caller, option: usize, arg: usize) -> SysResult {
     const PR_SET_PDEATHSIG: usize = 1;
+    const PR_GET_PDEATHSIG: usize = 2;
     const PR_GET_DUMPABLE: usize = 3;
     const PR_SET_DUMPABLE: usize = 4;
     const PR_SET_NAME: usize = 15;
@@ -237,9 +447,23 @@ pub fn prctl(c: &Caller, option: usize, arg: usize) -> SysResult {
             uaccess::write(arg, &comm)?;
             Ok(0)
         }
-        // There is no parent to die, nothing to dump to and no privilege
-        // to gain: these are true as they stand.
-        PR_SET_PDEATHSIG | PR_SET_DUMPABLE | PR_SET_NO_NEW_PRIVS => Ok(0),
+        PR_SET_PDEATHSIG => {
+            if arg > crate::signal::NSIG {
+                return Err(Errno::EINVAL);
+            }
+            c.process
+                .parent_death_signal
+                .store(arg as u8, Ordering::Relaxed);
+            Ok(0)
+        }
+        PR_GET_PDEATHSIG => {
+            let sig = c.process.parent_death_signal.load(Ordering::Relaxed);
+            uaccess::write_u32(arg, u32::from(sig))?;
+            Ok(0)
+        }
+        // There is nothing to dump to and no privilege to gain: these
+        // are true as they stand.
+        PR_SET_DUMPABLE | PR_SET_NO_NEW_PRIVS => Ok(0),
         PR_GET_DUMPABLE => Ok(0),
         PR_GET_NO_NEW_PRIVS => Ok(1),
         _ => Err(Errno::EINVAL),
@@ -273,7 +497,10 @@ pub fn prlimit(c: &Caller, pid: usize, resource: usize, old: usize) -> SysResult
 }
 
 fn target_exists(c: &Caller, pid: usize) -> Result<(), Errno> {
-    if pid == 0 || c.process.thread(pid as u32).is_some() {
+    if pid == 0
+        || c.process.thread(pid as u32).is_some()
+        || u32::try_from(pid).is_ok_and(|tid| sched::find(tid).is_some_and(|t| t.process.is_some()))
+    {
         Ok(())
     } else {
         Err(Errno::ESRCH)
@@ -318,14 +545,10 @@ pub fn getrusage(c: &Caller, who: i32, usage: usize) -> SysResult {
     let ns = match who {
         RUSAGE_SELF => c.process.cpu_time(),
         RUSAGE_THREAD => c.thread.cpu_time(),
-        RUSAGE_CHILDREN => 0,
+        RUSAGE_CHILDREN => c.process.children_cpu_ns.load(Ordering::Relaxed),
         _ => return Err(Errno::EINVAL),
     };
-    // `struct rusage`: user time, system time, then fourteen longs.
-    let mut out = [0u8; 144];
-    put_u64(&mut out, 0, ns / 1_000_000_000);
-    put_u64(&mut out, 8, ns % 1_000_000_000 / 1000);
-    uaccess::write(usage, &out)?;
+    uaccess::write(usage, &rusage_bytes(ns))?;
     Ok(0)
 }
 
@@ -337,6 +560,8 @@ pub fn times(c: &Caller, buf: usize) -> SysResult {
         // user, system, children's user, children's system.
         let mut out = [0u8; 32];
         put_u64(&mut out, 0, c.process.cpu_time() * HZ / 1_000_000_000);
+        let children = c.process.children_cpu_ns.load(Ordering::Relaxed);
+        put_u64(&mut out, 16, children * HZ / 1_000_000_000);
         uaccess::write(buf, &out)?;
     }
     Ok((now_ns() * HZ / 1_000_000_000) as usize)

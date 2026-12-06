@@ -445,6 +445,26 @@ On x86_64 with KVM, by the Spark project at `49381ce`: the `net-` and
 Not verified: the changes after `49381ce` on KVM; several queues (not
 implemented; Spark offers one); a tap; IPv6.
 
+### B6. Restricted processes (in progress)
+
+Exit criterion: current PostgreSQL unmodified, and zero cost measured
+with the capability off. Not met yet.
+
+- `fork` without `exec`, off unless the kernel is started with `fork=N`
+  (what the `fork` capability of an image will set, B7): up to N
+  processes at once with the first. Without it `fork` is `ENOSYS`, as
+  before; at the limit it is `EAGAIN`.
+- A copy of the process: its memory is copied when either writes to it,
+  its descriptors are the same open files, its signal actions and mask,
+  working directory and umask are the parent's.
+- `wait4` and `waitid`, `SIGCHLD` with who ended and how,
+  `kill` to a process, to a group and to all, `tgkill` across processes,
+  `getppid`, `setsid`, `setpgid`, `getpgid`, `getsid`,
+  `PR_SET_PDEATHSIG`. A child whose parent ends passes to the first
+  process.
+- The VM ends when the first process ends, whatever it made is running.
+- No `vfork`, no `exec`, no stopped processes.
+
 ### B5. Volumes and compatibility (in progress)
 
 Exit criterion: existing TFS volumes readable or migrated without loss,

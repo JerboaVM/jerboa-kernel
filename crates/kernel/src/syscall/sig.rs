@@ -4,6 +4,7 @@ use jk_core::abi::errno::Errno;
 use jk_hal::time::now_ns;
 
 use super::{Caller, SysResult, read_sigset};
+use crate::process;
 use crate::signal::{
     self, AltStack, MINSIGSTKSZ, NSIG, SI_TKILL, SI_USER, SIGKILL, SIGSTOP, SS_DISABLE, SS_ONSTACK,
     SigAction, SigInfo,
@@ -148,27 +149,50 @@ pub fn sigaltstack(c: &Caller, new: usize, old: usize) -> SysResult {
 }
 
 pub fn kill(c: &Caller, pid: i32, sig: usize) -> SysResult {
-    // The application is the only process and the only process group.
-    let own = c.process.pid as i32;
-    if pid != own && pid != 0 && pid != -1 && pid != -own {
+    use core::sync::atomic::Ordering;
+    let group = |pgid: u32| -> alloc::vec::Vec<_> {
+        process::all()
+            .into_iter()
+            .filter(|p| p.pgid.load(Ordering::Relaxed) == pgid)
+            .collect()
+    };
+    let targets = match pid {
+        0 => group(c.process.pgid.load(Ordering::Relaxed)),
+        // Everybody but the caller and the first process, as on Linux,
+        // where the first is `init`.
+        -1 => process::all()
+            .into_iter()
+            .filter(|p| !p.is_first() && p.pid != c.process.pid)
+            .collect(),
+        pid if pid > 0 => process::find(pid as u32).into_iter().collect(),
+        pid => group(pid.unsigned_abs()),
+    };
+    if targets.is_empty() {
         return Err(Errno::ESRCH);
     }
     if sig == 0 {
         return Ok(0);
     }
     let sig = signal_number(sig)?;
-    signal::send_process(c.process, SigInfo::user(sig, SI_USER, c.process.pid));
+    for target in &targets {
+        // One that has ended and waits to be asked about takes nothing.
+        if !target.ended() {
+            signal::send_process(target, SigInfo::user(sig, SI_USER, c.process.pid));
+        }
+    }
     Ok(0)
 }
 
 /// `tgkill` and, without a thread group, `tkill`.
 pub fn tgkill(c: &Caller, tgid: Option<usize>, tid: usize, sig: usize) -> SysResult {
-    if tgid.is_some_and(|g| g != c.process.pid as usize) {
-        return Err(Errno::ESRCH);
-    }
     let target = u32::try_from(tid)
         .ok()
-        .and_then(|tid| c.process.thread(tid))
+        .and_then(crate::sched::find)
+        .filter(|t| match (&t.process, tgid) {
+            (None, _) => false,
+            (Some(p), Some(tgid)) => p.pid as usize == tgid,
+            (Some(_), None) => true,
+        })
         .ok_or(Errno::ESRCH)?;
     if sig == 0 {
         return Ok(0);

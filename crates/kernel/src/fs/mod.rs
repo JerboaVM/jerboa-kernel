@@ -301,6 +301,14 @@ impl FdTable {
         }
     }
 
+    /// The table of a new process: the same descriptors for the same
+    /// open files, positions and flags included (`fork`).
+    pub fn fork(&self) -> Self {
+        Self {
+            slots: SpinLock::new(self.slots.lock().clone()),
+        }
+    }
+
     pub fn get(&self, fd: usize) -> Result<Arc<OpenFile>, Errno> {
         self.slots
             .lock()

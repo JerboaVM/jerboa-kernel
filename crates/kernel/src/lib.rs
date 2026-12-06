@@ -107,6 +107,13 @@ fn parse_cmdline(cmdline: &str) -> Options {
             if let Ok(hz) = hz.parse() {
                 profile::start(hz);
             }
+        } else if let Some(most) = word.strip_prefix("fork=") {
+            // `fork=N`: the application may make copies of itself, up
+            // to N processes at once with the first. What the `fork`
+            // capability of an image turns on.
+            if let Ok(most) = most.parse() {
+                process::allow_fork(most);
+            }
         } else if let Some(seconds) = word.strip_prefix("time=") {
             options.time = seconds.parse().ok();
         }

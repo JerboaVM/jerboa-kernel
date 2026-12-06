@@ -168,7 +168,10 @@ syscalls! {
     // Process and threads.
     Exit, "exit", Some(60), Some(93), Full, "";
     ExitGroup, "exit_group", Some(231), Some(94), Full, "";
-    Clone, "clone", Some(56), Some(220), Partial, "threads only (CLONE_VM with CLONE_THREAD); new processes need the fork capability";
+    Clone, "clone", Some(56), Some(220), Partial, "threads (CLONE_VM with CLONE_THREAD and CLONE_SIGHAND), and with the fork capability a copy of the process (none of the three); no vfork, no namespaces";
+    Fork, "fork", Some(57), None, Partial, "ENOSYS without the fork capability";
+    Wait4, "wait4", Some(61), Some(260), Partial, "children that ended; none is ever reported stopped or continued";
+    Waitid, "waitid", Some(247), Some(95), Partial, "P_ALL, P_PID and P_PGID with WEXITED; no pidfd";
     Clone3, "clone3", Some(435), Some(435), Stub, "ENOSYS: C libraries fall back to clone";
     Futex, "futex", Some(202), Some(98), Partial, "WAIT, WAKE, REQUEUE, CMP_REQUEUE, WAIT_BITSET and WAKE_BITSET; no priority inheritance, no WAKE_OP";
     SetTidAddress, "set_tid_address", Some(218), Some(96), Full, "";
@@ -176,7 +179,7 @@ syscalls! {
     GetRobustList, "get_robust_list", Some(274), Some(100), Partial, "the calling thread only";
     Rseq, "rseq", Some(334), Some(293), Stub, "ENOSYS: restartable sequences are optional";
     Getpid, "getpid", Some(39), Some(172), Full, "";
-    Getppid, "getppid", Some(110), Some(173), Full, "always 0: the application has no parent";
+    Getppid, "getppid", Some(110), Some(173), Full, "0 for the application: it has no parent";
     Gettid, "gettid", Some(186), Some(178), Full, "";
     Getuid, "getuid", Some(102), Some(174), Full, "always 0";
     Geteuid, "geteuid", Some(107), Some(175), Full, "always 0";
@@ -184,10 +187,11 @@ syscalls! {
     Getegid, "getegid", Some(108), Some(177), Full, "always 0";
     Getresuid, "getresuid", Some(118), Some(148), Full, "always 0";
     Getresgid, "getresgid", Some(120), Some(150), Full, "always 0";
-    Getpgid, "getpgid", Some(121), Some(155), Partial, "one process group: the application's";
-    Getpgrp, "getpgrp", Some(111), None, Partial, "one process group: the application's";
-    Getsid, "getsid", Some(124), Some(156), Partial, "one session: the application's";
-    Setsid, "setsid", Some(112), Some(157), Stub, "EPERM: the application already leads its session";
+    Getpgid, "getpgid", Some(121), Some(155), Full, "";
+    Getpgrp, "getpgrp", Some(111), None, Full, "";
+    Getsid, "getsid", Some(124), Some(156), Full, "";
+    Setsid, "setsid", Some(112), Some(157), Full, "";
+    Setpgid, "setpgid", Some(109), Some(154), Full, "";
     Getgroups, "getgroups", Some(115), Some(158), Full, "no supplementary groups";
     ArchPrctl, "arch_prctl", Some(158), None, Partial, "ARCH_SET_FS and ARCH_GET_FS";
     Prctl, "prctl", Some(157), Some(167), Partial, "PR_SET_NAME, PR_GET_NAME, PR_SET_PDEATHSIG, PR_GET_DUMPABLE, PR_SET_DUMPABLE, PR_SET_NO_NEW_PRIVS, PR_GET_NO_NEW_PRIVS";
@@ -211,7 +215,7 @@ syscalls! {
     RtSigsuspend, "rt_sigsuspend", Some(130), Some(133), Full, "";
     RtSigtimedwait, "rt_sigtimedwait", Some(128), Some(137), Full, "";
     Sigaltstack, "sigaltstack", Some(131), Some(132), Full, "";
-    Kill, "kill", Some(62), Some(129), Partial, "the application itself only (its pid, 0 or -1)";
+    Kill, "kill", Some(62), Some(129), Partial, "no job control: the stop signals stop nothing";
     Tkill, "tkill", Some(200), Some(130), Full, "";
     Tgkill, "tgkill", Some(234), Some(131), Full, "";
     Pause, "pause", Some(34), None, Full, "";

@@ -377,6 +377,38 @@ impl PageTable {
         );
     }
 
+    /// Calls `each(va, frame, prot)` for every mapped page in `start..end`
+    /// and gives the page the permissions it returns, when it returns any:
+    /// how an address space is copied, page by page, into another.
+    pub fn update(
+        &mut self,
+        start: usize,
+        end: usize,
+        each: &mut dyn FnMut(usize, PhysAddr, Prot) -> Option<Prot>,
+    ) {
+        let (start, end) = (
+            align_down(start, PAGE_SIZE),
+            align_up(end.min(USER_END), PAGE_SIZE),
+        );
+        if start >= end {
+            return;
+        }
+        let mut changed = false;
+        // SAFETY: `&mut self` gives exclusive access to these tables.
+        unsafe {
+            walk_level(self.root, 3, start, end, &mut |va, e| {
+                let pa = PhysAddr(arch::pte_addr(*e));
+                if let Some(prot) = each(va, pa, arch::pte_prot(*e)) {
+                    *e = arch::pte_leaf(pa.0, prot | Prot::USER, 0);
+                    changed = true;
+                }
+            });
+        }
+        if changed {
+            arch::tlb_flush_all();
+        }
+    }
+
     /// Applies `change` to every present leaf entry in `start..end`, skipping
     /// absent tables whole. The frames `change` returns are reported through
     /// `after`, but only once the TLBs have been flushed: a frame must not

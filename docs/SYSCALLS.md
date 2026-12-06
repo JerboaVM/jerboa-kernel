@@ -10,7 +10,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 - **partial**: works for the common cases; the note says what is missing.
 - **stub**: accepted and answered with a fixed result; the note says which.
 
-172 calls: 102 full, 58 partial, 12 stubs.
+176 calls: 107 full, 58 partial, 11 stubs.
 
 | Call | x86_64 | ARM64 | Level | Note |
 |---|---|---|---|---|
@@ -130,7 +130,10 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `membarrier` | 324 | 283 | partial | MEMBARRIER_CMD_QUERY reports no commands |
 | `exit` | 60 | 93 | full |  |
 | `exit_group` | 231 | 94 | full |  |
-| `clone` | 56 | 220 | partial | threads only (CLONE_VM with CLONE_THREAD); new processes need the fork capability |
+| `clone` | 56 | 220 | partial | threads (CLONE_VM with CLONE_THREAD and CLONE_SIGHAND), and with the fork capability a copy of the process (none of the three); no vfork, no namespaces |
+| `fork` | 57 | n/a | partial | ENOSYS without the fork capability |
+| `wait4` | 61 | 260 | partial | children that ended; none is ever reported stopped or continued |
+| `waitid` | 247 | 95 | partial | P_ALL, P_PID and P_PGID with WEXITED; no pidfd |
 | `clone3` | 435 | 435 | stub | ENOSYS: C libraries fall back to clone |
 | `futex` | 202 | 98 | partial | WAIT, WAKE, REQUEUE, CMP_REQUEUE, WAIT_BITSET and WAKE_BITSET; no priority inheritance, no WAKE_OP |
 | `set_tid_address` | 218 | 96 | full |  |
@@ -138,7 +141,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `get_robust_list` | 274 | 100 | partial | the calling thread only |
 | `rseq` | 334 | 293 | stub | ENOSYS: restartable sequences are optional |
 | `getpid` | 39 | 172 | full |  |
-| `getppid` | 110 | 173 | full | always 0: the application has no parent |
+| `getppid` | 110 | 173 | full | 0 for the application: it has no parent |
 | `gettid` | 186 | 178 | full |  |
 | `getuid` | 102 | 174 | full | always 0 |
 | `geteuid` | 107 | 175 | full | always 0 |
@@ -146,10 +149,11 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `getegid` | 108 | 177 | full | always 0 |
 | `getresuid` | 118 | 148 | full | always 0 |
 | `getresgid` | 120 | 150 | full | always 0 |
-| `getpgid` | 121 | 155 | partial | one process group: the application's |
-| `getpgrp` | 111 | n/a | partial | one process group: the application's |
-| `getsid` | 124 | 156 | partial | one session: the application's |
-| `setsid` | 112 | 157 | stub | EPERM: the application already leads its session |
+| `getpgid` | 121 | 155 | full |  |
+| `getpgrp` | 111 | n/a | full |  |
+| `getsid` | 124 | 156 | full |  |
+| `setsid` | 112 | 157 | full |  |
+| `setpgid` | 109 | 154 | full |  |
 | `getgroups` | 115 | 158 | full | no supplementary groups |
 | `arch_prctl` | 158 | n/a | partial | ARCH_SET_FS and ARCH_GET_FS |
 | `prctl` | 157 | 167 | partial | PR_SET_NAME, PR_GET_NAME, PR_SET_PDEATHSIG, PR_GET_DUMPABLE, PR_SET_DUMPABLE, PR_SET_NO_NEW_PRIVS, PR_GET_NO_NEW_PRIVS |
@@ -172,7 +176,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `rt_sigsuspend` | 130 | 133 | full |  |
 | `rt_sigtimedwait` | 128 | 137 | full |  |
 | `sigaltstack` | 131 | 132 | full |  |
-| `kill` | 62 | 129 | partial | the application itself only (its pid, 0 or -1) |
+| `kill` | 62 | 129 | partial | no job control: the stop signals stop nothing |
 | `tkill` | 200 | 130 | full |  |
 | `tgkill` | 234 | 131 | full |  |
 | `pause` | 34 | n/a | full |  |

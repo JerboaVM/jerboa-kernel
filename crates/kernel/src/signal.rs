@@ -46,6 +46,7 @@ pub const SIGWINCH: u8 = 28;
 pub const SIG_DFL: usize = 0;
 pub const SIG_IGN: usize = 1;
 
+pub const SA_NOCLDWAIT: u64 = 0x2;
 pub const SA_SIGINFO: u64 = 0x4;
 pub const SA_ONSTACK: u64 = 0x0800_0000;
 pub const SA_RESTART: u64 = 0x1000_0000;
@@ -103,6 +104,24 @@ impl SigInfo {
             signo,
             code,
             fields: [u64::from(pid), 0, 0],
+        }
+    }
+
+    /// `SIGCHLD` and the like: the child `pid` ended with `code`, or was
+    /// killed by signal `killed_by`.
+    pub fn child(signo: u8, pid: u32, code: i32, killed_by: u8) -> Self {
+        const CLD_EXITED: i32 = 1;
+        const CLD_KILLED: i32 = 2;
+        let (why, status) = if killed_by != 0 {
+            (CLD_KILLED, i32::from(killed_by))
+        } else {
+            (CLD_EXITED, code)
+        };
+        Self {
+            signo,
+            code: why,
+            // si_pid and si_uid, then si_status.
+            fields: [u64::from(pid), u64::from(status as u32), 0],
         }
     }
 
@@ -260,6 +279,22 @@ impl Default for ProcessSignals {
 }
 
 impl ProcessSignals {
+    /// What a new process starts with: the actions of the one that made
+    /// it, and nothing pending.
+    pub fn fork(&self) -> Self {
+        Self {
+            actions: SpinLock::new(*self.actions.lock()),
+            pending: SpinLock::new(Pending::default()),
+        }
+    }
+
+    /// Whether the process has said it will not wait for its children
+    /// (`SIGCHLD` set to be ignored, or `SA_NOCLDWAIT`).
+    pub fn discards_children(&self) -> bool {
+        let action = self.action(SIGCHLD);
+        action.handler == SIG_IGN || action.flags & SA_NOCLDWAIT != 0
+    }
+
     pub fn action(&self, sig: u8) -> SigAction {
         self.actions.lock()[sig as usize - 1]
     }
@@ -375,7 +410,7 @@ pub fn force(info: SigInfo) -> bool {
     let blocked = signals.mask & bit(info.signo) != 0;
     if blocked || action.handler == SIG_IGN || action.handler == SIG_DFL {
         drop(signals);
-        process.begin_exit(128 + i32::from(info.signo));
+        process.kill_by(info.signo);
         return false;
     }
     signals.pending.add(info);
@@ -453,7 +488,7 @@ pub fn deliver(frame: &mut TrapFrame) {
                     process.name,
                     process.pid
                 );
-                process.begin_exit(128 + i32::from(SIGSEGV));
+                process.kill_by(SIGSEGV);
                 break;
             }
             let mut signals = me.user.signals.lock();
@@ -473,7 +508,7 @@ pub fn deliver(frame: &mut TrapFrame) {
             process.name,
             process.pid
         );
-        process.begin_exit(128 + i32::from(sig));
+        process.kill_by(sig);
     }
     // No handler ran: the interrupted call simply runs again.
     if let Some((nr, arg0, _)) = restart
