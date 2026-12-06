@@ -506,7 +506,9 @@ fn arm_timer(this: usize, slice: bool) -> u64 {
     let now = time::now_ns();
     let slice_end = if slice { now + SLICE_NS } else { u64::MAX };
     CPUS[this].slice_end.store(slice_end, Ordering::Relaxed);
-    let deadline = slice_end.min(crate::time::next_deadline());
+    let deadline = slice_end
+        .min(crate::time::next_deadline())
+        .min(crate::profile::deadline(this));
     time::set_timer((deadline != u64::MAX).then_some(deadline));
     now
 }
@@ -518,6 +520,7 @@ pub fn timer_tick() {
     let this = cpu::id();
     let cpu = &CPUS[this];
     let now = time::now_ns();
+    crate::profile::tick(this, now);
     let mut slice_end = cpu.slice_end.load(Ordering::Relaxed);
     if now >= slice_end {
         if work_pending() {
@@ -526,7 +529,9 @@ pub fn timer_tick() {
         slice_end = now + SLICE_NS;
         cpu.slice_end.store(slice_end, Ordering::Relaxed);
     }
-    let deadline = slice_end.min(crate::time::next_deadline());
+    let deadline = slice_end
+        .min(crate::time::next_deadline())
+        .min(crate::profile::deadline(this));
     time::set_timer((deadline != u64::MAX).then_some(deadline));
 }
 
@@ -538,7 +543,8 @@ pub fn timer_added() {
     let deadline = CPUS[this]
         .slice_end
         .load(Ordering::Relaxed)
-        .min(crate::time::next_deadline());
+        .min(crate::time::next_deadline())
+        .min(crate::profile::deadline(this));
     time::set_timer((deadline != u64::MAX).then_some(deadline));
     cpu::irq_restore(irq);
 }

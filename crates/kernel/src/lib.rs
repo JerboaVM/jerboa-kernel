@@ -28,6 +28,7 @@ pub mod log;
 pub mod mm;
 pub mod net;
 pub mod process;
+pub mod profile;
 pub mod random;
 pub mod sched;
 pub mod signal;
@@ -99,6 +100,12 @@ fn parse_cmdline(cmdline: &str) -> Options {
             // awake before it halts; see `sched::idle_loop`.
             if let Ok(micros) = micros.parse::<u64>() {
                 sched::set_idle_poll(micros.saturating_mul(1000));
+            }
+        } else if let Some(hz) = word.strip_prefix("profile=") {
+            // `profile=HZ`: sample where every CPU is that often, and
+            // print the count at the end; see `profile`.
+            if let Ok(hz) = hz.parse() {
+                profile::start(hz);
             }
         } else if let Some(seconds) = word.strip_prefix("time=") {
             options.time = seconds.parse().ok();
@@ -280,6 +287,7 @@ pub fn shutdown(code: i32) -> ! {
     if OPTIONS.get().is_some_and(|o| o.dump) {
         debug::dump_state();
     }
+    profile::report();
     // What the program wrote and never synced is written now: an orderly
     // end loses nothing.
     fs::disk::settle();

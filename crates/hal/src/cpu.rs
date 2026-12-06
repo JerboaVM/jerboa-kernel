@@ -39,6 +39,8 @@ pub(crate) struct PerCpu {
     /// interrupts it sent to other CPUs.
     pub timer_writes: AtomicU64,
     pub ipis: AtomicU64,
+    /// Where this CPU was when its timer last interrupted it.
+    pub interrupted: Cell<usize>,
     /// Architecture state: descriptor tables, interrupt controller, timer.
     pub arch: arch::ArchCpu,
 }
@@ -63,6 +65,7 @@ static CPUS: [PerCpuSlot; MAX_CPUS] = [const {
         timer_armed: Cell::new(u64::MAX),
         timer_writes: AtomicU64::new(0),
         ipis: AtomicU64::new(0),
+        interrupted: Cell::new(0),
         arch: arch::ArchCpu::new(),
     }))
 }; MAX_CPUS];
@@ -152,6 +155,12 @@ pub fn request_resched(cpu: usize) {
         this().ipis.fetch_add(1, Ordering::Relaxed);
         arch::send_resched_ipi(cpu);
     }
+}
+
+/// The address this CPU ran at when its timer last fired: what a
+/// profiler samples. Only meaningful inside the timer upcall.
+pub fn interrupted_pc() -> usize {
+    this().interrupted.get()
 }
 
 /// `(times the timer of CPU `cpu` was programmed, interrupts it sent to

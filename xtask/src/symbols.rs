@@ -85,3 +85,60 @@ pub fn filter_stdin(o: &Options) -> Result<u8, String> {
     }
     Ok(0)
 }
+
+/// `cargo xtask profile`: the console of a run with `profile=HZ` in, the
+/// samples by function out, the most sampled first. Lines that are not
+/// the profiler's are ignored, so a whole log can be given.
+pub fn profile_stdin(o: &Options) -> Result<u8, String> {
+    let arch = o.archs.first().copied().unwrap_or(Arch::host());
+    let symbols = Symbols::load(&kernel_path(arch, o.release))?;
+    let mut by_name: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    for line in std::io::stdin().lock().lines() {
+        let line = line.map_err(|e| format!("standard input: {e}"))?;
+        let Some((_, rest)) = line.split_once("profile: ") else {
+            continue;
+        };
+        let mut words = rest.split_whitespace();
+        let (Some(first), Some(second)) = (words.next(), words.next()) else {
+            continue;
+        };
+        let name = if first == "the" {
+            // "the rest N": addresses the kernel did not list.
+            let Some(count) = words.next().and_then(|n| n.parse::<u64>().ok()) else {
+                continue;
+            };
+            *by_name.entry("(not listed)".into()).or_default() += count;
+            continue;
+        } else if let Some(hex) = first.strip_prefix("0x") {
+            let Ok(addr) = u64::from_str_radix(hex, 16) else {
+                continue;
+            };
+            match symbols.lookup(addr) {
+                Some((name, _)) => name.to_string(),
+                // Not the kernel's: the program was running.
+                None => "(the program)".to_string(),
+            }
+        } else {
+            continue;
+        };
+        if let Ok(count) = second.parse::<u64>() {
+            *by_name.entry(name).or_default() += count;
+        }
+    }
+    let total: u64 = by_name.values().sum();
+    if total == 0 {
+        return Err(
+            "no line of a profile on standard input: was the kernel given profile=HZ?".into(),
+        );
+    }
+    let mut rows: Vec<(u64, String)> = by_name.into_iter().map(|(n, c)| (c, n)).collect();
+    rows.sort_unstable_by(|a, b| b.cmp(a));
+    println!("{total} samples");
+    for (count, name) in rows {
+        println!(
+            "{:6.2}%  {count:>8}  {name}",
+            count as f64 * 100.0 / total as f64
+        );
+    }
+    Ok(0)
+}

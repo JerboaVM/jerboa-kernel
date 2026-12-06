@@ -47,6 +47,7 @@ cargo xtask run --append 'trace=syscall,echo' hello-std
 | `trace=CLASS[,CLASS...]` | Record events of these classes: `sched`, `syscall`, `mm`, `irq`, `proc`, or `all` |
 | `echo` (inside `trace=`) | Also print each event on the console as it happens |
 | `dump` | Print the kernel state when the program ends |
+| `profile=HZ` | Sample where every CPU is that many times a second and print the counts at the end (see Profiles) |
 | `idle.poll=MICROSECONDS` | Let an idle CPU stay awake up to that long before it halts (`docs/DESIGN.md`, Scheduling) |
 | `env.KEY=VALUE` | Add a variable to the program's environment |
 | `selftest=panic` | Panic instead of starting the program (used by the test suite) |
@@ -57,6 +58,28 @@ Without `echo`, a trace costs one branch when its class is off.
 
 A system call the kernel does not implement returns `ENOSYS` and is logged
 once per call number as `unimplemented system call N`.
+
+## Profiles
+
+Where the time goes, on any machine the kernel runs on:
+
+```bash
+cargo xtask run --release --append 'profile=4000' --disk disk.img fbench /work 100 > console.log
+cargo xtask profile --release < console.log
+```
+
+The kernel's timer interrupts each CPU `HZ` times a second and counts the
+address it was at; at the end it prints `profile: ADDRESS COUNT` lines,
+and `cargo xtask profile` adds them up by function for the kernel built
+with the same options (`--arch`, `--release`). The console can come from
+anywhere: a run on another machine or another VMM gives the same lines.
+
+- Time in the program is one line, `(the program)`.
+- A halted CPU is counted in `idle_loop`: that share is waiting, for a
+  device or for work.
+- Code that runs with interrupts off is counted where they come on again.
+- Sampling costs an interrupt each time: the figures of a profiled run
+  are not the ones to publish.
 
 ## The console of a test
 

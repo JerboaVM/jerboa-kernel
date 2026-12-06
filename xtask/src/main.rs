@@ -384,6 +384,7 @@ cargo xtask <command> [options]
              every disk a power cut could have left: powercut [STEPS [SEED]]
   syscalls   write docs/SYSCALLS.md from the kernel's table (--check: verify)
   symbolize  read a console log on standard input, name the kernel addresses
+  profile    read the console of a run with `profile=HZ`, print the time by function
 
   --arch aarch64|x86_64|all   guest architecture (default: the host's; test: all)
   --release                   optimized kernel
@@ -450,6 +451,7 @@ fn main() -> ExitCode {
         "powercut" => powercut::run(&o),
         "syscalls" => syscalls::run(o.check),
         "symbolize" => symbols::filter_stdin(&o),
+        "profile" => symbols::profile_stdin(&o),
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
             Ok(0)

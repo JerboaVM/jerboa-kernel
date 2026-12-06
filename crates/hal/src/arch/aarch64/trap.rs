@@ -165,7 +165,8 @@ fn abort_fault(esr: u64, far: usize, exec: bool) -> Fault {
     }
 }
 
-fn handle_interrupts() {
+/// `pc`: where the CPU was, for whoever samples it.
+fn handle_interrupts(pc: usize) {
     while let Some(intid) = gic::acknowledge() {
         match intid {
             gic::PPI_TIMER => {
@@ -174,6 +175,7 @@ fn handle_interrupts() {
                 super::set_timer(None);
                 gic::end(intid);
                 crate::time::timer_fired();
+                crate::cpu::this().interrupted.set(pc);
                 upcall::jk_timer();
             }
             gic::SGI_RESCHED => gic::end(intid),
@@ -210,14 +212,14 @@ extern "C" fn jk_hal_el0_sync(frame: &mut TrapFrame) {
 
 #[unsafe(no_mangle)]
 extern "C" fn jk_hal_el0_irq(frame: &mut TrapFrame) {
-    handle_interrupts();
+    handle_interrupts(frame.pc());
     thread::before_user_return(frame);
     frame.pstate &= PSTATE_USER;
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn jk_hal_el1_irq(_frame: &mut TrapFrame) {
-    handle_interrupts();
+extern "C" fn jk_hal_el1_irq(frame: &mut TrapFrame) {
+    handle_interrupts(frame.pc());
 }
 
 #[unsafe(no_mangle)]
