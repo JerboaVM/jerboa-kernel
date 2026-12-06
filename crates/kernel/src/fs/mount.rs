@@ -51,40 +51,73 @@ pub fn set_up(mounts: &[Mount]) {
                         mount.path
                     );
                 }
-                match disk::mount_at(disk, index, &mount.path) {
-                    Ok(()) => {}
-                    Err(MountError::NoDisk) => klog!("mount {}: no such disk", mount.path),
-                    Err(MountError::NoFileSystem) => klog!(
-                        "mount {}: disk {index} holds no file system this kernel reads",
-                        mount.path
-                    ),
-                    Err(MountError::InUse) => {
-                        klog!("mount {}: disk {index} is mounted already", mount.path);
-                    }
-                    Err(MountError::Fs(e)) => klog!(
-                        "mount {}: the file system of disk {index} does not mount: {e:?}",
-                        mount.path
-                    ),
-                    Err(MountError::Path(Errno::ENOTDIR)) => klog!(
-                        "mount {}: a name on the way there is not a directory",
-                        mount.path
-                    ),
-                    Err(MountError::Path(Errno::EROFS)) => klog!(
-                        "mount {}: the path is not there and what it would be made in is read-only",
-                        mount.path
-                    ),
-                    Err(MountError::Path(e)) => klog!(
-                        "mount {}: the path cannot be reached or made (error {})",
-                        mount.path,
-                        e.0
-                    ),
-                }
+                report(
+                    &mount.path,
+                    "disk",
+                    index,
+                    disk::mount_at(disk, index, &mount.path),
+                );
             }
-            MOUNT_SHARE => klog!(
-                "mount {}: folders of the host are not mounted by this kernel yet",
-                mount.path
-            ),
+            MOUNT_SHARE => {
+                let found = crate::dev::shares()
+                    .iter()
+                    .enumerate()
+                    .find(|(_, channel)| {
+                        if mount.slot != 0 {
+                            channel.slot() == mount.slot
+                        } else {
+                            channel.tag() == mount.label
+                        }
+                    });
+                let Some((index, channel)) = found else {
+                    klog!(
+                        "mount {}: no folder of the host in slot {} or with the tag {:?}",
+                        mount.path,
+                        mount.slot,
+                        mount.label
+                    );
+                    continue;
+                };
+                report(
+                    &mount.path,
+                    "folder",
+                    index,
+                    disk::mount_share(channel, index, &mount.path),
+                );
+            }
             class => klog!("mount {}: unknown class {class}", mount.path),
         }
+    }
+}
+
+/// Says on the console why a mount was not made.
+fn report(path: &str, what: &str, index: usize, result: Result<(), MountError>) {
+    match result {
+        Ok(()) => {}
+        Err(MountError::NoDisk) => klog!("mount {path}: no such {what}"),
+        Err(MountError::NoFileSystem) => {
+            klog!("mount {path}: {what} {index} holds no file system this kernel reads");
+        }
+        Err(MountError::InUse) => klog!("mount {path}: {what} {index} is mounted already"),
+        Err(MountError::Fs(e)) => {
+            klog!("mount {path}: the file system of {what} {index} does not mount: {e:?}");
+        }
+        Err(MountError::Host(e)) => klog!(
+            "mount {path}: the host does not serve {what} {index} as this kernel asks (error {})",
+            e.0
+        ),
+        Err(MountError::Path(Errno::ENOTDIR)) => {
+            klog!("mount {path}: a name on the way there is not a directory");
+        }
+        Err(MountError::Path(Errno::EROFS)) => {
+            klog!("mount {path}: the path is not there and what it would be made in is read-only")
+        }
+        Err(MountError::Path(Errno::EXDEV)) => {
+            klog!("mount {path}: the path is inside a folder of the host");
+        }
+        Err(MountError::Path(e)) => klog!(
+            "mount {path}: the path cannot be reached or made (error {})",
+            e.0
+        ),
     }
 }

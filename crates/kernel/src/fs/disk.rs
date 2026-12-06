@@ -25,7 +25,9 @@ use jk_hal::sync::{Once, SpinLock};
 
 use super::File;
 use super::cache::{self, Shared};
+use super::share::{self, Share};
 use crate::dev::blk::Disk;
+use crate::dev::p9::Channel;
 use crate::sync::{Mutex, MutexGuard};
 use crate::uaccess::UserIo;
 use crate::{klog, time};
@@ -116,17 +118,27 @@ impl Drop for Node {
     }
 }
 
+/// A directory to walk from: in a volume, or in a folder of the host.
+#[derive(Clone)]
+pub enum Tree {
+    Disk(Arc<Volume>, u32),
+    Share(Arc<Share>, share::Names),
+}
+
 /// Where a walk ended.
 pub enum Walked {
     /// In this volume.
     Found(Found),
-    /// At the edge of the volume: the walk goes on in `vol`, from its
-    /// directory `start`, with `rest` of the path, which is relative.
-    Cross {
-        vol: Arc<Volume>,
-        start: u32,
-        rest: Vec<u8>,
-    },
+    /// At the edge of the volume: the walk goes on from `to` with `rest`
+    /// of the path, which is relative.
+    Cross { to: Tree, rest: Vec<u8> },
+}
+
+/// Where a path ends: in a volume, which is locked, or in a folder of
+/// the host.
+pub enum Target<'a, 'b> {
+    Disk(&'a mut Locked<'b>, Found),
+    Share(share::Pos),
 }
 
 /// What a path leads to.
@@ -386,8 +398,7 @@ impl Locked<'_> {
                         // is mounted on.
                         pending.push_front(name);
                         return Ok(Walked::Cross {
-                            vol: vol.clone(),
-                            start: *covered,
+                            to: Tree::Disk(vol.clone(), *covered),
                             rest: rest_of(&pending, must_be_dir),
                         });
                     }
@@ -431,8 +442,7 @@ impl Locked<'_> {
                         pending.push_front(part.to_vec());
                     }
                     return Ok(Walked::Cross {
-                        vol: root().ok_or(Errno::ENOENT)?.clone(),
-                        start: ROOT,
+                        to: Tree::Disk(root().ok_or(Errno::ENOENT)?.clone(), ROOT),
                         rest: rest_of(&pending, must_be_dir),
                     });
                 }
@@ -453,12 +463,11 @@ impl Locked<'_> {
                 return Err(Errno::ENOTDIR);
             }
             if kind == S_IFDIR {
-                if let Some(vol) = mounted_on(self.vol.dev, ino) {
-                    // Another volume covers this directory: what the
-                    // name leads to is that volume's root.
+                if let Some(to) = mounted_on(self.vol.dev, ino) {
+                    // Something is mounted on this directory: what the
+                    // name leads to is the root of that.
                     return Ok(Walked::Cross {
-                        vol,
-                        start: ROOT,
+                        to,
                         rest: rest_of(&pending, must_be_dir),
                     });
                 }
@@ -538,55 +547,54 @@ fn rest_of(pending: &VecDeque<Vec<u8>>, must_be_dir: bool) -> Vec<u8> {
 /// names a link in another could otherwise send a walk round for ever.
 const CROSSINGS_MAX: usize = 40;
 
-/// Follows `path` from directory `start` of `vol` through every volume it
-/// leads into, and hands the volume it ends in, locked, and what was
-/// found there to `f`.
+/// Follows `path` from `start` through every volume and folder it leads
+/// into, and hands where it ends to `f`.
 pub fn resolve<T>(
-    vol: &Arc<Volume>,
-    start: u32,
+    start: Tree,
     path: &[u8],
     follow: bool,
-    f: impl FnOnce(&mut Locked, Found) -> Result<T, Errno>,
+    f: impl FnOnce(Target) -> Result<T, Errno>,
 ) -> Result<T, Errno> {
-    let mut vol = vol.clone();
-    let mut start = start;
+    let mut at = start;
     let mut path = path.to_vec();
     for _ in 0..CROSSINGS_MAX {
-        let next = {
-            let mut locked = vol.lock();
-            match locked.walk(start, &path, follow)? {
-                Walked::Found(found) => return f(&mut locked, found),
-                Walked::Cross { vol, start, rest } => (vol, start, rest),
+        (at, path) = match at {
+            Tree::Disk(vol, start) => {
+                let mut locked = vol.lock();
+                match locked.walk(start, &path, follow)? {
+                    Walked::Found(found) => return f(Target::Disk(&mut locked, found)),
+                    Walked::Cross { to, rest } => (to, rest),
+                }
             }
+            Tree::Share(share, dir) => match share.resolve(&dir, &path, follow)? {
+                share::Walked::Found(pos) => return f(Target::Share(pos)),
+                share::Walked::Cross { to, rest } => (to, rest),
+            },
         };
-        (vol, start, path) = next;
     }
     Err(Errno::ELOOP)
 }
 
-/// The volume `path` ends in, and the path from a directory of it that
-/// leads to the same place without leaving it. For a call that names two
-/// paths and needs both in one volume, locked once.
-pub fn locate(
-    vol: &Arc<Volume>,
-    start: u32,
-    path: &[u8],
-    follow: bool,
-) -> Result<(Arc<Volume>, u32, Vec<u8>), Errno> {
-    let mut vol = vol.clone();
-    let mut start = start;
+/// Where `path` ends, as a directory to walk from and a path that from
+/// there leads to the same place without leaving the volume or folder.
+/// For a call that names two paths and needs both in one place.
+pub fn locate(start: Tree, path: &[u8], follow: bool) -> Result<(Tree, Vec<u8>), Errno> {
+    let mut at = start;
     let mut path = path.to_vec();
     for _ in 0..CROSSINGS_MAX {
-        let next = {
-            let mut locked = vol.lock();
-            match locked.walk(start, &path, follow)? {
+        let crossed = match &at {
+            Tree::Disk(vol, start) => match vol.lock().walk(*start, &path, follow)? {
                 Walked::Found(_) => None,
-                Walked::Cross { vol, start, rest } => Some((vol, start, rest)),
-            }
+                Walked::Cross { to, rest } => Some((to, rest)),
+            },
+            Tree::Share(share, dir) => match share.resolve(dir, &path, follow)? {
+                share::Walked::Found(_) => None,
+                share::Walked::Cross { to, rest } => Some((to, rest)),
+            },
         };
-        match next {
-            None => return Ok((vol, start, path)),
-            Some(next) => (vol, start, path) = next,
+        match crossed {
+            None => return Ok((at, path)),
+            Some(next) => (at, path) = next,
         }
     }
     Err(Errno::ELOOP)
@@ -752,9 +760,9 @@ impl File for DiskFile {
 static ROOT_VOLUME: Once<Arc<Volume>> = Once::new();
 /// Every mounted volume, the root first.
 static VOLUMES: SpinLock<Vec<Arc<Volume>>> = SpinLock::new(Vec::new());
-/// The directories that have a volume mounted on them, by device and
-/// inode, and the volume.
-static COVERED: SpinLock<Vec<(u64, u32, Arc<Volume>)>> = SpinLock::new(Vec::new());
+/// The directories that have something mounted on them, by device and
+/// inode, and the root of what is mounted.
+static COVERED: SpinLock<Vec<(u64, u32, Tree)>> = SpinLock::new(Vec::new());
 /// Whether `COVERED` holds anything: a walk asks at every directory.
 static ANY_COVERED: AtomicBool = AtomicBool::new(false);
 
@@ -767,8 +775,9 @@ pub fn volumes() -> Vec<Arc<Volume>> {
     VOLUMES.lock().clone()
 }
 
-/// The volume mounted on directory `ino` of the volume `dev`, if any.
-fn mounted_on(dev: u64, ino: u32) -> Option<Arc<Volume>> {
+/// The root of what is mounted on directory `ino` of the volume `dev`,
+/// if anything is.
+fn mounted_on(dev: u64, ino: u32) -> Option<Tree> {
     if !ANY_COVERED.load(Ordering::Acquire) {
         return None;
     }
@@ -776,7 +785,7 @@ fn mounted_on(dev: u64, ino: u32) -> Option<Arc<Volume>> {
         .lock()
         .iter()
         .find(|(d, i, _)| *d == dev && *i == ino)
-        .map(|(_, _, vol)| vol.clone())
+        .map(|(_, _, to)| to.clone())
 }
 
 /// The root directory's node, if there is a root volume.
@@ -825,6 +834,8 @@ pub enum MountError {
     Fs(FsError),
     /// The place to mount it on cannot be reached or made.
     Path(Errno),
+    /// The host's server of a folder does not answer as it must.
+    Host(Errno),
 }
 
 /// The directory `path` names, made with every directory above it that
@@ -840,12 +851,14 @@ fn directory(path: &str) -> Result<(Arc<Volume>, u32), Errno> {
     let mut at = (root.clone(), ROOT);
     for name in path.split('/').filter(|name| !name.is_empty()) {
         let (vol, dir) = at;
-        at = resolve(
-            &vol,
-            dir,
-            name.as_bytes(),
-            true,
-            |locked, found| match found.entry {
+        at = resolve(Tree::Disk(vol, dir), name.as_bytes(), true, |target| {
+            // Nothing is mounted inside a folder of the host: what
+            // would be covered is the host's directory, which this
+            // kernel has no name for.
+            let Target::Disk(locked, found) = target else {
+                return Err(Errno::EXDEV);
+            };
+            match found.entry {
                 Some((ino, S_IFDIR)) => Ok((locked.vol.clone(), ino)),
                 Some(_) => Err(Errno::ENOTDIR),
                 None => {
@@ -863,8 +876,8 @@ fn directory(path: &str) -> Result<(Arc<Volume>, u32), Errno> {
                         .map_err(errno)?;
                     Ok((locked.vol.clone(), ino))
                 }
-            },
-        )?;
+            }
+        })?;
     }
     Ok(at)
 }
@@ -883,11 +896,7 @@ pub fn mount_at(disk: &Arc<Disk>, index: usize, path: &str) -> Result<(), MountE
         return Err(MountError::NoFileSystem);
     }
     let vol = Volume::mount(disk.clone(), 0x800 + 16 * index as u64).map_err(MountError::Fs)?;
-    let (parent, ino) = directory(path).map_err(MountError::Path)?;
-    if ino == ROOT && parent.on.get().is_none() {
-        // `/` is the root disk's.
-        return Err(MountError::Path(Errno::EBUSY));
-    }
+    let (parent, ino) = mount_point(path).map_err(MountError::Path)?;
     vol.on.call_once(|| (parent.clone(), ino));
     let stats = vol.fs.lock().stats();
     klog!(
@@ -897,9 +906,54 @@ pub fn mount_at(disk: &Arc<Disk>, index: usize, path: &str) -> Result<(), MountE
         stats.free_blocks >> 8
     );
     VOLUMES.lock().push(vol.clone());
-    COVERED.lock().push((parent.dev, ino, vol));
-    ANY_COVERED.store(true, Ordering::Release);
+    cover(&parent, ino, Tree::Disk(vol, ROOT));
     Ok(())
+}
+
+/// The directory to mount on at `path`, made if it is not there. `/`
+/// itself is the root disk's.
+fn mount_point(path: &str) -> Result<(Arc<Volume>, u32), Errno> {
+    let (parent, ino) = directory(path)?;
+    if ino == ROOT && parent.on.get().is_none() {
+        return Err(Errno::EBUSY);
+    }
+    Ok((parent, ino))
+}
+
+fn cover(parent: &Arc<Volume>, ino: u32, with: Tree) {
+    COVERED.lock().push((parent.dev, ino, with));
+    ANY_COVERED.store(true, Ordering::Release);
+}
+
+/// The folders of the host that are mounted, and where.
+static SHARES: SpinLock<Vec<(Arc<Share>, alloc::string::String)>> = SpinLock::new(Vec::new());
+
+/// Mounts the folder of the host behind `channel` at `path`, which is
+/// made if it is not there.
+pub fn mount_share(channel: &Arc<Channel>, index: usize, path: &str) -> Result<(), MountError> {
+    if SHARES
+        .lock()
+        .iter()
+        .any(|(share, _)| share.tag() == channel.tag())
+    {
+        return Err(MountError::InUse);
+    }
+    let share = Share::attach(channel.clone(), 0xa00 + index as u64).map_err(MountError::Host)?;
+    let (parent, ino) = mount_point(path).map_err(MountError::Path)?;
+    share.set_mounted_on(parent.clone(), ino);
+    klog!("{path} is the folder {:?} of the host", share.tag());
+    SHARES.lock().push((share.clone(), path.into()));
+    cover(&parent, ino, Tree::Share(share, Vec::new()));
+    Ok(())
+}
+
+/// Where the folder `share` is mounted.
+pub fn share_path(share: &Arc<Share>) -> Option<alloc::string::String> {
+    SHARES
+        .lock()
+        .iter()
+        .find(|(known, _)| Arc::ptr_eq(known, share))
+        .map(|(_, path)| path.clone())
 }
 
 /// The label of the file system on `disk`, if it holds one.

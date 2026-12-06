@@ -88,6 +88,13 @@ impl UserThread {
     }
 }
 
+/// A working directory: in a volume, or in a folder of the host.
+#[derive(Clone)]
+pub enum Cwd {
+    Disk(Arc<crate::fs::disk::Node>),
+    Share(Arc<crate::fs::share::Share>, crate::fs::share::Names),
+}
+
 /// A running program: an address space and the threads that share it.
 pub struct Process {
     pub pid: Tid,
@@ -103,7 +110,7 @@ pub struct Process {
     /// File mode creation mask.
     pub umask: AtomicU32,
     /// The working directory; `None` is the root.
-    pub cwd: SpinLock<Option<Arc<crate::fs::disk::Node>>>,
+    pub cwd: SpinLock<Option<Cwd>>,
     /// The `ITIMER_REAL` timer, once the program has used it.
     pub itimer: SpinLock<Option<Arc<Periodic>>>,
     /// CPU time of the threads that have ended.

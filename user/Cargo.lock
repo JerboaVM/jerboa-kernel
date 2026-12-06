@@ -67,6 +67,10 @@ name = "raw-bss"
 version = "0.1.0"
 
 [[package]]
+name = "shares"
+version = "0.1.0"
+
+[[package]]
 name = "signals"
 version = "0.1.0"
 

@@ -98,6 +98,7 @@ pub const PROGRAMS: &[(&str, Kind)] = &[
     ("usock", Kind::Musl),
     ("nbench", Kind::Musl),
     ("mounts", Kind::Musl),
+    ("shares", Kind::Musl),
     ("hello-glibc", Kind::Glibc),
     ("threads-glibc", Kind::Glibc),
     ("go-hello", Kind::Go),
@@ -121,6 +122,7 @@ pub struct Options {
     /// Volumes to mount, as `(label, path in the guest)`: the first is
     /// the disk after the root disk, and so on (`run`).
     pub mounts: Vec<(String, String)>,
+    pub shares: Vec<qemu::Share>,
     /// Give the VM a network card on the VMM's user network (`run`).
     pub net: bool,
     /// Give it one on a tap device instead: `IFNAME,ADDR/PREFIX[,GATEWAY]`.
@@ -296,6 +298,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         vmm: None,
         disks: Vec::new(),
         mounts: Vec::new(),
+        shares: Vec::new(),
         net: false,
         net_tap: None,
         rest: Vec::new(),
@@ -338,6 +341,23 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     .filter(|(_, path)| path.starts_with('/'))
                     .ok_or("--mount: expected LABEL:/PATH")?;
                 o.mounts.push((label.to_string(), path.to_string()));
+            }
+            "--share" => {
+                let spec = value("--share")?;
+                let (spec, read_only) = match spec.strip_suffix(",ro") {
+                    Some(spec) => (spec, true),
+                    None => (spec.as_str(), false),
+                };
+                let (host, path) = spec
+                    .rsplit_once(':')
+                    .filter(|(_, path)| path.starts_with('/'))
+                    .ok_or("--share: expected HOSTDIR:/PATH[,ro]")?;
+                o.shares.push(qemu::Share {
+                    tag: format!("share{}", o.shares.len()),
+                    host: PathBuf::from(host),
+                    path: path.to_string(),
+                    read_only,
+                });
             }
             "--" => {
                 o.rest.extend(it.by_ref().cloned());

@@ -266,6 +266,73 @@ offset and address do not line up page by page is read whole, as before.
 The file of the running program cannot be opened for writing or
 truncated (`ETXTBSY`): its pages are the program's memory.
 
+### Mounts
+
+The host says what goes where in `CONFIG` (`fs/mount.rs`): a volume, by
+the slot of its disk or by the label of its file system, or a folder of
+the host, by the slot of its device or by its tag, and the path in the
+guest. They are set up in the order given, before the program is loaded,
+so a mount may go on a path inside an earlier volume.
+
+- **A path that is not there is made**, with every directory above it,
+  in the file system it falls in: `run -v` works on a path the image
+  never had. On a root that is read-only the path cannot be made, and
+  that is said.
+- **A mount that cannot be set up is said on the console and the program
+  starts without it**: no such disk or folder, no file system the kernel
+  reads, a path through a file, the same volume twice. Whether the
+  program can run so is the program's to find out.
+- A mount covers a directory. The table of what is covered is keyed by
+  the directory's volume and inode (`COVERED`), and a walk that reaches a
+  covered directory goes on in the root of what covers it; `..` in that
+  root leads to the parent of the covered directory. A flag makes the
+  check free for a machine with no mounts.
+- Each volume has its own lock, journal and device number, and the page
+  cache writes back and gives back the pages of all of them. `sync` and
+  the orderly shutdown settle every volume.
+- A rename or a link from one volume or folder to another is `EXDEV`. A
+  mount point is not removed or renamed (`EBUSY`). There is no `mount`
+  or `umount` system call: what is mounted is the host's decision, made
+  before the program runs.
+
+### Folders of the host
+
+A folder is a virtio-9p device and the kernel is a 9P2000.L client of it
+(`contract/machine.md`, section 1.3). The messages are built and read in
+`jk-core::p9`, tested on the host and fuzzed (`p9`); `dev/p9.rs` moves
+the bytes and `fs/share.rs` is the file system.
+
+- **Nothing of a folder is kept in the guest**: no page cache, no names,
+  no attributes. Every read, write and `stat` asks the host, so what
+  another machine or the host changes is seen at once, and a write the
+  host answered is the host's to keep. The cost is one exit per call;
+  a database belongs on a volume.
+- A position in a folder is the list of names from its root, and a
+  request walks them from the root: a fid is held only for an open file
+  or directory. A file renamed on the host while it is open here stays
+  the same file, as the server keeps it.
+- **Links are followed by the guest**, in its own view: the server never
+  follows one. A link with an absolute target leads to the guest's root,
+  not the host's, and one that climbs past the top of the folder goes on
+  in the directory the folder is mounted on. Nothing a link says can
+  name a file of the host outside the folder.
+- One request at a time for each folder: the device has one pair of
+  buffers of 128 KiB, and a call that moves more is several requests.
+- What the host sends is not trusted: an answer that is not the one
+  asked for, is cut short or says a length that is not there is `EIO`
+  for the call and a line on the console; a device that breaks the
+  queue's rules is not used again.
+- Limits, each of them said by an error and not by wrong data:
+  - `mmap` of a file in a folder is a **private copy made at the call**
+    (the whole range is read then); a shared mapping is `ENODEV`. A
+    program that needs shared mappings of a file, such as a database
+    with a memory-mapped store, needs a volume.
+  - A program is not run from a folder (`EACCES`), and a Unix socket is
+    not bound in one (`EOPNOTSUPP`).
+  - Nothing is mounted on a path inside a folder.
+  - Owners are what the host says (Spark: always 0), and changing them
+    does nothing there.
+
 ## Network
 
 IPv4 with static addresses, as the control channel gives them: TCP, UDP,
@@ -379,8 +446,8 @@ host's tests and under a fuzzer; `dev/port.rs` moves the bytes and
   running with half a configuration is worse than not running.
 - From `CONFIG` it takes the wall-clock time, the host name (`uname`) and
   the environment, which replaces key by key what the command line gave.
-  Interfaces, mounts and DNS servers are read and reported on the console
-  as not set up until the kernel has a network (B4) and mounts (B5).
+  The interfaces and name servers configure the network, and the mounts
+  are set up before the program is loaded (see Mounts).
 - `READY` goes out when the program has its first thread, and `EXIT` with
   the whole 32-bit status after the disk has settled, just before the power
   goes off.

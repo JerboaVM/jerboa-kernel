@@ -431,3 +431,35 @@ On x86_64 with KVM, by the Spark project at `49381ce`: the `net-` and
 Not verified: the changes after `49381ce` on KVM; several queues (not
 implemented; Spark offers one); a tap; IPv6.
 
+### B5. Volumes and compatibility (in progress)
+
+Exit criterion: existing TFS volumes readable or migrated without loss,
+and `run -v` working on a path the image does not have. Not met yet: the
+TFS reader and converter are not written.
+
+- Volumes: the host names a disk by slot or by the label of its file
+  system and the path it goes on. Several at once, one inside another.
+  Each has its own journal and device number.
+- Folders of the host: a 9P2000.L client over virtio-9p. Files,
+  directories, links, attributes, `statfs`, `fsync`. Nothing of a folder
+  is cached in the guest.
+- **A mount point that does not exist is made**, with the directories
+  above it, in the VM's own file system.
+- A mount that cannot be set up is said on the console and the program
+  starts without it.
+- Limits of a folder of the host: `mmap` is a private copy made at the
+  call and a shared mapping is `ENODEV`; no program is run from one; no
+  Unix socket is bound in one; nothing is mounted inside one.
+- `cargo xtask run --mount LABEL:/PATH` and `--share HOSTDIR:/PATH[,ro]`;
+  `JK_CONSOLE=1` prints the console of the tests that pass.
+
+Compatibility with the C kernel:
+
+- A program that maps a file of a host folder shared (`MAP_SHARED`) gets
+  `ENODEV` where the C kernel mapped it. Why: a shared mapping needs
+  pages the guest keeps and writes back, and a folder the host or
+  another VM can change under them. To migrate: put the file on a
+  volume. Whether any of the official images does this is checked in B7.
+- Symbolic links in a host folder are resolved in the guest's view, as
+  the contract says; a link to an absolute path of the host does not
+  lead out of the folder.

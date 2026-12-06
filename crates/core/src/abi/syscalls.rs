@@ -113,7 +113,7 @@ syscalls! {
     Syncfs, "syncfs", Some(306), Some(267), Full, "";
     Getdents64, "getdents64", Some(217), Some(61), Full, "";
     Statfs, "statfs", Some(137), Some(43), Full, "";
-    Fstatfs, "fstatfs", Some(138), Some(44), Partial, "only for a file of a disk";
+    Fstatfs, "fstatfs", Some(138), Some(44), Partial, "only for a file of a volume or of a folder of the host";
     Flock, "flock", Some(73), Some(32), Stub, "succeeds: one process has nobody to exclude";
     Fadvise64, "fadvise64", Some(221), Some(223), Stub, "succeeds and changes nothing";
     Readahead, "readahead", Some(187), Some(213), Stub, "succeeds and changes nothing";
@@ -153,7 +153,7 @@ syscalls! {
     Getsockopt, "getsockopt", Some(55), Some(209), Partial, "the options setsockopt acts on, SO_ERROR, SO_TYPE, SO_DOMAIN, SO_PROTOCOL, SO_ACCEPTCONN and TCP_MAXSEG; TCP_INFO is refused; other IP and TCP options read as 0";
     // Memory.
     Brk, "brk", Some(12), Some(214), Full, "";
-    Mmap, "mmap", Some(9), Some(222), Partial, "anonymous memory and files";
+    Mmap, "mmap", Some(9), Some(222), Partial, "anonymous memory and files; of a file in a folder of the host, a private copy made at the call, and MAP_SHARED is ENODEV";
     Munmap, "munmap", Some(11), Some(215), Full, "";
     Mprotect, "mprotect", Some(10), Some(226), Full, "";
     Mremap, "mremap", Some(25), Some(216), Partial, "anonymous memory and files; MREMAP_DONTUNMAP is refused";

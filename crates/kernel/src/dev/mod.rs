@@ -14,6 +14,7 @@ use crate::klog;
 
 pub mod blk;
 pub mod net;
+pub mod p9;
 pub mod pci;
 pub mod port;
 pub mod selftest;
@@ -62,11 +63,19 @@ pub fn disks() -> &'static [Arc<blk::Disk>] {
     DISKS.get().map_or(&[], |d| d.as_slice())
 }
 
+/// The folders the host shares, in slot order.
+static SHARES: Once<Vec<Arc<p9::Channel>>> = Once::new();
+
+pub fn shares() -> &'static [Arc<p9::Channel>] {
+    SHARES.get().map_or(&[], |s| s.as_slice())
+}
+
 /// Finds the devices of the machine and starts a driver for each one this
 /// kernel knows. Called once by the boot CPU; a device that cannot be
 /// driven is reported and left alone.
 pub fn init(boot: &BootInfo) {
     let mut disks = Vec::new();
+    let mut shares = Vec::new();
     let mut control = false;
     if let Some(host) = boot.pci {
         let bus: &'static pci::Bus =
@@ -106,10 +115,18 @@ pub fn init(boot: &BootInfo) {
                     Ok(nic) => crate::net::attach(nic),
                     Err(e) => klog!("virtio-net in slot {slot}: {e:?}"),
                 },
+                virtio::TYPE_9P => match p9::Channel::start(bus, function) {
+                    Ok(channel) => {
+                        klog!("folder {:?} of the host: slot {slot}", channel.tag());
+                        shares.push(channel);
+                    }
+                    Err(e) => klog!("virtio-9p in slot {slot}: {e:?}"),
+                },
                 // Drivers of later phases.
                 _ => {}
             }
         }
     }
     DISKS.call_once(|| disks);
+    SHARES.call_once(|| shares);
 }

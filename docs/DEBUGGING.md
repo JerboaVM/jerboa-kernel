@@ -58,6 +58,12 @@ Without `echo`, a trace costs one branch when its class is off.
 A system call the kernel does not implement returns `ENOSYS` and is logged
 once per call number as `unimplemented system call N`.
 
+## The console of a test
+
+`JK_CONSOLE=1 cargo xtask test --filter NAME` prints the console of every
+test that passes too, not only of those that fail: the way to see what a
+test did, and that it did it.
+
 ## State dump
 
 Printed on a kernel panic, and at exit with `dump`: frames in use, heap

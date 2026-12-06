@@ -26,6 +26,7 @@ pub mod epoll;
 pub mod eventfd;
 pub mod mount;
 pub mod pipe;
+pub mod share;
 pub mod timerfd;
 
 /// Readiness, with the bit values `poll` and `epoll` share.

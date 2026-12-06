@@ -375,6 +375,7 @@ pub fn trial(o: &Options, arch: Arch, steps: u64, seed: u64) -> Result<String, S
         gdb: false,
         control: None,
         mounts: &[],
+        shares: &[],
     };
     let limit = if o.timeout_secs > 0 {
         o.timeout_secs

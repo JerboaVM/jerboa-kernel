@@ -7,12 +7,15 @@ use alloc::vec::Vec;
 use jk_core::abi::errno::Errno;
 use jk_core::abi::stat::{S_IFDIR, S_IFLNK, S_IFREG, S_IFSOCK, STAT_MAX, STATX_SIZE, Stat};
 use jk_core::burrow::SetAttr;
+use jk_core::p9;
 
 use super::{Caller, SysResult};
-use crate::fs::disk::{self, DiskFile, Found, Locked, NAME_MAX, ROOT, Volume, errno};
+use crate::fs::disk::{self, DiskFile, Found, Locked, NAME_MAX, ROOT, Target, Tree, Volume, errno};
+use crate::fs::share::{self, Pos, Share, ShareFile};
 use crate::fs::{
     self, File, O_ACCMODE, O_CLOEXEC, O_CREAT, O_EXCL, O_NONBLOCK, O_TRUNC, OpenFile, devices,
 };
+use crate::process::Cwd;
 use crate::uaccess::{self, UserIo};
 use crate::{arch, time};
 
@@ -57,28 +60,52 @@ fn device(path: &[u8]) -> Option<Arc<dyn File>> {
     }
 }
 
-/// The volume a path is looked up in and the directory it starts from.
-fn origin(c: &Caller, dirfd: usize, path: &[u8]) -> Result<(Arc<Volume>, u32), Errno> {
+/// The directory a path is looked up from.
+fn origin(c: &Caller, dirfd: usize, path: &[u8]) -> Result<Tree, Errno> {
     let root = disk::root().ok_or(Errno::ENOENT)?;
     if path.first() == Some(&b'/') {
-        return Ok((root.clone(), ROOT));
+        return Ok(Tree::Disk(root.clone(), ROOT));
     }
     if dirfd == AT_FDCWD {
         let cwd = c.process.cwd.lock();
         return Ok(match cwd.as_ref() {
-            Some(node) => (node.vol.clone(), node.ino),
-            None => (root.clone(), ROOT),
+            Some(Cwd::Disk(node)) => Tree::Disk(node.vol.clone(), node.ino),
+            Some(Cwd::Share(share, names)) => Tree::Share(share.clone(), names.clone()),
+            None => Tree::Disk(root.clone(), ROOT),
         });
     }
     let file = c.process.files.get(dirfd)?;
+    if let Some(dir) = file.file.as_any().downcast_ref::<ShareFile>() {
+        if !dir.is_dir() {
+            return Err(Errno::ENOTDIR);
+        }
+        return Ok(Tree::Share(dir.share().clone(), dir.names().clone()));
+    }
     let node = file.file.node().ok_or(Errno::ENOTDIR)?;
     if node.kind != S_IFDIR {
         return Err(Errno::ENOTDIR);
     }
-    Ok((node.vol.clone(), node.ino))
+    Ok(Tree::Disk(node.vol.clone(), node.ino))
 }
 
-/// Looks `path` up and hands the locked volume and what was found to `f`.
+/// Looks `path` up and hands where it ends to `on_disk`, with the volume
+/// locked, or to `in_share` when that is in a folder of the host.
+fn with_place<T>(
+    c: &Caller,
+    dirfd: usize,
+    path: &[u8],
+    follow: bool,
+    on_disk: impl FnOnce(&mut Locked, Found) -> Result<T, Errno>,
+    in_share: impl FnOnce(Pos) -> Result<T, Errno>,
+) -> Result<T, Errno> {
+    let start = origin(c, dirfd, path)?;
+    disk::resolve(start, path, follow, |target| match target {
+        Target::Disk(locked, found) => on_disk(locked, found),
+        Target::Share(pos) => in_share(pos),
+    })
+}
+
+/// [`with_place`] for what only a volume has: the file of a socket.
 fn with_path<T>(
     c: &Caller,
     dirfd: usize,
@@ -86,32 +113,55 @@ fn with_path<T>(
     follow: bool,
     f: impl FnOnce(&mut Locked, Found) -> Result<T, Errno>,
 ) -> Result<T, Errno> {
-    let (vol, start) = origin(c, dirfd, path)?;
-    disk::resolve(&vol, start, path, follow, f)
+    with_place(c, dirfd, path, follow, f, |_| Err(Errno::EOPNOTSUPP))
 }
 
-/// The volume two paths of one call are both in, and each as a path
-/// inside it. `EXDEV` when they are in two.
-#[allow(clippy::type_complexity)]
-fn same_volume(
+/// Two paths of one call that must be in one place, each as a path
+/// inside it.
+enum Same {
+    Disk(Arc<Volume>, (u32, Vec<u8>), (u32, Vec<u8>)),
+    Share(Arc<Share>, Pos, Pos),
+}
+
+/// Where the two paths of a rename or a link are: `EXDEV` when that is
+/// two volumes or folders.
+fn same_place(
     c: &Caller,
     (olddirfd, old, follow_old): (usize, &[u8], bool),
     (newdirfd, new): (usize, &[u8]),
-) -> Result<(Arc<Volume>, (u32, Vec<u8>), (u32, Vec<u8>)), Errno> {
-    let (vol, start) = origin(c, olddirfd, old)?;
-    let (old_vol, old_start, old) = disk::locate(&vol, start, old, follow_old)?;
-    let (vol, start) = origin(c, newdirfd, new)?;
-    let (new_vol, new_start, new) = disk::locate(&vol, start, new, false)?;
-    if !Arc::ptr_eq(&old_vol, &new_vol) {
-        // What names the root of a volume names a mount point, which is
-        // in use whatever is asked of it.
-        let at_root = old_vol
+) -> Result<Same, Errno> {
+    let (old_at, old_in) = disk::locate(origin(c, olddirfd, old)?, old, follow_old)?;
+    let (new_at, new_in) = disk::locate(origin(c, newdirfd, new)?, new, false)?;
+    // What names the root of a volume or folder names a mount point,
+    // which is in use whatever is asked of it.
+    let at_root = |at: &Tree, path: &[u8]| match at {
+        Tree::Disk(vol, start) => vol
             .lock()
-            .walk_here(old_start, &old, follow_old)
-            .is_ok_and(|found| found.name.is_empty());
-        return Err(if at_root { Errno::EBUSY } else { Errno::EXDEV });
+            .walk_here(*start, path, follow_old)
+            .is_ok_and(|found| found.name.is_empty()),
+        Tree::Share(share, dir) => match share.resolve(dir, path, follow_old) {
+            Ok(share::Walked::Found(pos)) => pos.names().is_empty(),
+            _ => false,
+        },
+    };
+    let in_share = |share: &Arc<Share>, dir: &[Vec<u8>], path: &[u8], follow| match share
+        .resolve(dir, path, follow)?
+    {
+        share::Walked::Found(pos) => Ok(pos),
+        share::Walked::Cross { .. } => Err(Errno::EXDEV),
+    };
+    match (&old_at, &new_at) {
+        (Tree::Disk(a, old_start), Tree::Disk(b, new_start)) if Arc::ptr_eq(a, b) => Ok(
+            Same::Disk(a.clone(), (*old_start, old_in), (*new_start, new_in)),
+        ),
+        (Tree::Share(a, old_dir), Tree::Share(b, new_dir)) if Arc::ptr_eq(a, b) => Ok(Same::Share(
+            a.clone(),
+            in_share(a, old_dir, &old_in, follow_old)?,
+            in_share(a, new_dir, &new_in, false)?,
+        )),
+        _ if at_root(&old_at, &old_in) => Err(Errno::EBUSY),
+        _ => Err(Errno::EXDEV),
     }
-    Ok((old_vol, (old_start, old), (new_start, new)))
 }
 
 /// The last name of a path that must name something new or something to
@@ -141,7 +191,29 @@ pub fn open(c: &Caller, dirfd: usize, path: usize, flags: usize, mode: usize) ->
     let creating = flags & O_CREAT != 0;
     let follow = flags & O_NOFOLLOW == 0 && !(creating && flags & O_EXCL != 0);
     let now = time::realtime_ns();
-    let node = with_path(c, dirfd, &path, follow, |vol, found| {
+    enum Opened {
+        Disk(Arc<disk::Node>, bool),
+        Share(ShareFile),
+    }
+    let perm = mode as u32 & 0o7777 & !c.process.umask.load(core::sync::atomic::Ordering::Relaxed);
+    let in_share = |pos: Pos| {
+        let share = pos.share.clone();
+        match pos.kind() {
+            Some(_) if creating && flags & O_EXCL != 0 => Err(Errno::EEXIST),
+            Some(S_IFDIR) if writes || creating => Err(Errno::EISDIR),
+            Some(S_IFDIR) => share.open(pos.names(), flags),
+            Some(_) if flags & fs::O_DIRECTORY != 0 => Err(Errno::ENOTDIR),
+            // The link itself was asked for, and a link cannot be opened.
+            Some(S_IFLNK) => Err(Errno::ELOOP),
+            Some(_) => share.open(pos.names(), flags),
+            None if creating && path.ends_with(b"/") => Err(Errno::EISDIR),
+            None if creating && pos.name.is_empty() => Err(Errno::EBUSY),
+            None if creating => share.create(pos.dir, &pos.name, flags, perm),
+            None => Err(Errno::ENOENT),
+        }
+        .map(Opened::Share)
+    };
+    let on_disk = |vol: &mut Locked, found: Found| {
         if (writes || creating) && vol.fs.is_read_only() {
             return Err(Errno::EROFS);
         }
@@ -152,9 +224,6 @@ pub fn open(c: &Caller, dirfd: usize, path: usize, flags: usize, mode: usize) ->
                 if path.ends_with(b"/") {
                     return Err(Errno::EISDIR);
                 }
-                let perm = mode as u32
-                    & 0o7777
-                    & !c.process.umask.load(core::sync::atomic::Ordering::Relaxed);
                 let ino = vol
                     .fs
                     .create(
@@ -181,9 +250,18 @@ pub fn open(c: &Caller, dirfd: usize, path: usize, flags: usize, mode: usize) ->
             // FIFOs, sockets and device nodes on disk are names only.
             _ => return Err(Errno::ENXIO),
         }
-        Ok((vol.node(ino, kind), found.entry.is_some()))
-    })?;
-    let (node, existed) = node;
+        Ok(Opened::Disk(vol.node(ino, kind), found.entry.is_some()))
+    };
+    let (node, existed) = match with_place(c, dirfd, &path, follow, on_disk, in_share)? {
+        Opened::Disk(node, existed) => (node, existed),
+        Opened::Share(file) => {
+            return c.process.files.install(
+                OpenFile::new(Arc::new(file), status),
+                flags & O_CLOEXEC != 0,
+                0,
+            );
+        }
+    };
     if writes && node.is_text() {
         return Err(Errno::ETXTBSY);
     }
@@ -222,7 +300,7 @@ fn stat_at(c: &Caller, dirfd: usize, path: usize, flags: usize) -> Result<Stat, 
             _ => Err(Errno::ENOENT),
         };
     }
-    with_path(
+    with_place(
         c,
         dirfd,
         &path,
@@ -230,6 +308,10 @@ fn stat_at(c: &Caller, dirfd: usize, path: usize, flags: usize) -> Result<Stat, 
         |vol, found| {
             let (ino, _) = found.entry.ok_or(Errno::ENOENT)?;
             vol.stat(ino)
+        },
+        |pos| {
+            pos.entry.ok_or(Errno::ENOENT)?;
+            pos.share.stat(&pos.names())
         },
     )
 }
@@ -296,11 +378,22 @@ pub fn readlink(c: &Caller, dirfd: usize, path: usize, buf: usize, len: usize) -
             Errno::ENOENT
         });
     } else {
-        with_path(c, dirfd, &path, false, |vol, found| match found.entry {
-            Some((ino, S_IFLNK)) => vol.fs.readlink(ino).map_err(errno),
-            Some(_) => Err(Errno::EINVAL),
-            None => Err(Errno::ENOENT),
-        })?
+        with_place(
+            c,
+            dirfd,
+            &path,
+            false,
+            |vol, found| match found.entry {
+                Some((ino, S_IFLNK)) => vol.fs.readlink(ino).map_err(errno),
+                Some(_) => Err(Errno::EINVAL),
+                None => Err(Errno::ENOENT),
+            },
+            |pos| match pos.kind() {
+                Some(S_IFLNK) => pos.share.readlink(&pos.names()),
+                Some(_) => Err(Errno::EINVAL),
+                None => Err(Errno::ENOENT),
+            },
+        )?
     };
     let n = target.len().min(len);
     uaccess::write(buf, &target[..n])?;
@@ -346,7 +439,13 @@ pub fn socket_find(c: &Caller, path: &[u8]) -> Result<(u64, u32), Errno> {
 pub fn mkdir(c: &Caller, dirfd: usize, path: usize, mode: usize) -> SysResult {
     let path = read_path(path)?;
     let perm = mode as u32 & 0o7777 & !c.process.umask.load(core::sync::atomic::Ordering::Relaxed);
-    with_path(c, dirfd, &path, false, |vol, found| {
+    let in_share = |pos: Pos| {
+        if pos.entry.is_some() || pos.name.is_empty() {
+            return Err(Errno::EEXIST);
+        }
+        pos.share.mkdir(&pos.dir, &pos.name, perm).map(|()| 0)
+    };
+    let on_disk = |vol: &mut Locked, found: Found| {
         if found.entry.is_some() {
             return Err(Errno::EEXIST);
         }
@@ -367,7 +466,8 @@ pub fn mkdir(c: &Caller, dirfd: usize, path: usize, mode: usize) -> SysResult {
             )
             .map_err(errno)?;
         Ok(0)
-    })
+    };
+    with_place(c, dirfd, &path, false, on_disk, in_share)
 }
 
 pub fn unlink(c: &Caller, dirfd: usize, path: usize, flags: usize) -> SysResult {
@@ -376,17 +476,33 @@ pub fn unlink(c: &Caller, dirfd: usize, path: usize, flags: usize) -> SysResult 
     }
     let path = read_path(path)?;
     let directory = flags & AT_REMOVEDIR != 0;
-    with_path(c, dirfd, &path, false, |vol, found| {
+    // `rmdir(".")` is an error of its own; the root is merely busy.
+    let nameless = || {
+        if directory && path.ends_with(b".") {
+            Errno::EINVAL
+        } else {
+            Errno::EBUSY
+        }
+    };
+    let in_share = |pos: Pos| {
+        let kind = pos.kind().ok_or(Errno::ENOENT)?;
+        if pos.name.is_empty() {
+            return Err(nameless());
+        }
+        if kind == S_IFDIR && !directory {
+            return Err(Errno::EISDIR);
+        }
+        if kind != S_IFDIR && directory {
+            return Err(Errno::ENOTDIR);
+        }
+        pos.share.unlink(&pos.dir, &pos.name, directory).map(|()| 0)
+    };
+    let on_disk = |vol: &mut Locked, found: Found| {
         if found.entry.is_none() {
             return Err(Errno::ENOENT);
         }
-        // `rmdir(".")` is an error of its own; the root is merely busy.
         if found.name.is_empty() {
-            return Err(if directory && path.ends_with(b".") {
-                Errno::EINVAL
-            } else {
-                Errno::EBUSY
-            });
+            return Err(nameless());
         }
         let gone = vol
             .fs
@@ -396,7 +512,8 @@ pub fn unlink(c: &Caller, dirfd: usize, path: usize, flags: usize) -> SysResult 
             vol.orphaned(gone.ino)?;
         }
         Ok(0)
-    })
+    };
+    with_place(c, dirfd, &path, false, on_disk, in_share)
 }
 
 pub fn rename(
@@ -414,7 +531,27 @@ pub fn rename(
     }
     let (old, new) = (read_path(old)?, read_path(new)?);
     let (vol, (old_start, old_in), (new_start, new_in)) =
-        same_volume(c, (olddirfd, &old, false), (newdirfd, &new))?;
+        match same_place(c, (olddirfd, &old, false), (newdirfd, &new))? {
+            Same::Disk(vol, from, to) => (vol, from, to),
+            Same::Share(share, from, to) => {
+                let kind = from.kind().ok_or(Errno::ENOENT)?;
+                if from.name.is_empty() || to.name.is_empty() {
+                    return Err(Errno::EBUSY);
+                }
+                if to.entry.is_some() && flags & RENAME_NOREPLACE != 0 {
+                    return Err(Errno::EEXIST);
+                }
+                if kind != S_IFDIR && (old.ends_with(b"/") || new.ends_with(b"/")) {
+                    return Err(Errno::ENOTDIR);
+                }
+                // A directory cannot move into itself or below itself.
+                if kind == S_IFDIR && to.dir.starts_with(&from.names()) {
+                    return Err(Errno::EINVAL);
+                }
+                share.rename((&from.dir, &from.name), (&to.dir, &to.name))?;
+                return Ok(0);
+            }
+        };
     let mut vol = vol.lock();
     let from = vol.walk_here(old_start, &old_in, false)?;
     let (source, kind) = from.entry.ok_or(Errno::ENOENT)?;
@@ -472,7 +609,19 @@ pub fn link(
     let (old, new) = (read_path(old)?, read_path(new)?);
     let follow = flags & AT_SYMLINK_FOLLOW != 0;
     let (vol, (old_start, old_in), (new_start, new_in)) =
-        same_volume(c, (olddirfd, &old, follow), (newdirfd, &new))?;
+        match same_place(c, (olddirfd, &old, follow), (newdirfd, &new))? {
+            Same::Disk(vol, from, to) => (vol, from, to),
+            Same::Share(share, from, to) => {
+                if from.kind().ok_or(Errno::ENOENT)? == S_IFDIR {
+                    return Err(Errno::EPERM);
+                }
+                if to.entry.is_some() || to.name.is_empty() {
+                    return Err(Errno::EEXIST);
+                }
+                share.link(&from.names(), &to.dir, &to.name)?;
+                return Ok(0);
+            }
+        };
     let mut vol = vol.lock();
     let (ino, kind) = vol
         .walk_here(old_start, &old_in, follow)?
@@ -496,7 +645,13 @@ pub fn symlink(c: &Caller, target: usize, dirfd: usize, path: usize) -> SysResul
     if target.is_empty() {
         return Err(Errno::ENOENT);
     }
-    with_path(c, dirfd, &path, false, |vol, found| {
+    let in_share = |pos: Pos| {
+        if pos.entry.is_some() || pos.name.is_empty() {
+            return Err(Errno::EEXIST);
+        }
+        pos.share.symlink(&pos.dir, &pos.name, &target).map(|()| 0)
+    };
+    let on_disk = |vol: &mut Locked, found: Found| {
         if found.entry.is_some() || found.name.is_empty() {
             return Err(Errno::EEXIST);
         }
@@ -511,7 +666,8 @@ pub fn symlink(c: &Caller, target: usize, dirfd: usize, path: usize) -> SysResul
             )
             .map_err(errno)?;
         Ok(0)
-    })
+    };
+    with_place(c, dirfd, &path, false, on_disk, in_share)
 }
 
 /// Changes attributes of what `(dirfd, path)` names, or of the file behind
@@ -534,6 +690,10 @@ fn set_attr(
             return Err(Errno::ENOENT);
         }
         let file = c.process.files.get(dirfd)?;
+        if let Some(shared) = file.file.as_any().downcast_ref::<ShareFile>() {
+            shared.set_attr(&to_host(attr))?;
+            return Ok(0);
+        }
         let Some(disk) = file.file.as_any().downcast_ref::<DiskFile>() else {
             // Devices and pipes keep their attributes.
             return Ok(0);
@@ -544,11 +704,47 @@ fn set_attr(
     if device(&path).is_some() {
         return Ok(0);
     }
-    with_path(c, dirfd, &path, follow, |vol, found| {
-        let (ino, _) = found.entry.ok_or(Errno::ENOENT)?;
-        vol.set_attr(ino, attr)?;
-        Ok(0)
-    })
+    with_place(
+        c,
+        dirfd,
+        &path,
+        follow,
+        |vol, found| {
+            let (ino, _) = found.entry.ok_or(Errno::ENOENT)?;
+            vol.set_attr(ino, attr)?;
+            Ok(0)
+        },
+        |pos| {
+            pos.entry.ok_or(Errno::ENOENT)?;
+            pos.share.setattr(&pos.names(), &to_host(attr)).map(|()| 0)
+        },
+    )
+}
+
+/// Attributes to change, as a folder of the host is asked to.
+fn to_host(attr: &SetAttr) -> p9::SetAttr {
+    let mut set = p9::SetAttr::default();
+    if let Some(mode) = attr.mode {
+        set.valid |= p9::SET_MODE;
+        set.mode = u32::from(mode);
+    }
+    if let Some(uid) = attr.uid {
+        set.valid |= p9::SET_UID;
+        set.uid = uid;
+    }
+    if let Some(gid) = attr.gid {
+        set.valid |= p9::SET_GID;
+        set.gid = gid;
+    }
+    if let Some(atime) = attr.atime {
+        set.valid |= p9::SET_ATIME | p9::SET_ATIME_SET;
+        set.atime = atime;
+    }
+    if let Some(mtime) = attr.mtime {
+        set.valid |= p9::SET_MTIME | p9::SET_MTIME_SET;
+        set.mtime = mtime;
+    }
+    set
 }
 
 pub fn chmod(c: &Caller, dirfd: usize, path: usize, mode: usize, by_fd: bool) -> SysResult {
@@ -624,13 +820,34 @@ pub fn truncate(c: &Caller, path: usize, len: usize) -> SysResult {
         return Err(Errno::EINVAL);
     }
     let path = read_path(path)?;
-    let node = with_path(c, AT_FDCWD, &path, true, |vol, found| match found.entry {
-        Some((ino, S_IFREG)) => Ok(vol.node(ino, S_IFREG)),
-        Some((_, S_IFDIR)) => Err(Errno::EISDIR),
-        Some(_) => Err(Errno::EINVAL),
-        None => Err(Errno::ENOENT),
-    })?;
-    node.truncate(len as u64)?;
+    let node = with_place(
+        c,
+        AT_FDCWD,
+        &path,
+        true,
+        |vol, found| match found.entry {
+            Some((ino, S_IFREG)) => Ok(Some(vol.node(ino, S_IFREG))),
+            Some((_, S_IFDIR)) => Err(Errno::EISDIR),
+            Some(_) => Err(Errno::EINVAL),
+            None => Err(Errno::ENOENT),
+        },
+        |pos| match pos.kind() {
+            Some(S_IFREG) => {
+                let set = p9::SetAttr {
+                    valid: p9::SET_SIZE,
+                    size: len as u64,
+                    ..p9::SetAttr::default()
+                };
+                pos.share.setattr(&pos.names(), &set).map(|()| None)
+            }
+            Some(S_IFDIR) => Err(Errno::EISDIR),
+            Some(_) => Err(Errno::EINVAL),
+            None => Err(Errno::ENOENT),
+        },
+    )?;
+    if let Some(node) = node {
+        node.truncate(len as u64)?;
+    }
     Ok(0)
 }
 
@@ -646,6 +863,10 @@ pub fn ftruncate(c: &Caller, fd: usize, len: usize) -> SysResult {
     if (len as isize) < 0 || !file.writable() {
         return Err(Errno::EINVAL);
     }
+    if let Some(shared) = file.file.as_any().downcast_ref::<ShareFile>() {
+        shared.truncate(len as u64)?;
+        return Ok(0);
+    }
     disk_file(&file)?.truncate(len as u64)?;
     Ok(0)
 }
@@ -658,11 +879,14 @@ pub fn fallocate(c: &Caller, fd: usize, mode: usize, offset: usize, len: usize) 
     if !file.writable() {
         return Err(Errno::EBADF);
     }
-    let disk = file
-        .file
-        .as_any()
-        .downcast_ref::<DiskFile>()
-        .ok_or(Errno::ENODEV)?;
+    let any = file.file.as_any();
+    let (disk, shared) = (
+        any.downcast_ref::<DiskFile>(),
+        any.downcast_ref::<ShareFile>(),
+    );
+    if disk.is_none() && shared.is_none() {
+        return Err(Errno::ENODEV);
+    }
     if mode != 0 {
         return Err(Errno::EOPNOTSUPP);
     }
@@ -671,7 +895,11 @@ pub fn fallocate(c: &Caller, fd: usize, mode: usize, offset: usize, len: usize) 
         .filter(|_| len > 0 && offset as isize >= 0)
         .ok_or(Errno::EINVAL)?;
     if end as u64 > file.file.size()? {
-        disk.truncate(end as u64)?;
+        match (disk, shared) {
+            (Some(disk), _) => disk.truncate(end as u64)?,
+            (None, Some(shared)) => shared.truncate(end as u64)?,
+            (None, None) => {}
+        }
     }
     Ok(0)
 }
@@ -745,6 +973,9 @@ pub fn pwrite(c: &Caller, fd: usize, mut io: UserIo, offset: usize) -> SysResult
 /// `.` and `..` are not stored on disk: they are the first two.
 pub fn getdents(c: &Caller, fd: usize, buf: usize, len: usize) -> SysResult {
     let file = c.process.files.get(fd)?;
+    if let Some(dir) = file.file.as_any().downcast_ref::<ShareFile>() {
+        return share_getdents(&file, dir, buf, len);
+    }
     let dir = file
         .file
         .as_any()
@@ -802,27 +1033,106 @@ pub fn getdents(c: &Caller, fd: usize, buf: usize, len: usize) -> SysResult {
     Ok(out.len())
 }
 
-/// `statfs` and `fstatfs`: there is one file system to describe.
-/// `statfs`: the volume `path` is in.
+/// `getdents64` of a directory in a folder of the host, whose server
+/// lists `.` and `..` itself and names where each entry is followed.
+fn share_getdents(file: &OpenFile, dir: &ShareFile, buf: usize, len: usize) -> SysResult {
+    let mut pos = file.pos.lock();
+    let len = len.min(1 << 20);
+    let mut out = Vec::new();
+    let mut at = *pos;
+    'fill: loop {
+        let entries = dir.entries(at)?;
+        if entries.is_empty() {
+            break;
+        }
+        for e in &entries {
+            let size = (19 + e.name.len() + 1).next_multiple_of(8);
+            if out.len() + size > len {
+                if out.is_empty() {
+                    // Not even one entry fits the buffer.
+                    return Err(Errno::EINVAL);
+                }
+                break 'fill;
+            }
+            let start = out.len();
+            out.extend_from_slice(&e.qid.path.to_le_bytes());
+            out.extend_from_slice(&e.next.to_le_bytes());
+            out.extend_from_slice(&(size as u16).to_le_bytes());
+            out.push(e.kind);
+            out.extend_from_slice(&e.name);
+            out.resize(start + size, 0);
+            at = e.next;
+        }
+    }
+    uaccess::write(buf, &out)?;
+    *pos = at;
+    Ok(out.len())
+}
+
+/// `statfs`: the volume or folder `path` is in.
 pub fn statfs(c: &Caller, path: usize, buf: usize) -> SysResult {
     let path = read_path(path)?;
     if device(&path).is_some() || disk::root().is_none() {
         return Err(Errno::ENOSYS);
     }
-    let vol = with_path(c, AT_FDCWD, &path, true, |vol, found| {
-        found.entry.ok_or(Errno::ENOENT)?;
-        Ok(vol.volume().clone())
-    })?;
-    write_statfs(&vol, buf)
+    let place = with_place(
+        c,
+        AT_FDCWD,
+        &path,
+        true,
+        |vol, found| {
+            found.entry.ok_or(Errno::ENOENT)?;
+            Ok(Ok(vol.volume().clone()))
+        },
+        |pos| {
+            pos.entry.ok_or(Errno::ENOENT)?;
+            Ok(Err(pos.share))
+        },
+    )?;
+    match place {
+        Ok(vol) => write_statfs(&vol, buf),
+        Err(share) => write_share_statfs(&share, buf),
+    }
 }
 
-/// `fstatfs`: the volume the file of `fd` is in.
+/// `fstatfs`: the volume or folder the file of `fd` is in.
 pub fn fstatfs(c: &Caller, fd: usize, buf: usize) -> SysResult {
     let file = c.process.files.get(fd)?;
+    if let Some(shared) = file.file.as_any().downcast_ref::<ShareFile>() {
+        return write_share_statfs(shared.share(), buf);
+    }
     match file.file.node() {
         Some(node) => write_statfs(&node.vol, buf),
         None => Err(Errno::ENOSYS),
     }
+}
+
+/// What the host says of the file system its folder is in. The sizes
+/// are the host's, in the host's blocks.
+fn write_share_statfs(share: &Arc<Share>, buf: usize) -> SysResult {
+    let stats = share.statfs()?;
+    let mut out = [0u8; 120];
+    let fields = [
+        // f_type: the number Linux gives 9p (V9FS_MAGIC); f_bsize.
+        0x0102_1997,
+        u64::from(stats.bsize),
+        stats.blocks,
+        stats.bfree,
+        stats.bavail,
+        stats.files,
+        stats.ffree,
+        // f_fsid.
+        share.dev,
+        NAME_MAX as u64,
+        // f_frsize, f_flags.
+        u64::from(stats.bsize),
+        0,
+    ];
+    for (i, value) in fields.iter().enumerate() {
+        uaccess::put_u64(&mut out, i * 8, *value);
+    }
+    uaccess::write(buf, &out)?;
+    Ok(0)
 }
 
 fn write_statfs(vol: &Arc<Volume>, buf: usize) -> SysResult {
@@ -853,26 +1163,42 @@ fn write_statfs(vol: &Arc<Volume>, buf: usize) -> SysResult {
 
 pub fn chdir(c: &Caller, path: usize) -> SysResult {
     let path = read_path(path)?;
-    let node = with_path(c, AT_FDCWD, &path, true, |vol, found| match found.entry {
-        Some((ino, S_IFDIR)) => Ok(vol.node(ino, S_IFDIR)),
-        Some(_) => Err(Errno::ENOTDIR),
-        None => Err(Errno::ENOENT),
-    })?;
+    let cwd = with_place(
+        c,
+        AT_FDCWD,
+        &path,
+        true,
+        |vol, found| match found.entry {
+            Some((ino, S_IFDIR)) => Ok(Cwd::Disk(vol.node(ino, S_IFDIR))),
+            Some(_) => Err(Errno::ENOTDIR),
+            None => Err(Errno::ENOENT),
+        },
+        |pos| match pos.kind() {
+            Some(S_IFDIR) => Ok(Cwd::Share(pos.share.clone(), pos.names())),
+            Some(_) => Err(Errno::ENOTDIR),
+            None => Err(Errno::ENOENT),
+        },
+    )?;
     // The old directory is let go of outside the lock.
-    let old = c.process.cwd.lock().replace(node);
+    let old = c.process.cwd.lock().replace(cwd);
     drop(old);
     Ok(0)
 }
 
 pub fn fchdir(c: &Caller, fd: usize) -> SysResult {
     let file = c.process.files.get(fd)?;
-    let node = file
-        .file
-        .node()
-        .filter(|node| node.kind == S_IFDIR)
-        .ok_or(Errno::ENOTDIR)?
-        .clone();
-    let old = c.process.cwd.lock().replace(node);
+    let cwd = match file.file.as_any().downcast_ref::<ShareFile>() {
+        Some(dir) if dir.is_dir() => Cwd::Share(dir.share().clone(), dir.names().clone()),
+        Some(_) => return Err(Errno::ENOTDIR),
+        None => Cwd::Disk(
+            file.file
+                .node()
+                .filter(|node| node.kind == S_IFDIR)
+                .ok_or(Errno::ENOTDIR)?
+                .clone(),
+        ),
+    };
+    let old = c.process.cwd.lock().replace(cwd);
     drop(old);
     Ok(0)
 }
@@ -882,8 +1208,16 @@ pub fn fchdir(c: &Caller, fd: usize) -> SysResult {
 pub fn getcwd(c: &Caller, buf: usize, len: usize) -> SysResult {
     let cwd = c.process.cwd.lock().clone();
     let mut names: Vec<Vec<u8>> = Vec::new();
-    // The volume the climb is in and the directory it stands on.
-    let mut at = cwd.as_ref().map(|node| (node.vol.clone(), node.ino));
+    // The volume the climb is in and the directory it stands on. A
+    // folder of the host is climbed by the names that led into it.
+    let mut at = match &cwd {
+        Some(Cwd::Disk(node)) => Some((node.vol.clone(), node.ino)),
+        Some(Cwd::Share(share, dir)) => {
+            names.extend(dir.iter().rev().cloned());
+            share.mounted_on()
+        }
+        None => None,
+    };
     while let Some((volume, dir)) = at.take() {
         if dir == ROOT {
             // Out of a mounted volume, into the directory it covers.

@@ -47,6 +47,10 @@ struct Test {
     /// of its own with `seed.txt` in it, which holds the label. The
     /// images are checked from the host afterwards.
     mounts: &'static [(&'static str, &'static str)],
+    /// Folders of the host to mount, as `(tag, path in the guest,
+    /// read-only)`: each a directory made for the test, with what
+    /// `share_folder` puts in it. They are checked afterwards.
+    shares: &'static [(&'static str, &'static str, bool)],
 }
 
 const TESTS: &[Test] = &[
@@ -72,6 +76,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     Test {
@@ -90,6 +95,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     Test {
@@ -117,6 +123,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     Test {
@@ -142,6 +149,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     Test {
@@ -160,6 +168,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     Test {
@@ -185,6 +194,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     Test {
@@ -203,6 +213,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     // A signal nobody handles ends the program with 128 + its number.
@@ -222,6 +233,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     Test {
@@ -240,6 +252,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     Test {
@@ -265,6 +278,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     Test {
@@ -283,6 +297,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     // Every system call at its edges: wrong arguments, bad addresses,
@@ -306,6 +321,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     Test {
@@ -327,6 +343,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     // The clock is read through the vDSO: with every system call echoed
@@ -347,6 +364,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     Test {
@@ -365,6 +383,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     Test {
@@ -389,6 +408,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     Test {
@@ -413,6 +433,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     Test {
@@ -431,6 +452,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     // The Go runtime is the test: threads, futexes, preemption by signal
@@ -458,6 +480,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     Test {
@@ -476,6 +499,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     // The disk driver against a real device: interrupts, several CPUs at
@@ -499,6 +523,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     Test {
@@ -517,6 +542,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     // Booting from a disk, and everything a program does with files. The
@@ -542,6 +568,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     Test {
@@ -585,6 +612,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     Test {
@@ -603,6 +631,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     // The control channel, with the harness as the host. What the VMM
@@ -630,6 +659,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: Some(&Host {
             answers: true,
             hostname: "burrow-7",
@@ -661,6 +691,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: Some(&Host {
             answers: true,
             hostname: "",
@@ -697,6 +728,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: Some(&Host {
             answers: true,
             hostname: "",
@@ -729,6 +761,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: Some(&Host {
             answers: true,
             hostname: "",
@@ -756,6 +789,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: Some(&Host {
             answers: false,
             hostname: "",
@@ -787,6 +821,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: Some(&Host {
             answers: true,
             hostname: "",
@@ -818,6 +853,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: Some(&Host {
             answers: true,
             hostname: "",
@@ -848,6 +884,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     // A program of 70 MiB in a VM of 64, the least Spark gives: it runs
@@ -874,6 +911,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     // A file of 40 MiB in the cache of a VM of 64, and then 40 MiB of
@@ -906,6 +944,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     // The page cache: files changed at random against a copy of what
@@ -939,6 +978,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     Test {
@@ -957,6 +997,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     // A queue of eight entries holds two requests, so every transfer
@@ -979,6 +1020,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     Test {
@@ -1000,6 +1042,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     // A program that faults must end as it would on Linux, 128 + SIGSEGV,
@@ -1020,6 +1063,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     // A kernel panic must say where it happened, dump the kernel's state
@@ -1045,6 +1089,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     // Sockets. Over the loopback first: the whole of TCP and UDP with no
@@ -1077,6 +1122,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     Test {
@@ -1095,6 +1141,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     Test {
@@ -1113,6 +1160,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     // Then over the card, to a service on the host that sends back what
@@ -1140,6 +1188,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::Echo,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     // And the other way: the host connects to a port of the guest.
@@ -1163,6 +1212,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::Serve(7000),
         mounts: &[],
+        shares: &[],
         control: None,
     },
     // Unix sockets: first without a disk, with names that are no files,
@@ -1193,6 +1243,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     Test {
@@ -1211,6 +1262,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     Test {
@@ -1233,6 +1285,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     // Two volumes on paths the image does not have, the second inside
@@ -1266,6 +1319,7 @@ const TESTS: &[Test] = &[
         net: Net::None,
         control: None,
         mounts: &[("outer", "/srv/data"), ("inner", "/srv/data/nested/inner")],
+        shares: &[],
     },
     // A mount that cannot be made, on a path that is a file: it is said
     // and the program runs without it.
@@ -1289,6 +1343,75 @@ const TESTS: &[Test] = &[
         net: Net::None,
         control: None,
         mounts: &[("spare", "/fixture/hello.txt")],
+        shares: &[],
+    },
+    // Two folders of the host, the first on a path the image does not
+    // have and the second read-only.
+    Test {
+        name: "share-folders",
+        program: "shares",
+        append: "",
+        args: &["/srv/host/data", "/mnt/ro"],
+        smp: 2,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: true,
+        exit: 0,
+        reject: &["KERNEL PANIC", "panicked"],
+        expect: &[
+            "/srv/host/data is the folder \"data\" of the host",
+            "/mnt/ro is the folder \"fixed\" of the host",
+            "ok: each folder is a directory with a device of its own",
+            "ok: what the host put in each folder is there, and is listed",
+            "ok: `..` leaves a folder by the directory it is mounted on",
+            "ok: files are made, written, read at any place, cut and removed",
+            "ok: directories are made, listed, renamed and removed",
+            "ok: links are followed inside the folder, to the root and up out of it",
+            "ok: a rename or a link out of a folder is refused",
+            "ok: a mount point is not removed or renamed",
+            "ok: the working directory can be in a folder",
+            "ok: a file is mapped privately, and not shared",
+            "ok: attributes and sizes are the host's",
+            "ok: a read-only folder refuses every change",
+            "shares: ok",
+        ],
+        exit_or: &[],
+        fault: "",
+        net: Net::None,
+        control: None,
+        mounts: &[],
+        shares: &[
+            ("data", "/srv/host/data", false),
+            ("fixed", "/mnt/ro", true),
+        ],
+    },
+    // A folder asked for on a path inside another folder: it is said,
+    // and the program runs with the first alone.
+    Test {
+        name: "share-inside-a-share",
+        program: "hello-std",
+        append: "",
+        args: &["one"],
+        smp: 2,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: true,
+        exit: 1,
+        reject: &["KERNEL PANIC", "is the folder \"fixed\""],
+        expect: &[
+            "/srv/host is the folder \"data\" of the host",
+            "mount /srv/host/sub/more: the path is inside a folder of the host",
+            "std: ok",
+        ],
+        exit_or: &[],
+        fault: "",
+        net: Net::None,
+        control: None,
+        mounts: &[],
+        shares: &[
+            ("data", "/srv/host", false),
+            ("fixed", "/srv/host/sub/more", true),
+        ],
     },
     // Two machines on a switch: one echoes, the other is the client the
     // host test has, and tells the first to end.
@@ -1313,6 +1436,7 @@ const TESTS: &[Test] = &[
         fault: "",
         net: Net::Peer(&["echo", "7000"]),
         mounts: &[],
+        shares: &[],
         control: None,
     },
     // A device that does wrong, against the real driver. Spark is asked
@@ -1336,6 +1460,7 @@ const TESTS: &[Test] = &[
         fault: "control:drop@1/1",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     // It never gives back the second, which says the program is about
@@ -1357,6 +1482,7 @@ const TESTS: &[Test] = &[
         fault: "control:drop@2/1",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     // The disk answers one request with an error, well into the program's
@@ -1381,6 +1507,7 @@ const TESTS: &[Test] = &[
         fault: "disk0:ioerr@400",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
     // The disk completes a request the driver never made: the driver
@@ -1404,6 +1531,7 @@ const TESTS: &[Test] = &[
         fault: "disk0:head@400",
         net: Net::None,
         mounts: &[],
+        shares: &[],
         control: None,
     },
 ];
@@ -1484,6 +1612,89 @@ fn volume_image(image: &Path, label: &str) -> Result<(), String> {
     );
     let _ = std::fs::remove_dir_all(&staging);
     built.map(|_| ())
+}
+
+/// Makes the folder of the host a test mounts, as new: `seed.txt` holds
+/// the tag, and there is a directory, a link to a file beside it, a link
+/// that leaves the folder by an absolute path and one that climbs out.
+fn share_folder(host: &Path, tag: &str) -> Result<(), String> {
+    let io = |e: std::io::Error| format!("{}: {e}", host.display());
+    let _ = std::fs::remove_dir_all(host);
+    std::fs::create_dir_all(host.join("sub")).map_err(io)?;
+    std::fs::write(host.join("seed.txt"), format!("{tag}\n")).map_err(io)?;
+    std::fs::write(host.join("sub/inner.txt"), "inner\n").map_err(io)?;
+    let bulk: Vec<u8> = (0..700_000u32).map(|n| (n % 241) as u8).collect();
+    std::fs::write(host.join("bulk.bin"), bulk).map_err(io)?;
+    std::fs::write(host.join("to-remove.txt"), "remove me\n").map_err(io)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink("seed.txt", host.join("beside")).map_err(io)?;
+        symlink("/fixture/hello.txt", host.join("to-root")).map_err(io)?;
+        symlink("../../../../fixture/hello.txt", host.join("sub/climbs")).map_err(io)?;
+    }
+    Ok(())
+}
+
+/// Checks a folder a guest had mounted, from the host: what the `shares`
+/// program leaves in one it may write, and nothing changed in one it may
+/// not or that another program had.
+fn check_share(share: &crate::qemu::Share, program: &str) -> Result<(), String> {
+    let at = |name: &str| share.host.join(name);
+    let text = |name: &str| {
+        std::fs::read_to_string(at(name)).map_err(|e| format!("{}: {e}", at(name).display()))
+    };
+    let seed = text("seed.txt")?;
+    if seed != format!("{}\n", share.tag) {
+        return Err(format!("{}: seed.txt holds {seed:?}", share.tag));
+    }
+    if share.read_only || program != "shares" {
+        let mut names: Vec<_> = std::fs::read_dir(&share.host)
+            .map_err(|e| format!("{}: {e}", share.host.display()))?
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect();
+        names.sort();
+        let expect = [
+            "beside",
+            "bulk.bin",
+            "seed.txt",
+            "sub",
+            "to-remove.txt",
+            "to-root",
+        ];
+        if names != expect {
+            return Err(format!(
+                "{}: a folder nothing was to change holds {names:?} after the guest",
+                share.tag
+            ));
+        }
+        return Ok(());
+    }
+    let left = text("made/deeper/left.txt")?;
+    if left != format!("the guest was in {}\n", share.tag) {
+        return Err(format!("{}: left.txt holds {left:?}", share.tag));
+    }
+    if at("to-remove.txt").exists() {
+        return Err(format!("{}: to-remove.txt is still there", share.tag));
+    }
+    let big = std::fs::read(at("made/big.bin")).map_err(|e| format!("big.bin: {e}"))?;
+    if big.len() != 3_000_000
+        || big
+            .iter()
+            .enumerate()
+            .any(|(n, b)| *b != (n as u32 % 239) as u8)
+    {
+        return Err(format!(
+            "{}: big.bin is {} bytes or not what the guest wrote",
+            share.tag,
+            big.len()
+        ));
+    }
+    let cut = std::fs::metadata(at("made/cut.bin")).map_err(|e| format!("cut.bin: {e}"))?;
+    if cut.len() != 1234 {
+        return Err(format!("{}: cut.bin is {} bytes", share.tag, cut.len()));
+    }
+    Ok(())
 }
 
 /// Checks a volume a guest had mounted: every structure consistent,
@@ -1762,6 +1973,21 @@ pub fn run(o: &Options) -> Result<u8, String> {
                 disks.push(image);
                 mounts.push((label.to_string(), path.to_string()));
             }
+            let mut shares = Vec::new();
+            for (tag, path, read_only) in t.shares {
+                let host = root().join("target").join("xtask").join(format!(
+                    "{}-{}-{tag}.dir",
+                    arch.name(),
+                    t.name
+                ));
+                share_folder(&host, tag)?;
+                shares.push(crate::qemu::Share {
+                    tag: tag.to_string(),
+                    host,
+                    path: path.to_string(),
+                    read_only: *read_only,
+                });
+            }
             let on_qemu = matches!(vmm, Vmm::Qemu);
             let served = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let socket = std::env::temp_dir().join(format!("jk-{}.sw", std::process::id()));
@@ -1804,6 +2030,7 @@ pub fn run(o: &Options) -> Result<u8, String> {
                 gdb: false,
                 control: None,
                 mounts: &[],
+                shares: &[],
             });
             let vm = Vm {
                 arch,
@@ -1821,6 +2048,7 @@ pub fn run(o: &Options) -> Result<u8, String> {
                 gdb: false,
                 control: t.control,
                 mounts: &mounts,
+                shares: &shares,
             };
             let (out, peer_out) = std::thread::scope(|scope| {
                 let peer = peer
@@ -1844,6 +2072,11 @@ pub fn run(o: &Options) -> Result<u8, String> {
                             t.mounts.iter().zip(&disks[first..]).try_for_each(
                                 |((label, _), image)| check_volume(image, label, t.program),
                             )
+                        })
+                        .and_then(|()| {
+                            shares
+                                .iter()
+                                .try_for_each(|share| check_share(share, t.program))
                         })
                         .err()
                 }
@@ -1906,6 +2139,13 @@ pub fn run(o: &Options) -> Result<u8, String> {
             match problem {
                 None => {
                     println!("PASS  {label}  ({:.2} s)", out.elapsed.as_secs_f64());
+                    // The console of a test that passes, for whoever
+                    // wants to read what it did.
+                    if std::env::var_os("JK_CONSOLE").is_some() {
+                        for line in &out.console {
+                            println!("    | {line}");
+                        }
+                    }
                     passed += 1;
                 }
                 Some(why) => {

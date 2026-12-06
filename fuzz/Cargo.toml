@@ -72,3 +72,10 @@ path = "fuzz_targets/net_tcp.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "p9"
+path = "fuzz_targets/p9.rs"
+test = false
+doc = false
+bench = false

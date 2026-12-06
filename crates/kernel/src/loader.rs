@@ -33,7 +33,13 @@ impl Image {
     /// The program at `path`.
     pub fn open(path: &str) -> Result<Image, Errno> {
         let root = disk::root().ok_or(Errno::ENOENT)?;
-        disk::resolve(root, disk::ROOT, path.as_bytes(), true, |vol, found| {
+        let start = disk::Tree::Disk(root.clone(), disk::ROOT);
+        disk::resolve(start, path.as_bytes(), true, |target| {
+            // A program is mapped from the page cache, which a folder of
+            // the host has none of: programs are in the image or a volume.
+            let disk::Target::Disk(vol, found) = target else {
+                return Err(Errno::EACCES);
+            };
             let (ino, kind) = found.entry.ok_or(Errno::ENOENT)?;
             if kind != S_IFREG {
                 return Err(Errno::EACCES);

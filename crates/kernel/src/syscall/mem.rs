@@ -6,6 +6,7 @@ use jk_hal::addr::{PAGE_SIZE, USER_END};
 use super::{Caller, SysResult};
 use jk_core::abi::stat::S_IFREG;
 
+use crate::fs::share::ShareFile;
 use crate::mm::{Backing, Perm, Place};
 use crate::uaccess;
 
@@ -22,6 +23,9 @@ pub fn mmap(c: &Caller, a: [usize; 6]) -> SysResult {
     }
     let file = if flags & MAP_ANONYMOUS == 0 {
         let file = c.process.files.get(a[4])?;
+        if file.file.as_any().is::<ShareFile>() {
+            return map_share_file(c, &file, a);
+        }
         let node = file.file.node().ok_or(Errno::ENODEV)?.clone();
         if node.kind != S_IFREG {
             return Err(Errno::ENODEV);
@@ -81,6 +85,74 @@ pub fn mmap(c: &Caller, a: [usize; 6]) -> SysResult {
             writable,
         },
     )
+}
+
+/// Maps a file of a folder of the host, which has no page cache to map:
+/// a private mapping is a copy made now of what the file holds, and a
+/// shared one is refused, as Linux refuses it of a file system that
+/// cannot map (`ENODEV`).
+fn map_share_file(c: &Caller, file: &crate::fs::OpenFile, a: [usize; 6]) -> SysResult {
+    let (addr, len, prot, flags) = (a[0], a[1], a[2], a[3]);
+    let shared = file
+        .file
+        .as_any()
+        .downcast_ref::<ShareFile>()
+        .ok_or(Errno::ENODEV)?;
+    if shared.is_dir() || flags & MAP_SHARED != 0 || flags & MAP_PRIVATE == 0 {
+        return Err(Errno::ENODEV);
+    }
+    if !file.readable() {
+        return Err(Errno::EACCES);
+    }
+    if len == 0 {
+        return Err(Errno::EINVAL);
+    }
+    if len > USER_END {
+        return Err(Errno::ENOMEM);
+    }
+    let place = if flags & MAP_FIXED_NOREPLACE != 0 {
+        Place::FixedNoReplace(addr)
+    } else if flags & MAP_FIXED != 0 {
+        Place::Fixed(addr)
+    } else if addr != 0 {
+        Place::Hint(addr)
+    } else {
+        Place::Any
+    };
+    let len = len.next_multiple_of(PAGE_SIZE);
+    let offset = a[5] as u64;
+    if offset.checked_add(len as u64).is_none() {
+        return Err(Errno::EOVERFLOW);
+    }
+    // Writable while it is filled, whatever was asked for.
+    let perm = Perm(prot as u8 & 7);
+    let at = c
+        .process
+        .space
+        .map(place, len, Perm(perm.0 | 3), Backing::Anonymous)?;
+    let fill = || -> Result<(), Errno> {
+        let mut chunk = alloc::vec![0u8; 64 << 10];
+        let mut done = 0;
+        // Up to the end of the file: what is past it stays zero.
+        while done < len {
+            let want = chunk.len().min(len - done);
+            let n = shared.read_bytes(offset + done as u64, &mut chunk[..want])?;
+            if n == 0 {
+                break;
+            }
+            uaccess::write(at + done, &chunk[..n])?;
+            done += n;
+        }
+        if perm.0 != perm.0 | 3 {
+            c.process.space.protect(at, len, perm)?;
+        }
+        Ok(())
+    };
+    if let Err(e) = fill() {
+        let _ = c.process.space.unmap(at, len);
+        return Err(e);
+    }
+    Ok(at)
 }
 
 pub fn mprotect(c: &Caller, addr: usize, len: usize, prot: usize) -> SysResult {

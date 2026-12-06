@@ -149,7 +149,23 @@ pub struct Vm<'a> {
     /// Volumes to mount: the label of the file system and the path in
     /// the guest. The first is on the disk after the root disk, and so on.
     pub mounts: &'a [(String, String)],
+    /// Folders of the host to mount, in the order of their devices.
+    pub shares: &'a [Share],
 }
+
+/// A folder of the host a guest is given.
+#[derive(Clone)]
+pub struct Share {
+    /// The mount tag of its device.
+    pub tag: String,
+    pub host: PathBuf,
+    /// The path in the guest.
+    pub path: String,
+    pub read_only: bool,
+}
+
+/// The PCI slot of the first folder of the host, as the contract has it.
+const SHARE_SLOT: u8 = 16;
 
 /// The PCI slot of the root disk on QEMU; the other disks follow.
 const DISK_SLOT: u8 = 8;
@@ -219,6 +235,12 @@ impl Vm<'_> {
         for (i, (label, path)) in self.mounts.iter().enumerate() {
             c.arg("--mount")
                 .arg(format!("volume:{}:{label}:{path}", i + 1));
+        }
+        for (i, share) in self.shares.iter().enumerate() {
+            let ro = if share.read_only { ",ro" } else { "" };
+            c.arg("--share")
+                .arg(format!("{}={}{ro}", share.tag, share.host.display()));
+            c.arg("--mount").arg(format!("share:{i}:{}", share.path));
         }
         if let Some(log) = self.log_writes {
             c.arg("--disk-log").arg(log);
@@ -363,8 +385,24 @@ impl Vm<'_> {
             c.args([
                 "-device",
                 &format!(
-                    "virtio-blk-pci,drive=disk{i},disable-legacy=on,addr={}",
+                    "virtio-blk-pci,drive=disk{i},disable-legacy=on,addr={:#x}",
                     usize::from(DISK_SLOT) + i
+                ),
+            ]);
+        }
+        for (i, share) in self.shares.iter().enumerate() {
+            let ro = if share.read_only { ",readonly=on" } else { "" };
+            c.args([
+                "-fsdev",
+                &format!(
+                    "local,id=share{i},path={},security_model=none{ro}",
+                    share.host.display()
+                ),
+                "-device",
+                &format!(
+                    "virtio-9p-pci,fsdev=share{i},mount_tag={},disable-legacy=on,addr={:#x}",
+                    share.tag,
+                    usize::from(SHARE_SLOT) + i
                 ),
             ]);
         }
@@ -422,8 +460,10 @@ impl Vm<'_> {
     /// Who answers the control channel: the test's host, or a plain one
     /// for a VM that only needs its card configured.
     fn control(&self) -> Option<&Host> {
-        self.control
-            .or((self.net.is_some() || !self.mounts.is_empty()).then_some(&crate::control::PLAIN))
+        self.control.or(
+            (self.net.is_some() || !self.mounts.is_empty() || !self.shares.is_empty())
+                .then_some(&crate::control::PLAIN),
+        )
     }
 
     /// The mounts as the harness's host tells them on QEMU: the first
@@ -444,6 +484,20 @@ impl Vm<'_> {
                 label: label.clone(),
                 path: path.clone(),
             })
+            // A folder likewise: the first by the slot of its device,
+            // the next by its tag.
+            .chain(
+                self.shares
+                    .iter()
+                    .enumerate()
+                    .map(|(i, share)| jk_core::control::Mount {
+                        class: jk_core::control::MOUNT_SHARE,
+                        read_only: share.read_only,
+                        slot: if i % 2 == 0 { SHARE_SLOT + i as u8 } else { 0 },
+                        label: share.tag.clone(),
+                        path: share.path.clone(),
+                    }),
+            )
             .collect()
     }
 
@@ -622,6 +676,7 @@ pub fn run_command(o: &Options) -> Result<u8, String> {
         gdb: o.gdb,
         control: None,
         mounts: &o.mounts,
+        shares: &o.shares,
     };
     if o.gdb {
         eprintln!("xtask: the VM waits for a debugger. In another terminal:");
@@ -688,6 +743,7 @@ pub fn nbench_command(o: &Options) -> Result<u8, String> {
         gdb: false,
         control: None,
         mounts: &[],
+        shares: &[],
     };
     let (server, client) = (vm(1, &serve), vm(2, &call));
     let timeout = Some(Duration::from_secs(if o.timeout_secs > 0 {
