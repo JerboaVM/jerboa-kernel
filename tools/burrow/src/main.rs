@@ -40,6 +40,10 @@ burrow <command> ...
       --boot               the boot partition of an image, not its root
       --drop-attributes    leave extended attributes behind (Burrow has none)
   tfs info|ls TFS [--boot] what a TFS image or volume holds
+  syscalls PROGRAM...      the system calls a program's code makes and what
+                           this kernel does with each: what it lacks, what
+                           it answers with a fixed result, what it does in
+                           part. mkfs and convert warn of the first two.
 
 With --uuid and --time the image is a function of its inputs: the same tree
 gives the same bytes.";
@@ -125,6 +129,17 @@ fn mkfs(args: &[String]) -> Result<(), String> {
         b.manifest = Some(m);
     }
     let built = build(&image, &b)?;
+    if let (Some(from), Some(program)) = (
+        &b.from,
+        b.manifest.as_ref().and_then(|m| m.program.as_ref()),
+    ) {
+        let path = from.join(program.trim_start_matches('/'));
+        warn_calls(
+            program,
+            std::fs::metadata(&path).ok().map(|m| m.len()),
+            || std::fs::read(&path).map_err(|e| e.to_string()),
+        );
+    }
     println!(
         "{}: {} MiB, {} files, {} directories, {} symlinks, {} bytes of data",
         image.display(),
@@ -214,6 +229,82 @@ fn show_manifest(image: &Path, as_json: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Tells on standard error what `program` asks of the kernel that the
+/// kernel does not give. Only a warning: a program may never reach those
+/// calls, and the image is made all the same.
+fn warn_calls(program: &str, len: Option<u64>, read: impl FnOnce() -> Result<Vec<u8>, String>) {
+    if len.is_some_and(|n| n > burrow::calls::MAX_PROGRAM) {
+        return;
+    }
+    let Ok(bytes) = read() else {
+        return;
+    };
+    // Not a program to read (a script, a program for another kernel): the
+    // build has nothing to say about it.
+    let Ok(report) = burrow::calls::check(&bytes) else {
+        return;
+    };
+    for line in burrow::calls::warnings(program, &report) {
+        eprintln!("burrow: {line}");
+    }
+}
+
+/// A writer that refuses more than `calls::MAX_PROGRAM` bytes.
+struct Limited<'a> {
+    out: &'a mut Vec<u8>,
+}
+
+impl std::io::Write for Limited<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.out.len() as u64 + buf.len() as u64 > burrow::calls::MAX_PROGRAM {
+            return Err(std::io::Error::other("program too large to read"));
+        }
+        self.out.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn syscalls(paths: &[String]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err(USAGE.into());
+    }
+    for path in paths {
+        let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        let r = burrow::calls::check(&bytes).map_err(|e| format!("{path}: {e}"))?;
+        println!(
+            "{path}: {}; {} calls read from its code, {} more whose number the code does not fix",
+            burrow::calls::arch_name(r.arch),
+            r.missing.len() + r.stubs.len() + r.partial.len() + r.full.len(),
+            r.unknown
+        );
+        for &n in &r.missing {
+            let why = match burrow::calls::known(r.arch, n).map(|k| k.why) {
+                Some(burrow::calls::Why::ByDesign) => {
+                    ": starts or prepares another program; one program per VM"
+                }
+                Some(burrow::calls::Why::FallsBack) => ": programs do without it",
+                _ => "",
+            };
+            println!("  missing  {}{why}", burrow::calls::describe(r.arch, n));
+        }
+        for i in &r.stubs {
+            println!("  stub     {}: {}", i.name, i.note);
+        }
+        for i in &r.partial {
+            println!("  partial  {}: {}", i.name, i.note);
+        }
+        let full: Vec<&str> = r.full.iter().map(|i| i.name).collect();
+        if !full.is_empty() {
+            println!("  full     {}", full.join(" "));
+        }
+    }
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     let image = |at: usize| args.get(at).map(Path::new).ok_or_else(|| USAGE.to_string());
     let stdout = &mut std::io::stdout().lock();
@@ -299,7 +390,15 @@ fn run(args: &[String]) -> Result<(), String> {
                 source.display()
             );
             match &done.program {
-                Some(program) => println!("it runs {program}: see `burrow manifest`"),
+                Some(program) => {
+                    println!("it runs {program}: see `burrow manifest`");
+                    warn_calls(program, None, || {
+                        let mut bytes = Vec::new();
+                        let mut limited = Limited { out: &mut bytes };
+                        cat(&mut open(image)?, program, &mut limited)?;
+                        Ok(bytes)
+                    });
+                }
                 None => println!("it runs nothing: a volume"),
             }
             for name in &done.settings {
@@ -331,6 +430,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 _ => Err(USAGE.into()),
             }
         }
+        Some("syscalls") => syscalls(&args[1..]),
         Some("help" | "--help" | "-h") => {
             println!("{USAGE}");
             Ok(())

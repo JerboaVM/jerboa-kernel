@@ -15,6 +15,7 @@ use jk_core::burrow::format::{BLOCK, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 use jk_core::burrow::{FormatOptions, Fs, FsError};
 use jk_core::manifest::{self, Manifest};
 
+pub mod calls;
 pub mod tfs;
 
 /// The root directory's inode.

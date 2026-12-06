@@ -100,3 +100,10 @@ path = "fuzz_targets/netlink.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "uses"
+path = "fuzz_targets/uses.rs"
+test = false
+doc = false
+bench = false

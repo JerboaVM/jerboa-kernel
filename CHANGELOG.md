@@ -646,3 +646,15 @@ Across phases:
   Spark on ARM64.
 - `xtask` signs a Spark given with `JK_SPARK` with the entitlements of
   the checkout it was built in.
+- An image build says which system calls its program makes that the
+  kernel does not have. `burrow mkfs` and `convert` read the program's
+  code (immediates before `svc`/`syscall`, and the first argument of
+  Go's `syscall.Syscall6` and the like, found by symbol table or
+  `.gopclntab`) and warn of the calls a program may need; `burrow
+  syscalls` lists every call it finds with what the kernel does with
+  it. Over the 42 official images on ARM64: every Go program links
+  `splice`, `copy_file_range` and the calls of `os/exec`, which are not
+  warned of; qdrant makes the `sched_*` family and `setpriority`,
+  traefik the xattr calls, `mknodat` and a few more. A dynamically
+  linked program's calls are in its C library and are not read. Fuzz
+  target `uses`.

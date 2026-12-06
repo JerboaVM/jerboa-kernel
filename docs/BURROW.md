@@ -250,6 +250,27 @@ are refused, files are created new, holes stay holes, and modes, times
 and hard links are kept. `burrow convert` writes the program, arguments
 and environment of a C kernel image into the manifest of the new one.
 
+### The system calls a program makes
+
+`mkfs` and `convert` read the program's code for the system calls it
+makes and warn of those the kernel does not have; `burrow syscalls
+PROGRAM...` lists them all, with what the kernel does with each. The
+image is made all the same: a program may never reach a call it links.
+
+A call is found when its number is an immediate set right before the
+trap (`mov x8, #n` or `orr x8, xzr, #n` … `svc #0`; `mov eax, n` …
+`syscall`), or given as the first argument to Go's `syscall.Syscall6`
+and the functions like it, which are found by the symbol table or, in a
+stripped Go program, by `.gopclntab`. A number taken from a register or
+from memory is counted, not read, and a dynamically linked program's
+calls are in its C library, which is not read: the list holds calls the
+program certainly makes, not every call it may make. Not warned of:
+what starts or prepares another program (`execve`, `mount`, `chroot`,
+`unshare` and the like, which Go links with `os/exec`; one program per
+VM) and what programs do without when told ENOSYS (`splice`,
+`copy_file_range`, `fchmodat2`). Code: `crates/core/src/abi/uses.rs`,
+`tools/burrow/src/calls.rs`; fuzz target `uses`.
+
 ## From TFS
 
 ```
