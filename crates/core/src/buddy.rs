@@ -246,7 +246,11 @@ impl<S: AsRef<[Meta]> + AsMut<[Meta]>> Buddy<S> {
     /// back in, and the whole would be reported again two seconds later.
     /// A stream of packets did exactly that and lost a quarter of its rate.
     fn insert_merging(&mut self, mut idx: usize, mut order: usize, reported: bool) {
-        let same = if reported { State::Reported } else { State::Free };
+        let same = if reported {
+            State::Reported
+        } else {
+            State::Free
+        };
         while order < MAX_ORDER {
             let buddy = idx ^ (1 << order);
             let Some(b) = self.meta.as_ref().get(buddy) else {
