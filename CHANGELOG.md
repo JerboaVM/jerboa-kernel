@@ -759,6 +759,18 @@ Across phases:
   again reads as zeros, and the kernel reports at least what the program
   freed; on ARM64 under QEMU and Spark. `xtask` gives every VM the
   balloon, so the whole suite runs with the reporter on.
+- Fixed: a page freed beside reported memory merged with it into a fresh
+  block of up to 4 MiB. Fresh blocks are handed out first, so the next
+  allocations landed on memory the host had dropped and faulted it back
+  in, and two seconds later the whole block was reported again. A busy
+  program ran on refaulted memory: iperf3 between two VMs on Spark fell
+  from 9.7 to about 7 Gbit/s within three seconds, and kept 9.4 with
+  reporting off. Fresh and reported blocks no longer merge; memory freed
+  is handed out again before reported memory and reported once a whole
+  2 MiB block of it is free. iperf3 now holds 9.1 to 9.6 Gbit/s, the C
+  kernel 9.6 (host tests
+  `pages_freed_beside_reported_memory_do_not_make_it_fresh` and
+  `a_block_reported_stays_apart_from_a_fresh_buddy`).
 - What that found in the official images, now in the kernel: the
   `sched_*` family (`sched_setscheduler`, `sched_getscheduler`,
   `sched_setparam`, `sched_getparam`, `sched_get_priority_max` and

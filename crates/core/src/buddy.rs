@@ -13,7 +13,9 @@
 //! other memory, and [`Buddy::take_unreported`] finds what to report next
 //! without walking what was reported already. Being wrong about a block
 //! costs only memory: a reported block taken for fresh is reported again,
-//! never the other way around.
+//! never the other way around. Fresh and reported blocks do not merge, so
+//! memory freed beside reported memory is handed out again before it, and
+//! is reported once a whole block of the reporting size is free.
 
 /// Largest block is `2^MAX_ORDER` frames: 4 MiB of 4 KiB frames, enough to
 /// report free memory to the host in 2 MiB units.
@@ -220,8 +222,7 @@ impl<S: AsRef<[Meta]> + AsMut<[Meta]>> Buddy<S> {
     }
 
     /// Gives back a block from [`Buddy::take_unreported`] the host was
-    /// told of. Merged with a fresh buddy freed meanwhile, the larger
-    /// block is fresh: it is reported again, whole.
+    /// told of. It merges with reported buddies only.
     pub fn put_reported(&mut self, idx: usize, order: usize) -> Result<(), BuddyError> {
         let m = self
             .meta
@@ -239,17 +240,21 @@ impl<S: AsRef<[Meta]> + AsMut<[Meta]>> Buddy<S> {
     }
 
     /// Frees the block at `idx`, merging it with its buddy while that is
-    /// free. The result is reported only if every part of it was.
-    fn insert_merging(&mut self, mut idx: usize, mut order: usize, mut reported: bool) {
+    /// free and in the same state. A fresh block never joins a reported
+    /// one: the result would be handed out first as fresh while most of
+    /// it is memory the host dropped, so every allocation would fault it
+    /// back in, and the whole would be reported again two seconds later.
+    /// A stream of packets did exactly that and lost a quarter of its rate.
+    fn insert_merging(&mut self, mut idx: usize, mut order: usize, reported: bool) {
+        let same = if reported { State::Reported } else { State::Free };
         while order < MAX_ORDER {
             let buddy = idx ^ (1 << order);
             let Some(b) = self.meta.as_ref().get(buddy) else {
                 break;
             };
-            if !matches!(b.state, State::Free | State::Reported) || b.order as usize != order {
+            if b.state != same || b.order as usize != order {
                 break;
             }
-            reported &= b.state == State::Reported;
             self.unlink(buddy, order);
             let (low, high) = (idx.min(buddy), idx.max(buddy));
             self.meta.as_mut()[high].state = State::Tail;
@@ -376,8 +381,8 @@ mod tests {
     }
 
     /// The host is told of each free block once; what was reported is
-    /// handed out last; a block freed beside a reported one makes a fresh
-    /// one with it, to be reported again whole.
+    /// handed out last; a block freed beside a reported one stays apart
+    /// from it, and is reported on its own.
     #[test]
     fn reports_each_free_block_once() {
         let mut b = new(4 << MAX_ORDER);
@@ -410,15 +415,19 @@ mod tests {
             (4 << MAX_ORDER) - (1 << (MAX_ORDER - 1))
         );
         assert!(b.take_unreported(9).is_none());
-        // Freed, it is fresh, and its buddy, reported, joins it: the
-        // whole block is reported again.
+        // Freed, it is fresh and does not join its reported buddy; told
+        // of, it does.
         b.free(a, MAX_ORDER - 1).unwrap();
         assert_eq!(b.unreported_blocks(9), 1);
-        assert_eq!(b.reported_frames(), 3 << MAX_ORDER);
+        assert_eq!(
+            b.reported_frames(),
+            (4 << MAX_ORDER) - (1 << (MAX_ORDER - 1))
+        );
         let (idx, order) = b.take_unreported(9).unwrap();
-        assert_eq!((idx % (1 << MAX_ORDER), order), (0, MAX_ORDER));
+        assert_eq!((idx, order), (a, MAX_ORDER - 1));
         b.put_reported(idx, order).unwrap();
         assert_eq!(b.reported_frames(), 4 << MAX_ORDER);
+        assert_eq!(b.free_blocks()[MAX_ORDER], 4);
     }
 
     #[test]
@@ -439,9 +448,9 @@ mod tests {
     }
 
     /// A block out for reporting is not merged with a buddy freed
-    /// meanwhile; given back, the two merge, and the result is fresh.
+    /// meanwhile, nor after: given back it is reported, its buddy fresh.
     #[test]
-    fn a_buddy_freed_while_reporting_merges_after() {
+    fn a_block_reported_stays_apart_from_a_fresh_buddy() {
         let mut b = new(1 << MAX_ORDER);
         b.add_range(0, 1 << MAX_ORDER).unwrap();
         let low = b.alloc(MAX_ORDER - 1).unwrap();
@@ -455,9 +464,35 @@ mod tests {
             Err(BuddyError::NotAllocated)
         );
         b.put_reported(high, order).unwrap();
-        assert_eq!(b.free_blocks()[MAX_ORDER], 1);
-        assert_eq!(b.reported_frames(), 0);
+        assert_eq!(b.free_blocks()[MAX_ORDER - 1], 2);
+        assert_eq!(b.reported_frames(), 1 << (MAX_ORDER - 1));
         assert_eq!(b.put_reported(high, order), Err(BuddyError::NotAllocated));
+        // The fresh half goes first.
+        assert_eq!(b.alloc(MAX_ORDER - 1), Some(low));
+    }
+
+    /// Pages taken from reported memory and freed again are what is
+    /// handed out next, and nothing of the reported block around them is
+    /// taken for fresh. They used to merge with it into a fresh 4 MiB
+    /// block: handed out first, faulted back in page by page, and
+    /// reported again whole.
+    #[test]
+    fn pages_freed_beside_reported_memory_do_not_make_it_fresh() {
+        let mut b = new(1 << MAX_ORDER);
+        b.add_range(0, 1 << MAX_ORDER).unwrap();
+        let (idx, order) = b.take_unreported(9).unwrap();
+        b.put_reported(idx, order).unwrap();
+        let x = b.alloc(0).unwrap();
+        let y = b.alloc(0).unwrap();
+        b.free(y, 0).unwrap();
+        b.free(x, 0).unwrap();
+        assert_eq!(b.reported_frames(), (1 << MAX_ORDER) - 2);
+        assert_eq!(b.unreported_blocks(0), 1);
+        assert_eq!(b.unreported_blocks(9), 0, "nothing to report again");
+        for _ in 0..2 {
+            let f = b.alloc(0).unwrap();
+            assert!(f == x || f == y, "frame {f} taken before the freed ones");
+        }
     }
 
     /// Random allocation and release against a model: no overlap, nothing
@@ -524,6 +559,11 @@ mod tests {
             b.free(idx, order).unwrap();
         }
         assert_eq!(b.free_frames(), total);
+        // Fresh and reported blocks stay apart; reported all, they merge.
+        while let Some((idx, order)) = b.take_unreported(0) {
+            b.put_reported(idx, order).unwrap();
+        }
+        assert_eq!(b.reported_frames(), total);
         assert_eq!(
             b.free_blocks()[MAX_ORDER],
             2,
