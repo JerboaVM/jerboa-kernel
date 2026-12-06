@@ -21,6 +21,7 @@ pub mod elf;
 pub mod fdt;
 pub mod filelock;
 pub mod layout;
+pub mod manifest;
 pub mod net;
 pub mod p9;
 pub mod pci;

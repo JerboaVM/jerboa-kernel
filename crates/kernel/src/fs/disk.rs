@@ -20,6 +20,7 @@ use jk_core::abi::errno::Errno;
 use jk_core::abi::stat::{S_IFDIR, S_IFLNK, S_IFREG, Stat};
 use jk_core::burrow::format::Inode;
 use jk_core::burrow::{Fs, FsError, SetAttr};
+use jk_core::manifest::{self, Manifest};
 use jk_hal::addr::PhysAddr;
 use jk_hal::sync::{Once, SpinLock};
 
@@ -819,6 +820,37 @@ pub fn mount_root() {
         }
         Err(e) => klog!("disk 0 cannot be mounted: {e:?}"),
     }
+}
+
+/// The manifest of the image the root disk holds: what it runs and how.
+/// `None` for a disk without one, and without a disk.
+pub fn root_manifest() -> Result<Option<Manifest>, manifest::LoadError> {
+    match crate::dev::disks().first() {
+        Some(disk) if root().is_some() => manifest::load(&**disk),
+        _ => Ok(None),
+    }
+}
+
+/// The directory a path from the root leads to, as a place to work in.
+pub fn working_directory(path: &str) -> Result<crate::process::Cwd, Errno> {
+    let root = root().ok_or(Errno::ENOENT)?;
+    resolve(
+        Tree::Disk(root.clone(), ROOT),
+        path.as_bytes(),
+        true,
+        |target| match target {
+            Target::Disk(vol, found) => match found.entry {
+                Some((ino, S_IFDIR)) => Ok(crate::process::Cwd::Disk(vol.node(ino, S_IFDIR))),
+                Some(_) => Err(Errno::ENOTDIR),
+                None => Err(Errno::ENOENT),
+            },
+            Target::Share(pos) => match pos.kind() {
+                Some(S_IFDIR) => Ok(crate::process::Cwd::Share(pos.share.clone(), pos.names())),
+                Some(_) => Err(Errno::ENOTDIR),
+                None => Err(Errno::ENOENT),
+            },
+        },
+    )
 }
 
 /// Why a volume the host asked for is not mounted.

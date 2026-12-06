@@ -28,7 +28,8 @@ use std::sync::{Arc, Mutex};
 use jk_core::burrow::SetAttr;
 use jk_core::burrow::format::{BLOCK, NAME_MAX, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 use jk_core::burrow::{FormatOptions, Fs};
-use jk_core::tfs::{self, Kind, Node, Source, Volume, Written};
+use jk_core::manifest::{self, Manifest};
+use jk_core::tfs::{self, Kind, Node, Source, Value, Volume, Written};
 
 use super::{FileDisk, ROOT, SIZE_MIN, fs_error};
 
@@ -247,6 +248,87 @@ pub struct Converted {
     pub sockets: Vec<String>,
     /// Paths of files whose extended attributes were left out.
     pub attributes: Vec<String>,
+    /// The program the image runs, if it is an image and not a volume.
+    pub program: Option<String>,
+    /// Settings of the image the new kernel has no place for, by name.
+    pub settings: Vec<String>,
+}
+
+/// What a C kernel image says it runs, as the new kernel reads it: the
+/// program, its arguments after the first (which is its name), its
+/// environment and the directory it starts in. `None` for a volume. The
+/// second value names every other setting: they told the C kernel things
+/// the new one is told another way or not at all, and whoever converts
+/// should know which.
+pub fn settings<S: Source>(vol: &Volume<S>) -> Result<(Option<Manifest>, Vec<String>), String> {
+    let text = |what: &str, value: &Value| match value {
+        Value::Bytes(bytes) => {
+            String::from_utf8(bytes.clone()).map_err(|_| format!("the image's {what} is not text"))
+        }
+        Value::Int {
+            negative,
+            magnitude,
+        } => Ok(format!("{}{magnitude}", if *negative { "-" } else { "" })),
+        Value::Null => Ok(String::new()),
+        Value::Tuple(_) | Value::Vector(_) => Err(format!("the image's {what} is not a string")),
+    };
+    let mut m = Manifest::default();
+    let mut left = Vec::new();
+    for (name, value) in vol.others(vol.root()) {
+        match name {
+            b"program" => m.program = Some(text("program", value)?),
+            b"cwd" => m.cwd = Some(text("cwd", value)?),
+            b"arguments" => {
+                let mut args = Vec::new();
+                match value {
+                    Value::Vector(id) => {
+                        for v in vol.elements(*id) {
+                            args.push(text("arguments", v)?);
+                        }
+                    }
+                    Value::Tuple(id) => {
+                        // Written as a tuple of positions: in their order,
+                        // which is not the order of their names.
+                        let mut numbered = Vec::new();
+                        for (at, v) in vol.entries(*id) {
+                            let at: u32 = std::str::from_utf8(at)
+                                .ok()
+                                .and_then(|n| n.parse().ok())
+                                .ok_or("the image's arguments are not numbered")?;
+                            numbered.push((at, text("arguments", v)?));
+                        }
+                        numbered.sort_unstable_by_key(|(at, _)| *at);
+                        args.extend(numbered.into_iter().map(|(_, v)| v));
+                    }
+                    _ => return Err("the image's arguments are not a list".into()),
+                }
+                // The first is the name the program is called by.
+                m.args = args.into_iter().skip(1).collect();
+            }
+            b"environment" => {
+                let Value::Tuple(id) = value else {
+                    return Err("the image's environment is not a set of variables".into());
+                };
+                for (key, v) in vol.entries(*id) {
+                    let key = std::str::from_utf8(key).map_err(
+                        |_| "a variable of the image's environment has a name that is not text",
+                    )?;
+                    m.env.push(format!("{key}={}", text("environment", v)?));
+                }
+            }
+            other => left.push(String::from_utf8_lossy(other).into_owned()),
+        }
+    }
+    if m.program.is_none() {
+        // A volume, or settings with nothing to apply them to.
+        if m != Manifest::default() {
+            left.push("arguments, environment or cwd without a program".into());
+        }
+        return Ok((None, left));
+    }
+    m.encode()
+        .map_err(|e| format!("the image's settings do not fit a manifest: {e:?}"))?;
+    Ok((Some(m), left))
 }
 
 /// A file's bytes, in order, as pieces that hold data: what is between
@@ -601,7 +683,20 @@ pub fn convert(source: &Path, image: &Path, how: &Convert) -> Result<Converted, 
             done.size = size;
             Ok(done)
         });
-        match copied.and_then(|done| verify(&vol, image).map(|()| done)) {
+        let copied = copied.and_then(|mut done| {
+            verify(&vol, image)?;
+            // The settings last: the files are known good by now.
+            let (manifest, left) = settings(&vol)?;
+            if let Some(m) = &manifest {
+                let disk = FileDisk::open(image, false)?;
+                manifest::store(&disk, Some(m))
+                    .map_err(|e| format!("writing the manifest: {e:?}"))?;
+            }
+            done.program = manifest.and_then(|m| m.program);
+            done.settings = left;
+            Ok(done)
+        });
+        match copied {
             Ok(done) => return Ok(done),
             // Burrow may need more room than TFS did for the same
             // files: grow and start again rather than leave half.

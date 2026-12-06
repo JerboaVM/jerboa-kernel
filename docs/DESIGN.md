@@ -474,6 +474,13 @@ manifest written as a Nanos tuple (`program`, `arguments`, `environment`,
   and a fixed, versioned manifest block carrying the same information plus
   what the tuple cannot express: the kernel the image was built for and its
   capabilities (`fork`), covered by the image signature.
+- Done in B7: the manifest (`jk-core::manifest`) is two copies of a
+  versioned list of records next to the two copies of the superblock,
+  outside the file system. It holds the program, arguments, environment,
+  directory, user and the `fork` capability. Records a reader does not
+  know stop the boot unless their kind says they are optional, so an
+  old kernel refuses an image that needs what it lacks. Not yet: the
+  kernel the image was built for, which the daemon reads (B8).
 - Existing images keep working without a rebuild in two ways. During the
   transition the daemon chooses the kernel per image (B8), so an image built
   for the C kernel boots the C kernel. And a host tool converts a TFS image

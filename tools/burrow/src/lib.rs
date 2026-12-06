@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use jk_core::block::{BlockDevice, IoError, SECTOR, check_range};
 use jk_core::burrow::format::{BLOCK, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 use jk_core::burrow::{FormatOptions, Fs, FsError};
+use jk_core::manifest::{self, Manifest};
 
 pub mod tfs;
 
@@ -122,6 +123,8 @@ pub struct Build {
     /// The owner of every file. Host owners mean nothing in the VM.
     pub uid: u32,
     pub gid: u32,
+    /// What the image runs; `None` for a volume, which runs nothing.
+    pub manifest: Option<Manifest>,
 }
 
 /// What went into an image.
@@ -318,6 +321,11 @@ pub fn build(image: &Path, build: &Build) -> Result<Built, String> {
     if build.label.len() > 32 {
         return Err("the label is longer than 32 bytes".into());
     }
+    if let Some(m) = &build.manifest {
+        // Before anything is made: a manifest that cannot be written
+        // leaves no image behind.
+        m.encode().map_err(|e| format!("the manifest: {e:?}"))?;
+    }
     let fixed = build.size.is_some();
     let mut size = match (build.size, &build.from) {
         (Some(size), _) => size,
@@ -355,7 +363,7 @@ pub fn build(image: &Path, build: &Build) -> Result<Built, String> {
             ..FormatOptions::default()
         };
         Fs::format(&*disk, &options).map_err(|e| fs_error("formatting", e))?;
-        let fs = Fs::mount(disk).map_err(|e| fs_error("mounting the new image", e))?;
+        let fs = Fs::mount(disk.clone()).map_err(|e| fs_error("mounting the new image", e))?;
         let mut filler = Filler {
             fs,
             build,
@@ -367,12 +375,22 @@ pub fn build(image: &Path, build: &Build) -> Result<Built, String> {
             Some(from) => filler.directory(from, ROOT),
             None => Ok(()),
         };
+        let filled = filled.and_then(|()| match &build.manifest {
+            Some(m) => runnable(&mut filler.fs, m),
+            None => Ok(()),
+        });
         match filled {
             Ok(()) => {
                 filler
                     .fs
                     .unmount()
                     .map_err(|e| fs_error("writing the image", e))?;
+                if let Some(m) = &build.manifest
+                    && let Err(e) = manifest::store(&*disk, Some(m))
+                {
+                    let _ = std::fs::remove_file(image);
+                    return Err(format!("writing the manifest: {e:?}"));
+                }
                 filler.built.size = size;
                 return Ok(filler.built);
             }
@@ -388,6 +406,219 @@ pub fn build(image: &Path, build: &Build) -> Result<Built, String> {
     }
     let _ = std::fs::remove_file(image);
     Err("the contents do not fit an image of any size tried".into())
+}
+
+/// Whether an image can run what its manifest says: the program is a file
+/// in it, through whatever links, and the directory it starts in is one.
+/// An image that cannot start is better not made.
+fn runnable(fs: &mut Fs, m: &Manifest) -> Result<(), String> {
+    if let Some(program) = &m.program {
+        let ino = follow(fs, program)?;
+        let inode = fs.getattr(ino).map_err(|e| fs_error(program, e))?;
+        if inode.mode & S_IFMT != S_IFREG {
+            return Err(format!("{program}: the program is not a file"));
+        }
+        if inode.mode & 0o111 == 0 {
+            return Err(format!(
+                "{program}: the program may not be executed (mode {:o})",
+                inode.mode & 0o7777
+            ));
+        }
+    }
+    if let Some(cwd) = &m.cwd {
+        let ino = follow(fs, cwd)?;
+        let inode = fs.getattr(ino).map_err(|e| fs_error(cwd, e))?;
+        if inode.mode & S_IFMT != S_IFDIR {
+            return Err(format!("{cwd}: the directory to start in is not one"));
+        }
+    }
+    Ok(())
+}
+
+/// Finds the inode a path leads to, following symbolic links as the
+/// kernel will, the last one included.
+pub fn follow(fs: &mut Fs, path: &str) -> Result<u32, String> {
+    // Names still to walk, the next one last.
+    let mut left: Vec<Vec<u8>> = path
+        .split('/')
+        .rev()
+        .map(|n| n.as_bytes().to_vec())
+        .collect();
+    let mut trail = vec![ROOT];
+    let mut links = 0;
+    while let Some(name) = left.pop() {
+        let dir = *trail.last().unwrap_or(&ROOT);
+        match name.as_slice() {
+            b"" | b"." => continue,
+            b".." => {
+                if trail.len() > 1 {
+                    trail.pop();
+                }
+                continue;
+            }
+            _ => {}
+        }
+        let (ino, _) = fs
+            .lookup(dir, &name)
+            .map_err(|e| fs_error(path, e))?
+            .ok_or_else(|| format!("{path}: not in the image"))?;
+        let inode = fs.getattr(ino).map_err(|e| fs_error(path, e))?;
+        if inode.mode & S_IFMT != S_IFLNK {
+            trail.push(ino);
+            continue;
+        }
+        links += 1;
+        if links > 40 {
+            return Err(format!("{path}: too many symbolic links"));
+        }
+        let target = fs.readlink(ino).map_err(|e| fs_error(path, e))?;
+        if target.first() == Some(&b'/') {
+            trail.truncate(1);
+        }
+        left.extend(target.split(|b| *b == b'/').rev().map(<[u8]>::to_vec));
+    }
+    Ok(*trail.last().unwrap_or(&ROOT))
+}
+
+/// The manifest of an image, if it has one.
+pub fn manifest_of(image: &Path) -> Result<Option<Manifest>, String> {
+    let disk = FileDisk::open(image, true)?;
+    manifest::load(&disk).map_err(|e| format!("{}: the manifest: {e:?}", image.display()))
+}
+
+/// What `dump` wrote.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Dumped {
+    pub files: u64,
+    pub directories: u64,
+    pub symlinks: u64,
+    /// Names of files that have another name already written.
+    pub links: u64,
+    pub bytes: u64,
+}
+
+/// Writes everything an image holds under `to`, a directory that does not
+/// exist yet or is empty: files with their holes and their permissions,
+/// directories, symbolic links as links, and the names that share a file
+/// as hard links. Owners are not carried: on the host they would be
+/// somebody else's.
+///
+/// The image is not trusted. Nothing is written outside `to`: a name is
+/// one name, never a path, and nothing already there is written through.
+#[cfg(unix)]
+pub fn dump(fs: &mut Fs, to: &Path) -> Result<Dumped, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let io = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
+    match std::fs::read_dir(to) {
+        Ok(mut entries) => {
+            if entries.next().is_some() {
+                return Err(format!("{}: not empty", to.display()));
+            }
+        }
+        Err(_) => std::fs::create_dir(to).map_err(|e| io(to, e))?,
+    }
+    let mut done = Dumped::default();
+    let mut first: HashMap<u32, PathBuf> = HashMap::new();
+    // Directories to fill, and afterwards to give their permissions to: a
+    // directory nobody may write to is filled first.
+    let mut pending = vec![(ROOT, to.to_path_buf())];
+    let mut made = Vec::new();
+    let mut buf = vec![0u8; 1 << 20];
+    while let Some((dir, host)) = pending.pop() {
+        let mode = fs
+            .getattr(dir)
+            .map_err(|e| fs_error("a directory", e))?
+            .mode;
+        made.push((host.clone(), u32::from(mode & 0o7777)));
+        let mut cookie = 0;
+        loop {
+            let entries = fs
+                .readdir(dir, cookie, 256)
+                .map_err(|e| fs_error(&host.display().to_string(), e))?;
+            let Some(last) = entries.last() else {
+                break;
+            };
+            cookie = last.next;
+            for entry in &entries {
+                let name = std::str::from_utf8(&entry.name).ok().filter(|n| {
+                    !n.is_empty() && *n != "." && *n != ".." && !n.contains(['/', '\\', '\0'])
+                });
+                let Some(name) = name else {
+                    return Err(format!(
+                        "{}: a name that cannot be written here: {:?}",
+                        host.display(),
+                        String::from_utf8_lossy(&entry.name)
+                    ));
+                };
+                let path = host.join(name);
+                let what = path.display().to_string();
+                let inode = fs.getattr(entry.ino).map_err(|e| fs_error(&what, e))?;
+                match inode.mode & S_IFMT {
+                    S_IFDIR => {
+                        std::fs::create_dir(&path).map_err(|e| io(&path, e))?;
+                        done.directories += 1;
+                        pending.push((entry.ino, path));
+                    }
+                    S_IFLNK => {
+                        let target = fs.readlink(entry.ino).map_err(|e| fs_error(&what, e))?;
+                        let target = String::from_utf8(target)
+                            .map_err(|_| format!("{what}: a link to a name that is not text"))?;
+                        std::os::unix::fs::symlink(target, &path).map_err(|e| io(&path, e))?;
+                        done.symlinks += 1;
+                    }
+                    S_IFREG => {
+                        if let Some(other) = first.get(&entry.ino) {
+                            std::fs::hard_link(other, &path).map_err(|e| io(&path, e))?;
+                            done.links += 1;
+                            continue;
+                        }
+                        // `create_new`: never through something that is there.
+                        let mut file = std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&path)
+                            .map_err(|e| io(&path, e))?;
+                        let mut offset = 0;
+                        while offset < inode.size {
+                            let n = fs
+                                .read(entry.ino, offset, &mut buf)
+                                .map_err(|e| fs_error(&what, e))?;
+                            if n == 0 {
+                                break;
+                            }
+                            // Zeros stay a hole, as they may be in the image.
+                            if buf[..n].iter().any(|b| *b != 0) {
+                                file.seek(SeekFrom::Start(offset))
+                                    .map_err(|e| io(&path, e))?;
+                                file.write_all(&buf[..n]).map_err(|e| io(&path, e))?;
+                            }
+                            offset += n as u64;
+                        }
+                        file.set_len(inode.size).map_err(|e| io(&path, e))?;
+                        file.set_modified(
+                            std::time::UNIX_EPOCH + std::time::Duration::from_nanos(inode.mtime),
+                        )
+                        .map_err(|e| io(&path, e))?;
+                        file.set_permissions(std::fs::Permissions::from_mode(u32::from(
+                            inode.mode & 0o7777,
+                        )))
+                        .map_err(|e| io(&path, e))?;
+                        done.files += 1;
+                        done.bytes += inode.size;
+                        if inode.nlink > 1 {
+                            first.insert(entry.ino, path);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for (path, mode) in made.into_iter().rev() {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+            .map_err(|e| io(&path, e))?;
+    }
+    Ok(done)
 }
 
 /// Mounts an image without changing it: a journal left by a crash is

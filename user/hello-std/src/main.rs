@@ -10,6 +10,17 @@ fn main() {
     for (i, arg) in std::env::args().enumerate() {
         println!("arg {i}: {arg}");
     }
+    unsafe extern "C" {
+        fn getuid() -> u32;
+        fn getgid() -> u32;
+    }
+    // SAFETY: calls without arguments.
+    let (uid, gid) = unsafe { (getuid(), getgid()) };
+    println!("user {uid}:{gid}");
+    match std::env::current_dir() {
+        Ok(dir) => println!("cwd {}", dir.display()),
+        Err(e) => println!("cwd unknown: {e}"),
+    }
     let mut env: Vec<_> = std::env::vars().collect();
     env.sort();
     for (key, value) in env {

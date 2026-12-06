@@ -552,3 +552,23 @@ Compatibility with the C kernel:
 - Symbolic links in a host folder are resolved in the guest's view, as
   the contract says; a link to an absolute path of the host does not
   lead out of the folder.
+
+### B7. Images and tools (in progress)
+
+Exit criterion: tools (mkfs, dump), the image format and its manifest;
+the 41 official images start and pass their tests. Not met yet.
+
+- An image says what it runs: `burrow mkfs --program --arg --env --cwd
+  --user --fork` writes a manifest beside the superblock, outside the
+  file system, in two copies. The kernel runs it when the host gives no
+  program; what the command line says wins, setting by setting. A
+  manifest with both copies damaged stops the boot with status 125;
+  a directory that cannot be entered, with 126.
+- `burrow manifest IMAGE [--json]` prints it; `burrow dump IMAGE DIR`
+  writes the tree of an image back into an empty directory, holes,
+  modes, times and hard links kept, nothing written outside `DIR`.
+- `burrow convert` carries the program, arguments and environment of a
+  C kernel image into the manifest of the new one.
+- Tests: `image-runs-what-it-says`, `image-command-line-wins`,
+  `image-damaged-manifest`, `image-fork-capability` in the suite; the
+  manifest's reader in `jk-core` and `fuzz/fuzz_targets/manifest.rs`.

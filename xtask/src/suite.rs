@@ -571,6 +571,123 @@ const TESTS: &[Test] = &[
         shares: &[],
         control: None,
     },
+    // An image that says what it runs: the program, its arguments (one
+    // with a space, which no command line carries), its environment, the
+    // directory and the user. The command line adds to the environment
+    // and wins where both speak.
+    Test {
+        name: "image-runs-what-it-says",
+        program: "hello-std",
+        append: "env.GREETING=hola env.EXTRA=1",
+        args: &[
+            "@image",
+            "@cwd=/fixture",
+            "@user=999:998",
+            "@env=GREETING=from the image",
+            "@env=KEPT=yes",
+            "one",
+            "two words",
+        ],
+        smp: 2,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: true,
+        exit: 2,
+        reject: &["KERNEL PANIC", "panicked", "arg 3", "from the image"],
+        expect: &[
+            "arg 0: /bin/hello-std",
+            "arg 1: one",
+            "arg 2: two words",
+            "user 999:998",
+            "cwd /fixture",
+            "env EXTRA=1",
+            "env GREETING=hola",
+            "env KEPT=yes",
+            "std: ok",
+        ],
+        exit_or: &[],
+        fault: "",
+        net: Net::None,
+        mounts: &[],
+        shares: &[],
+        control: None,
+    },
+    Test {
+        name: "image-command-line-wins",
+        program: "hello-std",
+        append: "user=5:6",
+        args: &[
+            "@image-beside",
+            "@user=999:998",
+            "@cwd=/fixture",
+            "@env=KEPT=yes",
+            "from",
+            "the",
+            "image",
+        ],
+        smp: 2,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: true,
+        exit: 1,
+        reject: &["KERNEL PANIC", "panicked", "arg 2", "arg 1: from"],
+        expect: &[
+            "arg 0: /bin/hello-std",
+            "arg 1: beside",
+            "user 5:6",
+            "cwd /fixture",
+            "env KEPT=yes",
+            "std: ok",
+        ],
+        exit_or: &[],
+        fault: "",
+        net: Net::None,
+        mounts: &[],
+        shares: &[],
+        control: None,
+    },
+    Test {
+        name: "image-damaged-manifest",
+        program: "hello-std",
+        append: "",
+        args: &["@image-damaged", "one"],
+        smp: 2,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: true,
+        exit: 125,
+        reject: &["KERNEL PANIC", "panicked", "Hello from user mode"],
+        expect: &["the image's manifest cannot be read"],
+        exit_or: &[],
+        fault: "",
+        net: Net::None,
+        mounts: &[],
+        shares: &[],
+        control: None,
+    },
+    Test {
+        name: "image-fork-capability",
+        program: "forks",
+        append: "",
+        args: &["@image", "@fork=64", "@user=70:71", "/work"],
+        smp: 2,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: true,
+        exit: 0,
+        reject: &["KERNEL PANIC", "panicked", "FAILED"],
+        expect: &[
+            "forks: what the copy writes the parent does not see",
+            "forks: the files it makes are its own",
+            "forks: ok",
+        ],
+        exit_or: &[],
+        fault: "",
+        net: Net::None,
+        mounts: &[],
+        shares: &[],
+        control: None,
+    },
     Test {
         name: "disk-files",
         program: "files",
@@ -1849,7 +1966,13 @@ fn pattern(len: usize, seed: u64) -> Vec<u8> {
 
 /// Builds the image a test boots from: the program in `/bin` and a few
 /// files for it to find.
-fn root_image(arch: Arch, image: &Path, name: &str, program: &Path) -> Result<(), String> {
+fn root_image(
+    arch: Arch,
+    image: &Path,
+    name: &str,
+    program: &Path,
+    manifest: Option<jk_core::manifest::Manifest>,
+) -> Result<(), String> {
     let staging = image.with_extension("root");
     let io = |e: std::io::Error| format!("{}: {e}", staging.display());
     let _ = std::fs::remove_dir_all(&staging);
@@ -1896,11 +2019,60 @@ fn root_image(arch: Arch, image: &Path, name: &str, program: &Path) -> Result<()
             label: "test-root".into(),
             uuid: Some([0x4a; 16]),
             time: Some(1_750_000_000),
+            manifest,
             ..burrow::Build::default()
         },
     );
     let _ = std::fs::remove_dir_all(&staging);
     built.map(|_| ())
+}
+
+/// The manifest a test asks its image to have: `@image` as the first
+/// argument, then settings that start with `@` (`@fork=N`,
+/// `@user=UID:GID`, `@cwd=DIR`, `@env=KEY=VALUE`), then the arguments the
+/// image gives the program. `@image-beside` is the same image started
+/// with a program and arguments on the command line, which win;
+/// `@image-damaged` is one whose manifest was written over.
+fn image_manifest(t: &Test) -> Result<Option<jk_core::manifest::Manifest>, String> {
+    if !t.args.first().is_some_and(|a| a.starts_with("@image")) {
+        return Ok(None);
+    }
+    let mut m = jk_core::manifest::Manifest {
+        program: Some(format!("/bin/{}", t.program)),
+        ..Default::default()
+    };
+    for arg in &t.args[1..] {
+        if let Some(n) = arg.strip_prefix("@fork=") {
+            m.fork = Some(n.parse().map_err(|e| format!("{arg}: {e}"))?);
+        } else if let Some(who) = arg.strip_prefix("@user=") {
+            m.user = who
+                .split_once(':')
+                .and_then(|(u, g)| Some((u.parse().ok()?, g.parse().ok()?)));
+        } else if let Some(dir) = arg.strip_prefix("@cwd=") {
+            m.cwd = Some(dir.to_string());
+        } else if let Some(pair) = arg.strip_prefix("@env=") {
+            m.env.push(pair.to_string());
+        } else {
+            m.args.push(arg.to_string());
+        }
+    }
+    Ok(Some(m))
+}
+
+/// Writes over both copies of an image's manifest, leaving their first
+/// bytes: a manifest that is there and cannot be read.
+fn damage_manifest(image: &Path) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom, Write};
+    let io = |e: std::io::Error| format!("{}: {e}", image.display());
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(image)
+        .map_err(io)?;
+    for copy in [1u64, 9] {
+        file.seek(SeekFrom::Start(copy * 512 + 24)).map_err(io)?;
+        file.write_all(&[0xa5; 16]).map_err(io)?;
+    }
+    Ok(())
 }
 
 /// Builds a volume for a test to mount: `seed.txt` holds the label.
@@ -2236,8 +2408,16 @@ pub fn run(o: &Options) -> Result<u8, String> {
                 }
                 Some(payload)
             };
+            let manifest = image_manifest(t)?;
             let mut argv = Vec::new();
-            if let Some(program) = &payload {
+            if manifest.is_some() {
+                // The image says what runs; the command line only when
+                // the test is about it winning.
+                if t.args[0] == "@image-beside" {
+                    argv.push(format!("/bin/{}", t.program));
+                    argv.push("beside".to_string());
+                }
+            } else if let Some(program) = &payload {
                 // From a disk a program is named by its path there.
                 argv.push(if t.root {
                     format!("/bin/{}", t.program)
@@ -2277,7 +2457,10 @@ pub fn run(o: &Options) -> Result<u8, String> {
                     arch.name(),
                     t.name
                 ));
-                root_image(arch, &image, t.program, program)?;
+                root_image(arch, &image, t.program, program, manifest.clone())?;
+                if t.args.first() == Some(&"@image-damaged") {
+                    damage_manifest(&image)?;
+                }
                 disks.push(image);
             }
             // The volumes, after the root disk.

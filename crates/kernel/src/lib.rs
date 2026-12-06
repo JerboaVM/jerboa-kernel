@@ -58,6 +58,12 @@ struct Options {
     /// `aslr=off` clears it: the program's addresses are then the same at
     /// every boot.
     aslr: bool,
+    /// `fork=N`: the application may make copies of itself, up to N
+    /// processes at once with the first. Over what the image says.
+    fork: Option<u32>,
+    /// `user=UID[:GID]`: who the application runs as. Over what the image
+    /// says.
+    user: Option<(u32, u32)>,
 }
 
 static OPTIONS: Once<Options> = Once::new();
@@ -71,6 +77,8 @@ fn parse_cmdline(cmdline: &str) -> Options {
         selftest_disk: false,
         time: None,
         aslr: true,
+        fork: None,
+        user: None,
     };
     let mut words = cmdline.split_ascii_whitespace();
     for word in words.by_ref() {
@@ -108,18 +116,11 @@ fn parse_cmdline(cmdline: &str) -> Options {
                 profile::start(hz);
             }
         } else if let Some(most) = word.strip_prefix("fork=") {
-            // `fork=N`: the application may make copies of itself, up
-            // to N processes at once with the first. What the `fork`
-            // capability of an image turns on.
-            if let Ok(most) = most.parse() {
-                process::allow_fork(most);
-            }
+            options.fork = most.parse().ok();
         } else if let Some(who) = word.strip_prefix("user=") {
-            // `user=UID[:GID]`: who the application runs as. What the
-            // image says; root without it.
             let (uid, gid) = who.split_once(':').unwrap_or((who, who));
             if let (Ok(uid), Ok(gid)) = (uid.parse(), gid.parse()) {
-                process::start_as(uid, gid);
+                options.user = Some((uid, gid));
             }
         } else if let Some(seconds) = word.strip_prefix("time=") {
             options.time = seconds.parse().ok();
@@ -210,15 +211,41 @@ fn start_program(payload: Option<loader::Image>) {
             shutdown(124);
         }
     };
-    let mut env = options.env.clone();
+    fs::disk::mount_root();
+    // What the image says of itself. An image whose manifest is damaged
+    // does not start as if it had none: it might then run as somebody
+    // else, or something else.
+    let manifest = match fs::disk::root_manifest() {
+        Ok(manifest) => manifest.unwrap_or_default(),
+        Err(e) => {
+            klog!("the image's manifest cannot be read ({e:?}); not starting");
+            shutdown(125);
+        }
+    };
+    if let Some(most) = options.fork.or(manifest.fork) {
+        process::allow_fork(most);
+    }
+    if let Some((uid, gid)) = options.user.or(manifest.user) {
+        process::start_as(uid, gid);
+    }
+    // The environment: the image's, then the command line's over it, then
+    // the host's over both, key by key.
+    let mut env = manifest.env.clone();
+    let set = |env: &mut Vec<String>, pair: String| {
+        let key = |p: &str| p.split_once('=').map_or(p.len(), |(k, _)| k.len());
+        let name = String::from(&pair[..key(&pair)]);
+        env.retain(|p| p[..key(p)] != name);
+        env.push(pair);
+    };
+    for pair in &options.env {
+        set(&mut env, pair.clone());
+    }
     if let Some(config) = &config {
         if config.boot_time_ns != 0 {
             time::set_realtime(config.boot_time_ns);
         }
-        // Key by key over what the command line gave.
         for (key, value) in &config.env {
-            env.retain(|pair| pair.split_once('=').map_or(pair.as_str(), |(k, _)| k) != key);
-            env.push(alloc::format!("{key}={value}"));
+            set(&mut env, alloc::format!("{key}={value}"));
         }
     }
     match &config {
@@ -226,13 +253,20 @@ fn start_program(payload: Option<loader::Image>) {
         // No host to say: the machine still talks to itself.
         None => net::init(&[], &[]),
     }
-    fs::disk::mount_root();
     if let Some(config) = &config {
         fs::mount::set_up(&config.mounts);
     }
     // The program is the one the boot loader put in memory, or else the
-    // file the first argument names.
+    // file the first argument names; with no arguments, what the image
+    // says it runs.
     let mut args = options.args.clone();
+    if args.is_empty()
+        && payload.is_none()
+        && let Some(program) = &manifest.program
+    {
+        args.push(program.clone());
+        args.extend(manifest.args.iter().cloned());
+    }
     let image = match (payload, args.first()) {
         (Some(image), _) => image,
         (None, Some(path)) => match loader::Image::open(path) {
@@ -243,7 +277,9 @@ fn start_program(payload: Option<loader::Image>) {
             }
         },
         (None, None) => {
-            klog!("no program to run: name one after `--`, or boot with one in memory");
+            klog!(
+                "no program to run: the image names none; name one after `--`, or boot with one in memory"
+            );
             shutdown(125);
         }
     };
@@ -274,6 +310,15 @@ fn start_program(payload: Option<loader::Image>) {
     let pid = sched::new_tid();
     let process = process::Process::new(pid, &name, space);
     process.sigreturn.store(start.sigreturn, Ordering::Relaxed);
+    if let Some(cwd) = &manifest.cwd {
+        match fs::disk::working_directory(cwd) {
+            Ok(dir) => *process.cwd.lock() = Some(dir),
+            Err(e) => {
+                klog!("cannot start in {cwd}: {}", e.name());
+                shutdown(126);
+            }
+        }
+    }
     let running = process.clone();
     let frame = TrapFrame::new_user(start.entry, start.sp);
     let main = sched::spawn(

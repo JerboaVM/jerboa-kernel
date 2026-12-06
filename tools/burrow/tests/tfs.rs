@@ -98,6 +98,16 @@ fn a_volume_of_the_c_mkfs() {
         "(arguments:[/hello.txt one \"two words\"] environment:(HOME:/root) program:/hello.txt)"
     );
 
+    // What the image said it ran is what the new one says: the program,
+    // its arguments without its own name, its environment.
+    let m = burrow::manifest_of(&image).unwrap().expect("a manifest");
+    assert_eq!(m.program.as_deref(), Some("/hello.txt"));
+    assert_eq!(m.args, ["one", "two words"]);
+    assert_eq!(m.env, ["HOME=/root"]);
+    assert_eq!((m.cwd, m.user, m.fork), (None, None, None));
+    assert_eq!(done.program.as_deref(), Some("/hello.txt"));
+    assert!(done.settings.is_empty(), "{:?}", done.settings);
+
     let mut fs = burrow::open(&image).unwrap();
     fs.check().unwrap();
     // The label and the UUID are the volume's: what finds it by either

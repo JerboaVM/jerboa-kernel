@@ -213,6 +213,43 @@ The hash is not a CRC on purpose: an inode ends in its own CRC-32C, which
 makes a CRC-32C over a block of inodes independent of what they contain. A
 block of inodes torn by a crash would have gone unnoticed.
 
+## Images
+
+An image is a Burrow disk that also says what to run. The manifest is
+outside the file system, in the rest of the two blocks that start with a
+copy of the superblock (sectors 1 to 7 and 9 to 15), so the application
+cannot change it and a damaged copy has another. Format and rules:
+`crates/core/src/manifest.rs`.
+
+```
+burrow mkfs app.img --from ROOTFS --size 1G \
+    --program /usr/bin/app --arg --port --arg 80 \
+    --env HOME=/root --cwd /srv --user 1000:1000 --fork 16
+burrow manifest app.img [--json]   # what it runs
+burrow dump app.img DIR            # the tree back, into an empty DIR
+```
+
+`mkfs` refuses an image whose program is not an executable file of the
+tree or whose directory is not a directory, and an image whose manifest
+does not fit (3564 bytes of records), and leaves nothing in either case.
+`--fork N` is the capability of the processes phase: without it the
+program cannot make processes.
+
+At start the kernel reads the manifest before it runs anything. Without
+arguments from the host it runs the program the image names with its
+arguments, in its directory, as its user. What the command line says
+wins over the image, one setting at a time; the environment is the
+image's, then the command line's, then the host's, name by name. A
+manifest whose two copies are damaged stops the boot (status 125): the
+kernel does not guess what to run. A disk without a manifest is a disk
+of data and boots as before.
+
+`dump` writes the files of an image into an empty directory without
+following anything out of it: names with `/` or that are `.` or `..`
+are refused, files are created new, holes stay holes, and modes, times
+and hard links are kept. `burrow convert` writes the program, arguments
+and environment of a C kernel image into the manifest of the new one.
+
 ## From TFS
 
 ```
