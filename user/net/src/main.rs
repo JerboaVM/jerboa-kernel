@@ -11,6 +11,8 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -445,15 +447,58 @@ fn with_host(addr: &str, port: u16, quit: bool) {
     ok("the host answers over the card");
     let size = 8 << 20;
     let data = pattern(size, 5);
+    // How far each direction got, for whoever looks at a run that
+    // stopped: which side stopped, and where.
+    let sent = Arc::new(AtomicUsize::new(0));
+    let received = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+    let watch = {
+        let (sent, received, done) = (sent.clone(), received.clone(), done.clone());
+        thread::spawn(move || {
+            let mut last = (0, 0);
+            let mut still = 0;
+            while !done.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(100));
+                let now = (
+                    sent.load(Ordering::Relaxed),
+                    received.load(Ordering::Relaxed),
+                );
+                still = if now == last { still + 1 } else { 0 };
+                last = now;
+                if still > 0 && still % 50 == 0 {
+                    println!(
+                        "note: nothing moved for {} s: {} bytes sent, {} received, of {size}",
+                        still / 10,
+                        now.0,
+                        now.1
+                    );
+                }
+            }
+        })
+    };
     let mut r = c.try_clone().unwrap();
-    let reader = thread::spawn(move || {
-        let mut got = vec![0u8; size];
-        r.read_exact(&mut got).expect("read the echo");
-        got
-    });
+    let reader = {
+        let received = received.clone();
+        thread::spawn(move || {
+            let mut got = vec![0u8; size];
+            let mut at = 0;
+            while at < size {
+                let n = r.read(&mut got[at..]).expect("read the echo");
+                assert!(n > 0, "the echo ended after {at} bytes");
+                at += n;
+                received.store(at, Ordering::Relaxed);
+            }
+            got
+        })
+    };
     let start = Instant::now();
-    c.write_all(&data).unwrap();
+    for piece in data.chunks(64 * 1024) {
+        c.write_all(piece).unwrap();
+        sent.fetch_add(piece.len(), Ordering::Relaxed);
+    }
     let got = reader.join().unwrap();
+    done.store(true, Ordering::Relaxed);
+    watch.join().unwrap();
     assert!(got == data, "what came back is what was sent");
     println!("note: 8 MiB there and back in {:?}", start.elapsed());
     ok("eight megabytes go to the host and come back intact");
