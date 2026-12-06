@@ -1516,6 +1516,15 @@ fn throttle(vol: &Volume, shared: &Shared) {
         kick();
     }
     if dirty > limit {
+        // The writer sends a batch of its own file first, unless the
+        // flusher is on it: four writers keep four times the requests
+        // in flight that the flusher alone does.
+        if !shared.writing.load(Ordering::Acquire) {
+            write_back(vol, shared, false);
+        }
+        if DIRTY.load(Ordering::Relaxed) <= limit {
+            return;
+        }
         if FLUSHER.load(Ordering::Acquire) {
             ROOM.wait_until(|| {
                 DIRTY.load(Ordering::Relaxed) <= limit || !FLUSHER.load(Ordering::Acquire)

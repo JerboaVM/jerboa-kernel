@@ -209,6 +209,13 @@ yet: what follows is the part that exists.
   missing page used to bring 32, so a random read of 4 KiB read 128 KiB
   from the disk: fio's random reads on Spark went from 63 to 103 MiB/s a
   job, above the C kernel's 93 (`jk-core::readahead`, host tests).
+- A writer held back for too many dirty pages first writes a batch of
+  its own file, unless the flusher is on that file, and waits only if
+  that was not enough. The flusher alone kept at most eight requests in
+  flight while every writer waited for it: fio's random writes (4 jobs,
+  4 KiB, buffered, 256 MiB of memory) made 45,000 requests a second
+  where the C kernel makes 63,000 on the same Spark. 187 to 276 MiB/s,
+  the C kernel 273 in the same session.
 - `cargo xtask powercut`: a workload runs under the kernel while QEMU
   records every write, and each disk a power cut could have left is
   mounted and compared with what `fsync`, `fdatasync` and `sync` had
