@@ -109,6 +109,26 @@ interrupts and is never held across a switch). Thread states change by
 compare-and-swap so that a wake-up racing a block is never lost. Timers are
 one ordered map with cancellation.
 
+In a virtual machine what costs is leaving it: a CPU that halts, the
+interrupt that wakes it, an interrupt sent to another CPU, a write to the
+timer. The scheduler is arranged around that:
+
+- A thread woken from a CPU that is about to have nothing to do (an
+  interrupt that found it idle, a kernel thread that wakes somebody as the
+  last thing before it sleeps) runs on that CPU; no other one is woken for
+  it. A kernel thread that goes on working says so (`sched::share`) and
+  an idle CPU comes for what waits behind it.
+- The timer is written only when the next deadline is earlier than the
+  one it is set for. A deadline that moved later costs one interrupt that
+  finds nothing due, not a write per change.
+- `idle.poll=MICROSECONDS` lets an idle CPU stay awake that long before it
+  halts, looking for work itself, so that it need not be interrupted. How
+  long it stays awake follows the halts it sees: longer after halts that
+  ended soon with work, shorter after long ones, down to nothing. It is
+  off unless asked for: what it saves depends on what a halt costs on the
+  host, and it takes a processor from the host meanwhile
+  (`docs/benchmarks/b4-network.md`).
+
 ## Devices
 
 Every device is virtio over PCI with MSI-X, as the machine contract fixes
@@ -245,6 +265,46 @@ the `.bss`, and what follows in the file is not. A segment whose file
 offset and address do not line up page by page is read whole, as before.
 The file of the running program cannot be opened for writing or
 truncated (`ETXTBSY`): its pages are the program's memory.
+
+## Network
+
+IPv4 with static addresses, as the control channel gives them: TCP, UDP,
+ICMP echo, ARP, a loopback, and Unix sockets. No IPv6 (an `AF_INET6`
+socket carries IPv4 through mapped addresses), no DHCP, no fragments in
+either direction, no raw or packet sockets.
+
+- What is read from the wire is parsed in `jk-core` (`net::wire`), and the
+  TCP machine is there too (`net::tcp`): it owns sequence numbers,
+  windows, timers and the data that arrived ahead of a hole, and no bytes
+  and no socket. It is told what happened and says what to send, with time
+  as a number, so the host tests join two of them with a wire that loses,
+  repeats and reorders, and the fuzzer drives one with segments nobody
+  would send (`net_wire`, `net_tcp`).
+- Bytes stay in pages (`net/buf.rs`). What a card receives is handed to
+  the socket in the page the device wrote; what a program sends is copied
+  once into pages the device then reads where they are. A page acknowledged
+  is freed when the device is done with it too.
+- One kernel thread receives: it takes packets from the cards and the
+  loopback, runs the connections' timers and hands data to sockets. A
+  program that writes sends from its own thread. A connection has one
+  lock, never held across a copy to or from the program, and two
+  connections are never locked together.
+- A timer set earlier than the thread's sleep shortens the sleep with a
+  kernel timer; the thread is not woken to be told, which with the thread
+  on another CPU would be an interrupt per segment sent. A writer that
+  waits for room is woken when a third of the buffer is free, the rule
+  `poll` reports by, not at every acknowledgement.
+- The card is virtio-net with one pair of queues. Checksums and the
+  cutting of large segments are left to the device when it offers them.
+  Interrupts for what was sent are asked for only while somebody waits for
+  room. Several queues are not implemented: the reference monitor offers
+  one (`contract/kernel-requests.md`, R10).
+- Unix sockets (`net/unix.rs`): stream, datagram and sequenced packet,
+  named by a file of the disk or by an abstract name, and `socketpair`.
+  Descriptors are not passed over them yet (`SCM_RIGHTS` is refused); that
+  comes with B6, where there is a second process to pass them to.
+- `/etc/resolv.conf` is served from the name servers the host gave when
+  the image has none.
 
 ## Compatibility with what exists today
 
@@ -389,6 +449,11 @@ for a person reading the console.
   (`cfg(fuzzing)`, `format::sum_matches`), so the damage reaches the code
   that reads structures. An input that found a bug is kept in `seeds/`
   and as a test in `jk-core`.
+- `cargo xtask nbench`: two VMs on a switch the harness runs, one serving
+  and one measuring (`user/nbench`), for the network figures. `--net-tap
+  IF,ADDR/PREFIX[,GATEWAY]` on `run` puts a VM on a tap interface of a
+  Linux host instead (QEMU only), and `cargo xtask switch SOCKET` runs the
+  switch alone, for a VM of another kernel to join.
 - Every phase ends with measurements against the C kernel, recorded in
   `docs/`.
 

@@ -394,3 +394,40 @@ so another thread's append can land between two parts of it.
 
 Measured against the C
 kernel on one machine and one monitor only: ARM64 on QEMU with HVF.
+
+### B4. Network (in progress)
+
+Exit criterion: a TCP/IP stack with offloads and several queues, equal to
+or better than lwIP between two VMs and towards the host. Not met yet:
+bulk data is level with or above lwIP and round trips are slower on the
+one machine measured (`docs/benchmarks/b4-network.md`), and the
+measurement on KVM is pending.
+
+- virtio-net, ARP, IPv4, ICMP echo, UDP and TCP, with a loopback. The TCP
+  machine and every format read from the wire are in `jk-core`, tested on
+  the host over a wire that loses, repeats and reorders, and fuzzed
+  (`net_wire`, `net_tcp`). Checksums and large segments are left to the
+  device when it offers them. One pair of queues.
+- Sockets as Linux programs use them: `socket`, `bind`, `listen`,
+  `accept4`, `connect`, `send*`, `recv*`, `shutdown`, the options the
+  standard libraries set, `poll` and `epoll` on them
+  (`docs/SYSCALLS.md`).
+- Unix sockets: stream, datagram and sequenced packet, by path or by
+  abstract name, and `socketpair`. `SCM_RIGHTS` is refused until B6.
+- `/etc/resolv.conf` holds the name servers the host gave.
+- Addresses come from the control channel: static IPv4, no DHCP, no IPv6.
+- `idle.poll=MICROSECONDS` on the command line lets an idle CPU stay awake
+  before it halts. Off by default.
+- `cargo xtask nbench`, `cargo xtask switch` and `run --net-tap`.
+
+Verified on an Apple Silicon Mac at `474d8e3`: `cargo test -p jk-core`
+(135 passed), `cargo xtask test --release --arch aarch64` (55 passed),
+`--vmm spark --arch aarch64` (48 passed, 7 skipped: the control tests),
+`--arch x86_64` under TCG (51 passed, 4 skipped: Spark's fault tests).
+On x86_64 with KVM, by the Spark project at `49381ce`: the `net-` and
+`unix-` tests pass on Spark and on QEMU; `net-two-machines` hung in 2 of
+10 runs on Spark, not explained yet.
+
+Not verified: the changes after `49381ce` on KVM; several queues (not
+implemented; Spark offers one); a tap; IPv6.
+

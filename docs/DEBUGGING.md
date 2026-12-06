@@ -47,6 +47,7 @@ cargo xtask run --append 'trace=syscall,echo' hello-std
 | `trace=CLASS[,CLASS...]` | Record events of these classes: `sched`, `syscall`, `mm`, `irq`, `proc`, or `all` |
 | `echo` (inside `trace=`) | Also print each event on the console as it happens |
 | `dump` | Print the kernel state when the program ends |
+| `idle.poll=MICROSECONDS` | Let an idle CPU stay awake up to that long before it halts (`docs/DESIGN.md`, Scheduling) |
 | `env.KEY=VALUE` | Add a variable to the program's environment |
 | `selftest=panic` | Panic instead of starting the program (used by the test suite) |
 
@@ -60,7 +61,10 @@ once per call number as `unimplemented system call N`.
 ## State dump
 
 Printed on a kernel panic, and at exit with `dump`: frames in use, heap
-usage, what each CPU runs and has queued, and the trace rings. A program
+usage, what each CPU runs and has queued, how often it switched thread,
+halted (and for how long), wrote its timer and interrupted another CPU,
+what each network card sent and received with its interrupts and
+notifications to the device, and the trace rings. A program
 killed by a fault prints its mappings and where its heap ends, like
 `/proc/self/maps`.
 
