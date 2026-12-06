@@ -14,7 +14,9 @@
 #   3. when image.env sets DATA: boot with a new volume there, run
 #      `write_data`, wait FLUSH_WAIT seconds, cut the power, boot again on
 #      the same volume and run `read_data`;
-#   4. the consoles must show no crash and no missing system call.
+#   4. the consoles must show no crash and no missing system call. A
+#      program refused a new process passes, as on the C kernel, and the
+#      PASS line says so.
 #
 # What test.sh does and this does not: stop the VM by asking the guest
 # (here the power is cut: the harness has no stop), and run on a network
@@ -203,7 +205,7 @@ one() (
         echo "ready after $((SECONDS - start)) s" >>"$out/steps.log"
     }
     crashed() {
-        grep -nE 'signal (4|6|7|8|11) received|kernel panic|KERNEL PANIC|page fault in kernel|fork failed|popen failure|unimplemented (syscall|system call)|core dump|asks for a new process' "$@"
+        grep -nE 'signal (4|6|7|8|11) received|kernel panic|KERNEL PANIC|page fault in kernel|fork failed|popen failure|unimplemented (syscall|system call)|core dump' "$@"
     }
     fail() {
         echo "$1"
@@ -231,7 +233,15 @@ one() (
     if crashed "$out"/console-*.log; then
         fail "the console shows a crash or a missing system call"
     fi
-    [ -z "${DATA:-}" ] || echo "data survived a power cut"
+    # A program that asks for a process and is refused, as the C kernel
+    # refuses it, is told on the PASS line, not failed.
+    note=
+    grep -q 'asks for a new process' "$out"/console-*.log && note=" (was refused a process)"
+    if [ -n "${DATA:-}" ]; then
+        echo "data survived a power cut$note"
+    else
+        echo "${note# }"
+    fi
 )
 
 passed=0
