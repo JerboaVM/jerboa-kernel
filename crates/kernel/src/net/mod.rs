@@ -120,10 +120,55 @@ pub fn wake() {
     THREAD.wake_all();
 }
 
-/// Wakes the thread if it sleeps past `deadline`.
-pub fn timer_at(deadline: u64) {
-    if deadline < SLEEP_UNTIL.load(Ordering::Acquire) {
+/// The timer that ends the thread's sleep before the deadline it went
+/// to sleep with.
+static EARLY: SpinLock<Option<crate::time::TimerKey>> = SpinLock::new(None);
+
+struct Early;
+
+static EARLY_HANDLER: Once<Arc<Early>> = Once::new();
+
+impl crate::time::TimerHandler for Early {
+    fn fire(&self) {
         wake();
+    }
+}
+
+/// A timer of the network is due at `deadline`. If the thread sleeps past
+/// it, its sleep is shortened: it is not woken now, which with the thread
+/// on another CPU would cost an interrupt for every segment sent.
+pub fn timer_at(deadline: u64) {
+    if deadline >= SLEEP_UNTIL.load(Ordering::SeqCst) {
+        return;
+    }
+    let mut early = EARLY.lock();
+    // Looked at again under the lock: another sender may have shortened
+    // the sleep further, or the thread may be up.
+    if deadline >= SLEEP_UNTIL.load(Ordering::SeqCst) {
+        return;
+    }
+    SLEEP_UNTIL.store(deadline, Ordering::SeqCst);
+    if let Some(key) = early.take() {
+        crate::time::cancel(key);
+    }
+    *early = Some(crate::time::add_call(
+        deadline,
+        EARLY_HANDLER.call_once(|| Arc::new(Early)).clone(),
+    ));
+}
+
+/// Prints what each card has done, for the state dump.
+pub fn dump() {
+    for iface in ifaces() {
+        let c = iface.nic.counts();
+        crate::println!(
+            "net slot {}: {} packets sent, {} received, {} interrupts, {} notifications to the device",
+            iface.nic.slot(),
+            c.sent.load(Ordering::Relaxed),
+            c.received.load(Ordering::Relaxed),
+            c.interrupts.load(Ordering::Relaxed),
+            c.notifies.load(Ordering::Relaxed)
+        );
     }
 }
 
@@ -568,6 +613,7 @@ fn icmp_input(ip: &Ipv4, data: Bytes) {
 fn run() {
     let mut batch: Vec<Received> = Vec::with_capacity(BATCH);
     let mut tick = now_ns() + SECOND;
+    let mut again = false;
     loop {
         let mut busy = false;
         for (index, iface) in ifaces().iter().enumerate() {
@@ -605,16 +651,31 @@ fn run() {
             tick = now + SECOND;
         }
         if busy {
+            // Whoever was woken for what arrived does not wait for the
+            // rest of it. Not after one round with work, though: most
+            // often the next one finds nothing, the thread sleeps and
+            // who it woke runs here, with no other CPU disturbed.
+            if again {
+                crate::sched::share();
+            }
+            again = true;
             continue;
         }
-        let deadline = tcp::next_timer().min(tick);
-        SLEEP_UNTIL.store(deadline, Ordering::Release);
-        THREAD.wait(Some(deadline), false, || {
+        again = false;
+        // The sleep is announced before the timers are read: whoever sets
+        // an earlier one meanwhile either is seen here or sees the sleep
+        // and shortens it.
+        SLEEP_UNTIL.store(tick, Ordering::SeqCst);
+        timer_at(tcp::next_timer());
+        THREAD.wait(Some(tick), false, || {
             PENDING.swap(false, Ordering::AcqRel)
                 || !LOOP.lock().is_empty()
                 || ifaces().iter().any(|i| i.nic.arm())
         });
-        SLEEP_UNTIL.store(0, Ordering::Release);
+        SLEEP_UNTIL.store(0, Ordering::SeqCst);
+        if let Some(key) = EARLY.lock().take() {
+            crate::time::cancel(key);
+        }
     }
 }
 

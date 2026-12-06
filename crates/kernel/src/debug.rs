@@ -15,6 +15,7 @@ pub fn dump_state() {
         "memory: {used} of {total} frames in use; heap {small} frames in size classes, {large} in large blocks"
     );
     sched::dump();
+    crate::net::dump();
     log::dump(32);
     println!("----------------------");
 }

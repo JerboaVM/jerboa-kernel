@@ -1138,10 +1138,10 @@ impl<P: Payload> Tcb<P> {
         let data = (h.ack.wrapping_sub(self.buf_seq) as usize).min(self.queued);
         let data = if lt(h.ack, self.buf_seq) { 0 } else { data };
         self.buf_seq = self.buf_seq.wrapping_add(data as u32);
+        // Not a change the owner is told of here: it hears how much was
+        // acknowledged from what `input` returns, and knows better whether
+        // the room that makes is worth waking a writer for.
         self.queued -= data;
-        if data > 0 {
-            self.changed = true;
-        }
 
         if self.in_recovery {
             if le(self.recover, h.ack) {

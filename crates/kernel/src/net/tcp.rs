@@ -567,7 +567,7 @@ impl TcpSock {
                     let inner = self.inner.lock();
                     inner.broken
                         || inner.tcb.as_ref().is_none_or(|t| !t.can_send())
-                        || inner.snd.len() < inner.opts.snd_buf
+                        || has_room(inner.opts.snd_buf, inner.snd.len())
                 });
                 if let Err(e) = wait_result(wake) {
                     return if sent > 0 { Ok(sent) } else { Err(e) };
@@ -884,8 +884,7 @@ impl TcpSock {
         if inner.broken || state == State::Closed {
             events |= POLLOUT | POLLWRNORM;
         } else if tcb.can_send() {
-            let space = inner.opts.snd_buf.saturating_sub(inner.snd.len());
-            if space > 0 && space >= inner.opts.snd_buf / 3 {
+            if has_room(inner.opts.snd_buf, inner.snd.len()) {
                 events |= POLLOUT | POLLWRNORM;
             }
         }
@@ -940,18 +939,20 @@ pub fn input(src: Ip4, dst: Ip4, h: &Tcp, data: Bytes) {
                 }
                 (sock.pump(&mut inner), true)
             } else {
-                let established = {
+                let (established, room) = {
                     let Inner {
                         tcb: Some(tcb),
                         rcv,
                         snd,
                         shut_rd,
+                        opts,
                         ..
                     } = &mut *inner
                     else {
                         return;
                     };
                     let was = tcb.state();
+                    let had_room = has_room(opts.snd_buf, snd.len());
                     let mut dropped = 0;
                     let payload = data.take().unwrap_or_default();
                     let acked = tcb.input(h, payload, now, &mut |d: Bytes| {
@@ -965,9 +966,18 @@ pub fn input(src: Ip4, dst: Ip4, h: &Tcp, data: Bytes) {
                     if dropped > 0 {
                         tcb.consumed(dropped);
                     }
-                    was == State::SynRcvd && tcb.state() == State::Established
+                    // A writer is told of room once there is enough of
+                    // it, not at every acknowledgement: woken for each, it
+                    // would run once per segment to add one segment.
+                    let room = acked > 0
+                        && (snd.is_empty() || (!had_room && has_room(opts.snd_buf, snd.len())));
+                    (
+                        was == State::SynRcvd && tcb.state() == State::Established,
+                        room,
+                    )
                 };
                 let mut after = sock.pump(&mut inner);
+                after.notify |= room;
                 after.established = established && inner.parent.is_some();
                 (after, false)
             }
@@ -1097,6 +1107,13 @@ pub fn timers(now: u64) {
         };
         sock.finish(after);
     }
+}
+
+/// Whether a send buffer of `size` bytes that holds `held` has room worth
+/// waking a writer for: a third of it free.
+fn has_room(size: usize, held: usize) -> bool {
+    let space = size.saturating_sub(held);
+    space > 0 && space >= size / 3
 }
 
 /// The card has room again: the connections that waited for it go on.

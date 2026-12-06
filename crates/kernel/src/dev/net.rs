@@ -13,7 +13,7 @@
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use jk_core::net::wire::{Mac, Sum};
 use jk_core::virtq::Seg;
@@ -87,6 +87,16 @@ struct Tx {
     broken: bool,
 }
 
+/// What a card has done since boot, for the state dump.
+#[derive(Default)]
+pub struct Counts {
+    pub sent: AtomicU64,
+    pub received: AtomicU64,
+    pub interrupts: AtomicU64,
+    /// Times the device was told of something in a queue.
+    pub notifies: AtomicU64,
+}
+
 pub struct Nic {
     mac: Mac,
     mtu: usize,
@@ -98,6 +108,7 @@ pub struct Nic {
     tx_heads: Dma,
     /// Somebody waits for room in the send queue.
     tx_wanted: AtomicBool,
+    counts: Arc<Counts>,
     slot: u8,
 }
 
@@ -153,11 +164,17 @@ impl Nic {
                 broken: false,
             }),
             tx_wanted: AtomicBool::new(false),
+            counts: Arc::new(Counts::default()),
             slot: dev.slot(),
         });
-        dev.listen(rx_irq, Arc::new(crate::net::wake));
+        let counts = nic.counts.clone();
+        let interrupt = Arc::new(move || {
+            counts.interrupts.fetch_add(1, Ordering::Relaxed);
+            crate::net::wake();
+        });
+        dev.listen(rx_irq, interrupt.clone());
         if tx_irq != rx_irq {
-            dev.listen(tx_irq, Arc::new(crate::net::wake));
+            dev.listen(tx_irq, interrupt);
         }
         nic.refill();
         dev.start();
@@ -175,6 +192,15 @@ impl Nic {
 
     pub fn mtu(&self) -> usize {
         self.mtu
+    }
+
+    pub fn counts(&self) -> &Counts {
+        &self.counts
+    }
+
+    fn notify(&self, notifier: &Notifier) {
+        self.counts.notifies.fetch_add(1, Ordering::Relaxed);
+        notifier.notify();
     }
 
     /// Whether the device computes the checksums of what it is given.
@@ -208,7 +234,7 @@ impl Nic {
             rx.vq.queue.needs_notify()
         };
         if notify {
-            self.rx_notifier.notify();
+            self.notify(&self.rx_notifier);
         }
     }
 
@@ -217,6 +243,7 @@ impl Nic {
         let mut rx = self.rx.lock();
         let rx = &mut *rx;
         let merged = self.features & F_MRG_RXBUF != 0;
+        let before = out.len();
         while out.len() < max && !rx.broken {
             let (head, len) = match rx.vq.queue.pop() {
                 Ok(Some(done)) => done,
@@ -269,6 +296,9 @@ impl Nic {
                 }
             }
         }
+        self.counts
+            .received
+            .fetch_add((out.len() - before) as u64, Ordering::Relaxed);
     }
 
     /// Asks for an interrupt at the next packet. Whether one is already
@@ -331,7 +361,10 @@ impl Nic {
             };
         }
         match tx.vq.queue.add(&segs[..pieces]) {
-            Ok(head) => tx.in_flight[head as usize] = Some(p.body),
+            Ok(head) => {
+                tx.in_flight[head as usize] = Some(p.body);
+                self.counts.sent.fetch_add(1, Ordering::Relaxed);
+            }
             Err(_) => tx.broken = true,
         }
         Ok(())
@@ -377,7 +410,7 @@ impl Nic {
             tx.vq.queue.needs_notify()
         };
         if notify {
-            self.tx_notifier.notify();
+            self.notify(&self.tx_notifier);
         }
     }
 
@@ -428,7 +461,7 @@ impl Nic {
             tx.vq.queue.needs_notify()
         };
         if notify {
-            self.tx_notifier.notify();
+            self.notify(&self.tx_notifier);
         }
         true
     }
