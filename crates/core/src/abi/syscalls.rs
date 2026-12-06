@@ -354,7 +354,8 @@ mod tests {
     fn looks_up_by_number() {
         assert_eq!(lookup(Arch::X86_64, 1).unwrap().name, "write");
         assert_eq!(lookup(Arch::Aarch64, 64).unwrap().name, "write");
-        assert_eq!(lookup(Arch::Aarch64, 7).map(|i| i.name), None);
+        // mknodat, which the kernel does not have.
+        assert_eq!(lookup(Arch::Aarch64, 33).map(|i| i.name), None);
         assert!(lookup(Arch::X86_64, 100_000).is_none());
     }
 
