@@ -161,6 +161,31 @@ pub fn pipe(c: &Caller, fds: usize, flags: usize) -> SysResult {
     Ok(0)
 }
 
+/// `signalfd4` and, without flags, `signalfd`: a descriptor that reads
+/// the signals of the set at `mask`, or a new set for the one `fd` is.
+pub fn signalfd(c: &Caller, fd: usize, mask: usize, size: usize, flags: usize) -> SysResult {
+    let flags = flags as u32;
+    if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 || size != 8 {
+        return Err(Errno::EINVAL);
+    }
+    let mask = crate::uaccess::read_u64(mask)?;
+    if fd as i32 != -1 {
+        let file = c.process.files.get(fd)?;
+        let existing = file
+            .file
+            .as_any()
+            .downcast_ref::<crate::fs::signalfd::SignalFd>()
+            .ok_or(Errno::EINVAL)?;
+        existing.set_mask(mask);
+        return Ok(fd);
+    }
+    c.process.files.install(
+        OpenFile::new(crate::fs::signalfd::SignalFd::new(mask), flags & O_NONBLOCK),
+        flags & O_CLOEXEC != 0,
+        0,
+    )
+}
+
 pub fn eventfd(c: &Caller, initial: usize, flags: usize) -> SysResult {
     let flags = flags as u32;
     if flags & !(O_CLOEXEC | O_NONBLOCK | eventfd::EFD_SEMAPHORE) != 0 {

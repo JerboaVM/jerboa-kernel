@@ -94,6 +94,31 @@ impl UserThread {
     }
 }
 
+/// Who a process runs as. Nothing is refused for it: every process of
+/// the VM is the one application. It is what the application is told
+/// when it asks, and who owns the files it makes.
+#[derive(Clone, Default)]
+pub struct Creds {
+    /// Real, effective and saved user.
+    pub uid: [u32; 3],
+    /// Real, effective and saved group.
+    pub gid: [u32; 3],
+    /// Supplementary groups.
+    pub groups: Vec<u32>,
+}
+
+/// Most supplementary groups (`NGROUPS_MAX` on Linux is 65536).
+pub const MAX_GROUPS: usize = 1024;
+
+/// The user and group the application starts as.
+static START_AS: SpinLock<(u32, u32)> = SpinLock::new((0, 0));
+
+/// Sets the user and group the application starts as: what the image
+/// says, root otherwise.
+pub fn start_as(uid: u32, gid: u32) {
+    *START_AS.lock() = (uid, gid);
+}
+
 /// A working directory: in a volume, or in a folder of the host.
 #[derive(Clone)]
 pub enum Cwd {
@@ -149,6 +174,7 @@ pub struct Process {
     /// The System V segments attached, by address: the segment and the
     /// length of the mapping.
     pub attached: SpinLock<BTreeMap<usize, (u32, usize)>>,
+    pub creds: SpinLock<Creds>,
 }
 
 /// Every process there is, the ended ones nobody has waited for included.
@@ -215,6 +241,7 @@ impl Ended {
 impl Process {
     /// The first process, with no threads yet: the application.
     pub fn new(pid: Tid, name: &str, space: Arc<AddressSpace>) -> Arc<Self> {
+        let (uid, gid) = *START_AS.lock();
         let process = Arc::new(Self {
             pid,
             name: name.into(),
@@ -240,6 +267,11 @@ impl Process {
             sid: AtomicU32::new(pid),
             children_cpu_ns: AtomicU64::new(0),
             attached: SpinLock::new(BTreeMap::new()),
+            creds: SpinLock::new(Creds {
+                uid: [uid; 3],
+                gid: [gid; 3],
+                groups: Vec::new(),
+            }),
         });
         FIRST.store(pid, Ordering::Relaxed);
         TABLE.lock().insert(pid, process.clone());
@@ -281,6 +313,7 @@ impl Process {
             sid: AtomicU32::new(self.sid.load(Ordering::Relaxed)),
             children_cpu_ns: AtomicU64::new(0),
             attached: SpinLock::new(BTreeMap::new()),
+            creds: SpinLock::new(self.creds.lock().clone()),
         });
         {
             let _tree = TREE.lock();
@@ -317,6 +350,12 @@ impl Process {
             parent.children.lock().retain(|c| !Arc::ptr_eq(c, self));
         }
         TABLE.lock().remove(&self.pid);
+    }
+
+    /// The user and group of a file this process makes.
+    pub fn owner_of_new_files(&self) -> (u32, u32) {
+        let creds = self.creds.lock();
+        (creds.uid[1], creds.gid[1])
     }
 
     /// Gives back the memory of a process that has no threads left.

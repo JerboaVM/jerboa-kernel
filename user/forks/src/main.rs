@@ -61,6 +61,23 @@ struct SigInfo {
 }
 
 #[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+/// The start of `struct signalfd_siginfo`.
+#[repr(C)]
+struct SignalRecord {
+    signo: u32,
+    errno: i32,
+    code: i32,
+    pid: u32,
+    _rest: [u8; 112],
+}
+
+#[repr(C)]
 struct SysInfo {
     uptime: i64,
     loads: [u64; 3],
@@ -90,6 +107,14 @@ unsafe extern "C" {
     fn sigaction(sig: i32, new: *const SigAction, old: *mut SigAction) -> i32;
     fn sysinfo(info: *mut SysInfo) -> i32;
     fn usleep(micros: u32) -> i32;
+    fn signalfd(fd: i32, mask: *const SigSet, flags: i32) -> i32;
+    fn sigprocmask(how: i32, set: *const SigSet, old: *mut SigSet) -> i32;
+    fn poll(fds: *mut PollFd, count: u64, timeout: i32) -> i32;
+    fn getuid() -> u32;
+    fn geteuid() -> u32;
+    fn getgid() -> u32;
+    fn setuid(uid: u32) -> i32;
+    fn setgroups(count: usize, list: *const u32) -> i32;
     fn __errno_location() -> *mut i32;
 }
 
@@ -559,6 +584,87 @@ fn main() {
         "a dozen at once, each with its own memory",
         codes == (0..12).map(|n| (n, 0)).collect::<Vec<_>>(),
     );
+
+    // A signal read from a descriptor: blocked, so that no handler
+    // takes it, and sent by a copy.
+    let mut set = SigSet([0; 16]);
+    set.0[0] = 1 << (SIGUSR1 - 1);
+    // SAFETY: a complete set; SIG_BLOCK is 0.
+    unsafe { sigprocmask(0, &set, std::ptr::null_mut()) };
+    // SAFETY: as above.
+    let sfd = unsafe { signalfd(-1, &set, 0) };
+    let mut watch = PollFd {
+        fd: sfd,
+        events: 1,
+        revents: 0,
+    };
+    // SAFETY: one entry.
+    let quiet = unsafe { poll(&mut watch, 1, 0) };
+    let child = spawn(|| {
+        // The copy has the descriptor too, and nothing to read from it:
+        // the signal it sends is the parent's.
+        let mut own = PollFd {
+            fd: sfd,
+            events: 1,
+            revents: 0,
+        };
+        // SAFETY: plain calls.
+        unsafe { kill(getppid(), SIGUSR1) };
+        // SAFETY: one entry.
+        unsafe { poll(&mut own, 1, 50) }
+    });
+    // SAFETY: one entry; waits until the signal is there.
+    let ready = unsafe { poll(&mut watch, 1, 10_000) };
+    // SAFETY: zeroes are a valid record.
+    let mut record: SignalRecord = unsafe { std::mem::zeroed() };
+    // SAFETY: the record is 128 bytes.
+    let got = unsafe { read(sfd, (&raw mut record).cast(), 128) };
+    check(
+        "a signalfd is ready when the signal comes, and reads who sent it",
+        sfd >= 0
+            && quiet == 0
+            && ready == 1
+            && got == 128
+            && record.signo == SIGUSR1 as u32
+            && record.pid == child as u32,
+    );
+    check(
+        "and is not ready in a copy the signal was not for",
+        wait_for(child) == (0, 0) && USR1.load(Ordering::SeqCst) == 0,
+    );
+    // SAFETY: this process's descriptor; SIG_UNBLOCK is 1.
+    unsafe {
+        close(sfd);
+        sigprocmask(1, &set, std::ptr::null_mut());
+    }
+
+    // Who the application runs as, when the image says.
+    // SAFETY: plain calls.
+    let (uid, euid, gid) = unsafe { (getuid(), geteuid(), getgid()) };
+    if uid != 0 {
+        let child = spawn(|| {
+            // SAFETY: plain calls.
+            i32::from(unsafe { getuid() } != uid || unsafe { getgid() } != gid)
+        });
+        // SAFETY: plain calls.
+        check(
+            "it is not root, nor can it become root, and its copies are the same",
+            euid == uid
+                && wait_for(child) == (0, 0)
+                && unsafe { setuid(0) } == -1
+                && errno() == EPERM
+                && unsafe { setgroups(0, std::ptr::null()) } == -1
+                && unsafe { setuid(uid) } == 0,
+        );
+        if let Some(dir) = &dir {
+            use std::os::unix::fs::MetadataExt;
+            let made = std::fs::metadata(format!("{dir}/forks.shared")).unwrap();
+            check(
+                "the files it makes are its own",
+                made.uid() == uid && made.gid() == gid,
+            );
+        }
+    }
 
     // A parent that does not want to hear has nothing to wait for.
     set_action(SIGCHLD, SIG_IGN, 0);

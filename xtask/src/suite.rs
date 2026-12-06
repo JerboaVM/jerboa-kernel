@@ -1316,7 +1316,7 @@ const TESTS: &[Test] = &[
     Test {
         name: "fork-copies-the-process",
         program: "forks",
-        append: "fork=64",
+        append: "fork=64 user=70:71",
         args: &["/work"],
         smp: 4,
         mem_mib: 256,
@@ -1328,6 +1328,8 @@ const TESTS: &[Test] = &[
             "forks: what the copy writes the parent does not see",
             "forks: parent and copy write through one position",
             "forks: a signal to the group reaches its members and nobody else",
+            "forks: a signalfd is ready when the signal comes, and reads who sent it",
+            "forks: the files it makes are its own",
             "forks: two hundred copies later the memory is back",
             "forks: ok",
         ],

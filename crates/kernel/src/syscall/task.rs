@@ -334,11 +334,97 @@ pub fn get_robust_list(c: &Caller, pid: usize, head: usize, len: usize) -> SysRe
     Ok(0)
 }
 
-/// `getresuid`, `getresgid`: three zeroes.
-pub fn getres(real: usize, effective: usize, saved: usize) -> SysResult {
-    for addr in [real, effective, saved] {
-        uaccess::write_u32(addr, 0)?;
+/// `getresuid`, `getresgid`: the real, the effective and the saved one.
+pub fn getres(c: &Caller, group: bool, real: usize, effective: usize, saved: usize) -> SysResult {
+    let ids = {
+        let creds = c.process.creds.lock();
+        if group { creds.gid } else { creds.uid }
+    };
+    for (addr, id) in [real, effective, saved].into_iter().zip(ids) {
+        uaccess::write_u32(addr, id)?;
     }
+    Ok(0)
+}
+
+/// `setuid`, `setgid`: root becomes `id` for good; anybody else may go
+/// back and forth between its real and its saved one.
+pub fn setid(c: &Caller, group: bool, id: usize) -> SysResult {
+    let id = id as u32;
+    let mut creds = c.process.creds.lock();
+    let root = creds.uid[1] == 0;
+    let ids = if group {
+        &mut creds.gid
+    } else {
+        &mut creds.uid
+    };
+    if root {
+        *ids = [id; 3];
+    } else if id == ids[0] || id == ids[2] {
+        ids[1] = id;
+    } else {
+        return Err(Errno::EPERM);
+    }
+    Ok(0)
+}
+
+/// `setresuid`, `setresgid` and, as a `pair` with no saved one given,
+/// `setreuid` and `setregid`: each is set, or left as it is for -1.
+/// Anybody but root may only choose among the three it has.
+pub fn setres(c: &Caller, group: bool, new: [usize; 3], pair: bool) -> SysResult {
+    const KEEP: u32 = u32::MAX;
+    let new = new.map(|id| id as u32);
+    let mut creds = c.process.creds.lock();
+    let root = creds.uid[1] == 0;
+    let ids = if group {
+        &mut creds.gid
+    } else {
+        &mut creds.uid
+    };
+    let mut next = *ids;
+    for (slot, id) in next.iter_mut().zip(new) {
+        if id == KEEP {
+            continue;
+        }
+        if !root && !ids.contains(&id) {
+            return Err(Errno::EPERM);
+        }
+        *slot = id;
+    }
+    // The saved one follows the effective one when the real one is set
+    // or the effective one becomes something the real one was not.
+    if pair && (new[0] != KEEP || (new[1] != KEEP && next[1] != ids[0])) {
+        next[2] = next[1];
+    }
+    *ids = next;
+    Ok(0)
+}
+
+pub fn getgroups(c: &Caller, size: usize, list: usize) -> SysResult {
+    let groups = c.process.creds.lock().groups.clone();
+    if size == 0 {
+        return Ok(groups.len());
+    }
+    if size < groups.len() {
+        return Err(Errno::EINVAL);
+    }
+    for (i, group) in groups.iter().enumerate() {
+        uaccess::write_u32(list + i * 4, *group)?;
+    }
+    Ok(groups.len())
+}
+
+pub fn setgroups(c: &Caller, count: usize, list: usize) -> SysResult {
+    if count > process::MAX_GROUPS {
+        return Err(Errno::EINVAL);
+    }
+    if c.process.creds.lock().uid[1] != 0 {
+        return Err(Errno::EPERM);
+    }
+    let mut groups = alloc::vec::Vec::with_capacity(count);
+    for i in 0..count {
+        groups.push(uaccess::read_u32(list + i * 4)?);
+    }
+    c.process.creds.lock().groups = groups;
     Ok(0)
 }
 

@@ -181,6 +181,7 @@ fn leaf(found: &Found) -> Result<&[u8], Errno> {
 }
 
 pub fn open(c: &Caller, dirfd: usize, path: usize, flags: usize, mode: usize) -> SysResult {
+    let owner = c.process.owner_of_new_files();
     let path = read_path(path)?;
     let flags = flags as u32;
     let status = flags & (O_ACCMODE | O_NONBLOCK | fs::O_APPEND);
@@ -255,8 +256,8 @@ pub fn open(c: &Caller, dirfd: usize, path: usize, flags: usize, mode: usize) ->
                         found.parent,
                         leaf(&found)?,
                         (S_IFREG | perm) as u16,
-                        0,
-                        0,
+                        owner.0,
+                        owner.1,
                         0,
                         now,
                     )
@@ -435,6 +436,7 @@ pub fn readlink(c: &Caller, dirfd: usize, path: usize, buf: usize, len: usize) -
 /// Makes the file a Unix socket is bound to and returns its volume and
 /// inode. A name that exists is taken, whatever it names.
 pub fn socket_create(c: &Caller, path: &[u8]) -> Result<(u64, u32), Errno> {
+    let owner = c.process.owner_of_new_files();
     let perm = 0o777 & !c.process.umask.load(core::sync::atomic::Ordering::Relaxed);
     with_path(c, AT_FDCWD, path, false, |vol, found| {
         if found.entry.is_some() || found.name.is_empty() {
@@ -449,8 +451,8 @@ pub fn socket_create(c: &Caller, path: &[u8]) -> Result<(u64, u32), Errno> {
                 found.parent,
                 &found.name,
                 (S_IFSOCK | perm) as u16,
-                0,
-                0,
+                owner.0,
+                owner.1,
                 0,
                 time::realtime_ns(),
             )
@@ -469,6 +471,7 @@ pub fn socket_find(c: &Caller, path: &[u8]) -> Result<(u64, u32), Errno> {
 }
 
 pub fn mkdir(c: &Caller, dirfd: usize, path: usize, mode: usize) -> SysResult {
+    let owner = c.process.owner_of_new_files();
     let path = read_path(path)?;
     let perm = mode as u32 & 0o7777 & !c.process.umask.load(core::sync::atomic::Ordering::Relaxed);
     let in_share = |pos: Pos| {
@@ -491,8 +494,8 @@ pub fn mkdir(c: &Caller, dirfd: usize, path: usize, mode: usize) -> SysResult {
                 found.parent,
                 name,
                 (S_IFDIR | perm) as u16,
-                0,
-                0,
+                owner.0,
+                owner.1,
                 0,
                 time::realtime_ns(),
             )
@@ -681,6 +684,7 @@ pub fn link(
 }
 
 pub fn symlink(c: &Caller, target: usize, dirfd: usize, path: usize) -> SysResult {
+    let owner = c.process.owner_of_new_files();
     let (target, path) = (read_path(target)?, read_path(path)?);
     if target.is_empty() {
         return Err(Errno::ENOENT);
@@ -700,8 +704,8 @@ pub fn symlink(c: &Caller, target: usize, dirfd: usize, path: usize) -> SysResul
                 found.parent,
                 &found.name,
                 &target,
-                0,
-                0,
+                owner.0,
+                owner.1,
                 time::realtime_ns(),
             )
             .map_err(errno)?;

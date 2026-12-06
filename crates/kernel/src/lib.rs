@@ -114,6 +114,13 @@ fn parse_cmdline(cmdline: &str) -> Options {
             if let Ok(most) = most.parse() {
                 process::allow_fork(most);
             }
+        } else if let Some(who) = word.strip_prefix("user=") {
+            // `user=UID[:GID]`: who the application runs as. What the
+            // image says; root without it.
+            let (uid, gid) = who.split_once(':').unwrap_or((who, who));
+            if let (Ok(uid), Ok(gid)) = (uid.parse(), gid.parse()) {
+                process::start_as(uid, gid);
+            }
         } else if let Some(seconds) = word.strip_prefix("time=") {
             options.time = seconds.parse().ok();
         }

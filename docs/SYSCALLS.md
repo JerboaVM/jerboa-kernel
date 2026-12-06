@@ -10,7 +10,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 - **partial**: works for the common cases; the note says what is missing.
 - **stub**: accepted and answered with a fixed result; the note says which.
 
-181 calls: 109 full, 61 partial, 11 stubs.
+192 calls: 112 full, 67 partial, 13 stubs.
 
 | Call | x86_64 | ARM64 | Level | Note |
 |---|---|---|---|---|
@@ -33,6 +33,8 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `pipe` | 22 | n/a | full |  |
 | `pipe2` | 293 | 59 | partial | O_DIRECT (packet mode) is refused |
 | `eventfd` | 284 | n/a | full |  |
+| `signalfd` | 282 | n/a | full |  |
+| `signalfd4` | 289 | 74 | full |  |
 | `eventfd2` | 290 | 19 | full |  |
 | `open` | 2 | n/a | partial | FIFOs, sockets and device nodes on disk cannot be opened; O_TMPFILE, O_PATH and O_DIRECT are not offered |
 | `openat` | 257 | 56 | partial | as open |
@@ -148,18 +150,27 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `getpid` | 39 | 172 | full |  |
 | `getppid` | 110 | 173 | full | 0 for the application: it has no parent |
 | `gettid` | 186 | 178 | full |  |
-| `getuid` | 102 | 174 | full | always 0 |
-| `geteuid` | 107 | 175 | full | always 0 |
-| `getgid` | 104 | 176 | full | always 0 |
-| `getegid` | 108 | 177 | full | always 0 |
-| `getresuid` | 118 | 148 | full | always 0 |
-| `getresgid` | 120 | 150 | full | always 0 |
+| `getuid` | 102 | 174 | full |  |
+| `geteuid` | 107 | 175 | full |  |
+| `getgid` | 104 | 176 | full |  |
+| `getegid` | 108 | 177 | full |  |
+| `getresuid` | 118 | 148 | full |  |
+| `getresgid` | 120 | 150 | full |  |
+| `setuid` | 105 | 146 | partial | who the process is told it is and who owns the files it makes; access is not checked against it |
+| `setgid` | 106 | 144 | partial | as setuid |
+| `setreuid` | 113 | 145 | partial | as setuid |
+| `setregid` | 114 | 143 | partial | as setuid |
+| `setresuid` | 117 | 147 | partial | as setuid |
+| `setresgid` | 119 | 149 | partial | as setuid |
+| `setfsuid` | 122 | 151 | stub | reports the effective user and changes nothing |
+| `setfsgid` | 123 | 152 | stub | reports the effective group and changes nothing |
+| `setgroups` | 116 | 159 | full |  |
 | `getpgid` | 121 | 155 | full |  |
 | `getpgrp` | 111 | n/a | full |  |
 | `getsid` | 124 | 156 | full |  |
 | `setsid` | 112 | 157 | full |  |
 | `setpgid` | 109 | 154 | full |  |
-| `getgroups` | 115 | 158 | full | no supplementary groups |
+| `getgroups` | 115 | 158 | full |  |
 | `arch_prctl` | 158 | n/a | partial | ARCH_SET_FS and ARCH_GET_FS |
 | `prctl` | 157 | 167 | partial | PR_SET_NAME, PR_GET_NAME, PR_SET_PDEATHSIG, PR_GET_DUMPABLE, PR_SET_DUMPABLE, PR_SET_NO_NEW_PRIVS, PR_GET_NO_NEW_PRIVS |
 | `prlimit64` | 302 | 261 | partial | reports limits; setting one is accepted without effect |

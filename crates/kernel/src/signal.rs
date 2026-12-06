@@ -365,6 +365,7 @@ pub fn send_thread(thread: &Arc<Thread>, info: SigInfo) {
         signals.pending.add(info);
         blocked
     };
+    crate::fs::signalfd::arrived(info.signo);
     trace!(
         Proc,
         "signal {} to thread {}{}",
@@ -389,6 +390,7 @@ pub fn send_process(process: &Arc<Process>, info: SigInfo) {
         return;
     }
     process.signals.pending.lock().add(info);
+    crate::fs::signalfd::arrived(info.signo);
     trace!(Proc, "signal {} to process {}", info.signo, process.pid);
     if let Some(thread) = taker {
         thread.user.set_attention(true);
@@ -614,6 +616,30 @@ pub fn wait_for(set: u64, deadline: Option<u64>) -> Result<SigInfo, Errno> {
         (None, sched::wait::Wake::TimedOut) => Err(Errno::EAGAIN),
         (None, _) => Err(Errno::EINTR),
     }
+}
+
+/// Takes a pending signal of `set` from the running thread without
+/// running its handler: what a read of a `signalfd` does.
+pub fn take_pending(set: u64) -> Option<SigInfo> {
+    let me = sched::current();
+    let process = me.process.clone()?;
+    let set = set & !UNBLOCKABLE;
+    let info = {
+        let mut signals = me.user.signals.lock();
+        signals
+            .pending
+            .take(set)
+            .or_else(|| process.signals.pending.lock().take(set))
+    };
+    if info.is_some() {
+        recalc(&me);
+    }
+    info
+}
+
+/// Whether `info` is of a child that ended (`SIGCHLD`).
+pub fn from_child(info: &SigInfo) -> bool {
+    info.signo == SIGCHLD
 }
 
 /// Sleeps until the thread has a signal to act on (`rt_sigsuspend`,
