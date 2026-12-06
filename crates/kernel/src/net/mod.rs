@@ -218,9 +218,9 @@ pub fn init(nets: &[control::Net], dns: &[String]) {
             continue;
         };
         let mtu = if net.mtu == 0 {
-            nic.mtu()
+            1500
         } else {
-            usize::from(net.mtu).clamp(576, nic.mtu())
+            usize::from(net.mtu).clamp(576, nic.mtu_max())
         };
         klog!(
             "net: {}.{}.{}.{}/{} on slot {}, mtu {mtu}{}{}",

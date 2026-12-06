@@ -457,6 +457,19 @@ measurement on KVM is pending.
   it after every interval, gave up on the test.
 - Unix sockets: stream, datagram and sequenced packet, by path or by
   abstract name, and `socketpair`. `SCM_RIGHTS` is refused until B6.
+- The MTU is the one the host gives in the control channel, up to 9000
+  on a card whose received packets join up buffers. It was cut to the
+  1500 the device states, and Spark states 1500 on the links of Jerboa's
+  networks on macOS, which carry 9000: the C kernel used 9000 there, this
+  one moved six packets for each of its. The device's MTU feature is no
+  longer asked for; with no MTU from the host it is 1500. A datagram
+  larger than a packet's header room (about 2 KiB) was dropped without a
+  word by the send queue; what does not fit there now goes in pages.
+  `cargo xtask nbench` on Spark runs on a switch that behaves as
+  Jerboa's (jumbo frames, and the announcement that makes Spark carry
+  whole TSO frames): send 358 to 654 MiB/s, receive 241 to 657 MiB/s,
+  round trip of 1 byte 78 to 55 µs (test `net-jumbo-two-machines`,
+  which fails on the datagrams without the change to the send queue).
 - `/etc/resolv.conf` holds the name servers the host gave.
 - Addresses come from the control channel: static IPv4, no DHCP, no IPv6.
 - `idle.poll=MICROSECONDS` on the command line lets an idle CPU stay awake

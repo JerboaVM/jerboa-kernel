@@ -96,7 +96,7 @@ impl Session {
                     prefix: card.prefix,
                     addr: card.ip,
                     gateway: card.gateway,
-                    mtu: 1500,
+                    mtu: card.mtu,
                 })
                 .collect(),
             dns: card

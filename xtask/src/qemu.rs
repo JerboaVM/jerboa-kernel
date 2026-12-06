@@ -391,7 +391,10 @@ impl Vm<'_> {
                 }
                 Link::Switch(socket) => {
                     c.arg("--net-unix").arg(socket);
-                    c.args(["--ip", &format!("{guest}/{}", card.prefix)]);
+                    c.args([
+                        "--ip",
+                        &format!("{guest}/{},{gateway},{}", card.prefix, card.mtu),
+                    ]);
                 }
                 Link::Tap(_) => {
                     return Err("Spark has no tap devices: --net-tap is for QEMU".into());
@@ -872,7 +875,14 @@ pub fn nbench_command(o: &Options) -> Result<u8, String> {
     let payload = resolve_program(arch, "nbench")?;
     let vmm = Vmm::choose(o.vmm, arch, false)?;
     let socket = std::env::temp_dir().join(format!("jk-{}.sw", std::process::id()));
-    let _switch = Switch::start(&socket)?;
+    // On Spark, the network Jerboa gives VMs on macOS: whole TSO frames
+    // and jumbo frames between them.
+    let jumbo = matches!(vmm, Vmm::Spark(_));
+    let _switch = if jumbo {
+        Switch::start_large(&socket)?
+    } else {
+        Switch::start(&socket)?
+    };
     let serve: Vec<String> = ["nbench", "serve", "7000"].map(String::from).to_vec();
     let call: Vec<String> = ["nbench", "client", "10.0.3.1", "7000", &scale, "quit"]
         .map(String::from)
@@ -885,7 +895,11 @@ pub fn nbench_command(o: &Options) -> Result<u8, String> {
         disks: &[],
         log_writes: None,
         fault: "",
-        net: Some(Card::on_switch(&socket, n)),
+        net: Some(if jumbo {
+            Card::on_jumbo_switch(&socket, n)
+        } else {
+            Card::on_switch(&socket, n)
+        }),
         smp: o.smp,
         mem_mib: o.mem_mib,
         append: &o.append,

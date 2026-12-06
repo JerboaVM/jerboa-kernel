@@ -26,6 +26,9 @@ pub enum Net {
     /// A card on a switch of the harness, and a second VM on it that runs
     /// the `net` program with these arguments: `{host}` is its address.
     Peer(&'static [&'static str]),
+    /// As `Peer`, on a switch with the jumbo frames of Jerboa's networks
+    /// on macOS, which announces itself to Spark as Jerboa's does.
+    JumboPeer(&'static [&'static str]),
 }
 
 /// A port of the host's loopback that leads to a port of the guest.
@@ -103,6 +106,8 @@ pub struct Card {
     pub prefix: u8,
     /// All zeros for a network that leads nowhere else.
     pub gateway: [u8; 4],
+    /// What the host tells the guest of the network's MTU.
+    pub mtu: u16,
 }
 
 impl Card {
@@ -113,6 +118,7 @@ impl Card {
             ip: GUEST_IP,
             prefix: 24,
             gateway: GATEWAY,
+            mtu: 1500,
         }
     }
 
@@ -124,6 +130,16 @@ impl Card {
             ip: [10, 0, 3, n],
             prefix: 24,
             gateway: [0; 4],
+            mtu: 1500,
+        }
+    }
+
+    /// The card of machine `n` on a switch that carries the jumbo frames
+    /// Jerboa's networks on macOS have.
+    pub fn on_jumbo_switch(socket: &Path, n: u8) -> Card {
+        Card {
+            mtu: JUMBO_MTU,
+            ..Card::on_switch(socket, n)
         }
     }
 
@@ -151,6 +167,7 @@ impl Card {
             ip: addr,
             prefix,
             gateway,
+            mtu: 1500,
         })
     }
 
@@ -168,15 +185,49 @@ pub struct Switch {
     path: PathBuf,
 }
 
+/// The MTU of Jerboa's networks on macOS (`netconst.NativeMTU`).
+pub const JUMBO_MTU: u16 = 9000;
+
+/// The frame of Jerboa's switch that tells Spark it carries whole TSO
+/// frames, so Spark does not cut them into segments of the MTU.
+const CAPS_TYPE: u16 = 0x88b5;
+
+fn caps_frame(to: [u8; 6], mtu: u16) -> Vec<u8> {
+    let mut f = vec![0u8; 60];
+    f[..6].copy_from_slice(&to);
+    f[6..12].copy_from_slice(&[0x52, 0x54, 0x00, 0x00, 0x03, 0xfe]);
+    f[12..14].copy_from_slice(&CAPS_TYPE.to_be_bytes());
+    f[14..18].copy_from_slice(b"JRBC");
+    f[18] = 1;
+    f[19] = 1;
+    f[20..22].copy_from_slice(&mtu.to_be_bytes());
+    f
+}
+
 impl Switch {
     pub fn start(path: &Path) -> Result<Switch, String> {
+        Switch::serve(path, false)
+    }
+
+    /// A switch that behaves as Jerboa's does toward Spark: it announces
+    /// that it carries whole TSO frames, and so measures what a program
+    /// sees there. Only Spark speaks it; QEMU would hand the guest frames
+    /// longer than its MTU.
+    pub fn start_large(path: &Path) -> Result<Switch, String> {
+        Switch::serve(path, true)
+    }
+
+    fn serve(path: &Path, large: bool) -> Result<Switch, String> {
         let _ = std::fs::remove_file(path);
         let listener = UnixListener::bind(path).map_err(|e| format!("{}: {e}", path.display()))?;
         // Spark connects only to a socket nobody else can reach.
         std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
             .map_err(|e| format!("{}: {e}", path.display()))?;
         std::thread::spawn(move || {
-            type Ports = Vec<Option<Arc<Mutex<UnixStream>>>>;
+            // A port and whether it may be sent frames: on a switch that
+            // announces itself, only once the announcement went first,
+            // which needs the address its first frame tells.
+            type Ports = Vec<Option<(Arc<Mutex<UnixStream>>, bool)>>;
             let ports: Arc<Mutex<Ports>> = Arc::default();
             let learned: Arc<Mutex<HashMap<[u8; 6], usize>>> = Arc::default();
             for stream in listener.incoming().flatten() {
@@ -185,7 +236,7 @@ impl Switch {
                 };
                 let me = {
                     let mut ports = ports.lock().unwrap();
-                    ports.push(Some(Arc::new(Mutex::new(writer))));
+                    ports.push(Some((Arc::new(Mutex::new(writer)), !large)));
                     ports.len() - 1
                 };
                 let (ports, learned) = (ports.clone(), learned.clone());
@@ -208,19 +259,37 @@ impl Switch {
                         }
                         let dst: [u8; 6] = frame[..6].try_into().unwrap();
                         let src: [u8; 6] = frame[6..12].try_into().unwrap();
+                        if u16::from_be_bytes([frame[12], frame[13]]) == CAPS_TYPE {
+                            // Spark's answer to the announcement.
+                            continue;
+                        }
+                        {
+                            let mut ports = ports.lock().unwrap();
+                            if let Some((port, ready @ false)) = &mut ports[me] {
+                                let caps = caps_frame(src, JUMBO_MTU);
+                                let mut port = port.lock().unwrap();
+                                let _ = port
+                                    .write_all(&(caps.len() as u32).to_be_bytes())
+                                    .and_then(|()| port.write_all(&caps));
+                                *ready = true;
+                            }
+                        }
                         learned.lock().unwrap().insert(src, me);
                         let known = learned.lock().unwrap().get(&dst).copied();
                         let to: Vec<Arc<Mutex<UnixStream>>> = {
                             let ports = ports.lock().unwrap();
+                            let ready = |p: &Option<(Arc<Mutex<UnixStream>>, bool)>| {
+                                p.as_ref().filter(|(_, r)| *r).map(|(p, _)| p.clone())
+                            };
                             match known {
                                 Some(port) if dst[0] & 1 == 0 => {
-                                    ports[port].iter().cloned().collect()
+                                    ready(&ports[port]).into_iter().collect()
                                 }
                                 _ => ports
                                     .iter()
                                     .enumerate()
                                     .filter(|(i, _)| *i != me)
-                                    .filter_map(|(_, p)| p.clone())
+                                    .filter_map(|(_, p)| ready(p))
                                     .collect(),
                             }
                         };

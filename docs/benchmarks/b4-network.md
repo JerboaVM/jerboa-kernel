@@ -12,6 +12,11 @@ cargo xtask nbench --release --arch aarch64 --smp 2 100     # two VMs on the har
 cargo xtask nbench --release --arch aarch64 --smp 2 --append 'dump env.NBENCH_ONLY=6' 100   # one measurement, with the counters
 ```
 
+On Spark (`--vmm spark`) the two VMs are on a switch that behaves as
+Jerboa's does on macOS: an MTU of 9000, and the frame that tells Spark
+the switch carries whole TSO frames. On QEMU the switch is the plain one,
+at 1500.
+
 The C kernel runs the same binary from an image made with its own `mkfs`,
 on the same switch (`cargo xtask switch SOCKET`), started as the Jerboa
 daemon starts it on a Mac: `-machine virt,gic-version=3,highmem=on -accel

@@ -28,7 +28,6 @@ use crate::net::buf::{Bytes, Chunk};
 
 const F_CSUM: u64 = 1 << 0;
 const F_GUEST_CSUM: u64 = 1 << 1;
-const F_MTU: u64 = 1 << 3;
 const F_MAC: u64 = 1 << 5;
 const F_GUEST_TSO4: u64 = 1 << 7;
 const F_HOST_TSO4: u64 = 1 << 11;
@@ -41,6 +40,9 @@ const HDR_DATA_VALID: u8 = 2;
 const GSO_TCPV4: u8 = 1;
 
 const QUEUE: u16 = 256;
+/// The largest MTU used: the jumbo frames of Jerboa's own networks. More
+/// than a page, so only on a card whose packets join up buffers.
+pub const MTU_MAX: usize = 9000;
 /// Memory kept per entry of the send queue for the packet's headers, or
 /// for the whole of a packet that is not a socket's data.
 const TX_HEAD: usize = 2048;
@@ -115,7 +117,7 @@ pub struct Nic {
 impl Nic {
     pub fn start(bus: &'static Bus, function: Function) -> Result<Arc<Nic>, Error> {
         let mut dev = Device::open(bus, &function)?;
-        let mut wanted = F_MAC | F_MTU | F_CSUM | F_GUEST_CSUM | F_HOST_TSO4 | F_EVENT_IDX;
+        let mut wanted = F_MAC | F_CSUM | F_GUEST_CSUM | F_HOST_TSO4 | F_EVENT_IDX;
         let offered = dev.offered();
         // Large packets from the device need buffers that join up, and a
         // device that vouches for their checksums: it does not compute
@@ -135,8 +137,12 @@ impl Nic {
         for (i, byte) in mac.iter_mut().enumerate() {
             *byte = dev.config8(i).ok_or(Error::Config)?;
         }
-        let mtu = if features & F_MTU != 0 {
-            usize::from(dev.config16(10).ok_or(Error::Config)?).clamp(576, 1500)
+        // The MTU feature is not asked for: once taken, the device's word
+        // binds what is sent, and Spark states 1500 on links that carry
+        // jumbo frames. The network's MTU is the host's to say, in the
+        // control channel; the card only bounds what it can receive.
+        let mtu = if features & F_MRG_RXBUF != 0 {
+            MTU_MAX
         } else {
             1500
         };
@@ -190,7 +196,8 @@ impl Nic {
         self.mac
     }
 
-    pub fn mtu(&self) -> usize {
+    /// The largest MTU this card can receive.
+    pub fn mtu_max(&self) -> usize {
         self.mtu
     }
 
@@ -314,8 +321,19 @@ impl Nic {
 
     /// Puts `p` in the send queue. `Err` gives it back: no room.
     fn enqueue(&self, tx: &mut Tx, mut p: Packet) -> Result<(), Packet> {
+        if HDR + p.head.len() > TX_HEAD {
+            // A datagram built whole: what does not fit in the header's
+            // room goes in pages, ahead of the rest.
+            let tail = p.head.split_off(TX_HEAD - HDR);
+            for piece in tail.rchunks(PAGE_SIZE) {
+                let Some(chunk) = Chunk::copy_of(piece) else {
+                    return Ok(());
+                };
+                p.body.push_front(chunk);
+            }
+        }
         let pieces = 1 + p.body.chunks().count();
-        if pieces > TX_PIECES || HDR + p.head.len() > TX_HEAD {
+        if pieces > TX_PIECES {
             // Nothing this kernel builds; dropping it beats sending part.
             return Ok(());
         }

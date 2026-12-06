@@ -1954,6 +1954,34 @@ const TESTS: &[Test] = &[
         shares: &[],
         control: None,
     },
+    // The same on a network of jumbo frames, as Jerboa's are on macOS:
+    // the host's MTU is used though the device states 1500, and a
+    // datagram larger than a packet's header room still leaves whole.
+    Test {
+        name: "net-jumbo-two-machines",
+        program: "net",
+        append: "env.NET_JUMBO=1",
+        args: &["host", "{host}", "7000", "quit"],
+        smp: 2,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: false,
+        exit: 0,
+        reject: &["KERNEL PANIC", "panicked"],
+        expect: &[
+            "mtu 9000",
+            "ok: eight megabytes go to the host and come back intact",
+            "ok: datagrams go to the host and come back",
+            "ok: datagrams of a jumbo frame go to the host and come back",
+            "net: ok",
+        ],
+        exit_or: &[],
+        fault: "",
+        net: Net::JumboPeer(&["echo", "7000"]),
+        mounts: &[],
+        shares: &[],
+        control: None,
+    },
     // A device that does wrong, against the real driver. Spark is asked
     // to misbehave; the kernel must say so, or carry on, and never hang.
     //
@@ -2586,7 +2614,7 @@ pub fn run(o: &Options) -> Result<u8, String> {
                     _ => 0,
                 };
                 let host = match t.net {
-                    Net::Peer(_) => [10, 0, 3, 1],
+                    Net::Peer(_) | Net::JumboPeer(_) => [10, 0, 3, 1],
                     _ => netpeer::GATEWAY,
                 }
                 .map(|b| b.to_string())
@@ -2667,17 +2695,21 @@ pub fn run(o: &Options) -> Result<u8, String> {
                     switch = Some(netpeer::Switch::start(&socket)?);
                     Some(Card::on_switch(&socket, 2))
                 }
+                Net::JumboPeer(_) => {
+                    switch = Some(netpeer::Switch::start_large(&socket)?);
+                    Some(Card::on_jumbo_switch(&socket, 2))
+                }
             };
             // The other machine of a test between two: the same kernel
             // and program, with its own arguments.
             let peer_args: Vec<String> = match t.net {
-                Net::Peer(args) => std::iter::once(t.program)
+                Net::Peer(args) | Net::JumboPeer(args) => std::iter::once(t.program)
                     .chain(args.iter().copied())
                     .map(String::from)
                     .collect(),
                 _ => Vec::new(),
             };
-            let peer = matches!(t.net, Net::Peer(_)).then(|| Vm {
+            let peer = matches!(t.net, Net::Peer(_) | Net::JumboPeer(_)).then(|| Vm {
                 arch,
                 vmm: &vmm,
                 kernel: &kernel,
@@ -2685,7 +2717,11 @@ pub fn run(o: &Options) -> Result<u8, String> {
                 disks: &[],
                 log_writes: None,
                 fault: "",
-                net: Some(Card::on_switch(&socket, 1)),
+                net: Some(if matches!(t.net, Net::JumboPeer(_)) {
+                    Card::on_jumbo_switch(&socket, 1)
+                } else {
+                    Card::on_switch(&socket, 1)
+                }),
                 smp: t.smp,
                 mem_mib: t.mem_mib,
                 append: "",

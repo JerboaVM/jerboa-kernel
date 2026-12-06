@@ -635,6 +635,18 @@ fn with_host(addr: &str, port: u16, quit: bool) {
         assert!(buf[..n] == data[..]);
     }
     ok("datagrams go to the host and come back");
+    if std::env::var_os("NET_JUMBO").is_some() {
+        // 8972: the most an MTU of 9000 carries in one datagram.
+        for len in [2100usize, 4000, 8972] {
+            let data = pattern(len, len as u8);
+            u.send_to(&data, target).unwrap();
+            let mut buf = vec![0u8; 9000];
+            let (n, from) = u.recv_from(&mut buf).expect("the datagram comes back");
+            assert_eq!(from, target);
+            assert!(buf[..n] == data[..], "{len} bytes came back as {n}");
+        }
+        ok("datagrams of a jumbo frame go to the host and come back");
+    }
     if let Ok(servers) = std::env::var("EXPECT_DNS") {
         // What a resolver reads to know whom to ask.
         let conf = std::fs::read_to_string("/etc/resolv.conf").expect("/etc/resolv.conf");
