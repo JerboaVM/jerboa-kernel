@@ -68,6 +68,74 @@ fn le(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) <= 0
 }
 
+/// A connection as Linux's `struct tcp_info` describes it, in the part of
+/// it the kernel keeps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Info {
+    /// `None` is a socket that listens.
+    pub state: Option<State>,
+    pub recovering: bool,
+    pub retries: u32,
+    pub snd_wscale: u8,
+    pub rcv_wscale: u8,
+    pub sack: bool,
+    pub rto_ns: u64,
+    pub rtt_ns: u64,
+    pub rttvar_ns: u64,
+    pub mss: usize,
+    /// In segments, as Linux counts them.
+    pub cwnd: usize,
+    pub ssthresh: usize,
+    pub unacked: usize,
+    pub rcv_space: usize,
+    pub total_retrans: u32,
+}
+
+impl Info {
+    /// The bytes of `struct tcp_info` up to `tcpi_total_retrans`, which is
+    /// what programs read; fields the kernel does not keep are 0.
+    pub const LEN: usize = 104;
+
+    pub fn encode(&self) -> [u8; Self::LEN] {
+        let mut b = [0u8; Self::LEN];
+        b[0] = match self.state {
+            None => 10,
+            Some(State::Established) => 1,
+            Some(State::SynSent) => 2,
+            Some(State::SynRcvd) => 3,
+            Some(State::FinWait1) => 4,
+            Some(State::FinWait2) => 5,
+            Some(State::TimeWait) => 6,
+            Some(State::Closed) => 7,
+            Some(State::CloseWait) => 8,
+            Some(State::LastAck) => 9,
+            Some(State::Closing) => 11,
+        };
+        // TCP_CA_Open or TCP_CA_Recovery.
+        b[1] = if self.recovering { 3 } else { 0 };
+        b[2] = self.retries.min(255) as u8;
+        // TCPI_OPT_SACK and TCPI_OPT_WSCALE.
+        let wscale = self.snd_wscale != 0 || self.rcv_wscale != 0;
+        b[5] = u8::from(self.sack) << 1 | u8::from(wscale) << 2;
+        b[6] = (self.snd_wscale & 0xf) | (self.rcv_wscale & 0xf) << 4;
+        let us = |ns: u64| u32::try_from(ns / 1000).unwrap_or(u32::MAX);
+        let n = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
+        let mut put = |at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        put(8, us(self.rto_ns));
+        put(16, n(self.mss));
+        put(20, n(self.mss));
+        put(24, n(self.unacked));
+        put(68, us(self.rtt_ns));
+        put(72, us(self.rttvar_ns));
+        put(76, n(self.ssthresh));
+        put(80, n(self.cwnd));
+        put(84, n(self.mss));
+        put(96, n(self.rcv_space));
+        put(100, self.total_retrans);
+        b
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Closed,
@@ -174,6 +242,8 @@ pub struct Tcb<P> {
     rto: u64,
     rtt_sample: Option<(u32, u64)>,
     retries: u32,
+    /// Segments sent again over the connection's life.
+    total_retrans: u32,
     rexmit_at: Option<u64>,
 
     // Receiving.
@@ -236,6 +306,7 @@ impl<P: Payload> Tcb<P> {
             rto: RTO_INITIAL,
             rtt_sample: None,
             retries: 0,
+            total_retrans: 0,
             rexmit_at: None,
             irs: 0,
             rcv_nxt: 0,
@@ -339,6 +410,29 @@ impl<P: Payload> Tcb<P> {
 
     pub fn mss(&self) -> usize {
         self.mss
+    }
+
+    /// What `TCP_INFO` reports of the connection.
+    pub fn info(&self) -> Info {
+        let mss = self.mss.max(1);
+        let flight = self.snd_max.wrapping_sub(self.snd_una) as usize;
+        Info {
+            state: Some(self.state),
+            recovering: self.in_recovery,
+            retries: self.retries,
+            snd_wscale: self.snd_wscale,
+            rcv_wscale: self.rcv_wscale,
+            sack: self.sack_ok,
+            rto_ns: self.rto,
+            rtt_ns: self.srtt,
+            rttvar_ns: self.rttvar,
+            mss: self.mss,
+            cwnd: self.cwnd / mss,
+            ssthresh: self.ssthresh.min(CWND_MAX) / mss,
+            unacked: flight.div_ceil(mss),
+            rcv_space: self.cfg.rcv_buf,
+            total_retrans: self.total_retrans,
+        }
     }
 
     pub fn set_nodelay(&mut self, on: bool) {
@@ -508,6 +602,7 @@ impl<P: Payload> Tcb<P> {
                     self.end(Some(Error::TimedOut));
                     return;
                 }
+                self.total_retrans += 1;
                 self.syn_pending = true;
             }
             _ if self.snd_una != self.snd_max && self.snd_wnd > 0 => {
@@ -516,6 +611,7 @@ impl<P: Payload> Tcb<P> {
                     self.end(Some(Error::TimedOut));
                     return;
                 }
+                self.total_retrans += 1;
                 let flight = self.snd_max.wrapping_sub(self.snd_una) as usize;
                 self.ssthresh = (flight / 2).max(2 * self.mss);
                 self.cwnd = self.mss;
@@ -1112,6 +1208,7 @@ impl<P: Payload> Tcb<P> {
                     self.in_recovery = true;
                     self.recover = self.snd_max;
                     self.rexmit_one = true;
+                    self.total_retrans += 1;
                     self.rtt_sample = None;
                 } else if self.in_recovery {
                     self.cwnd = (self.cwnd + self.mss).min(CWND_MAX);

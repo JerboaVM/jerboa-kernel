@@ -1038,9 +1038,13 @@ pub fn getsockopt(
                 int(opts.ok_or(Errno::ENOPROTOOPT)?.keep_interval as i32)
             }
             (IPPROTO_TCP, TCP_KEEPCNT) => int(opts.ok_or(Errno::ENOPROTOOPT)?.keep_count as i32),
-            // `struct tcp_info` is not kept: who asks gets "no such option"
-            // and falls back, which beats numbers that mean nothing.
-            (IPPROTO_TCP, TCP_INFO) => return Err(Errno::ENOPROTOOPT),
+            (IPPROTO_TCP, TCP_INFO) => {
+                let info = s.tcp().ok_or(Errno::ENOPROTOOPT)?.info().encode();
+                let len = info.len().min(room);
+                uaccess::write(value, &info[..len])?;
+                uaccess::write_u32(len_ptr, len as u32)?;
+                return Ok(0);
+            }
             (IPPROTO_TCP, _) if s.tcp().is_some() => int(0),
             (IPPROTO_IPV6, IPV6_V6ONLY) => int(i32::from(s.v6only.load(Ordering::Relaxed))),
             (IPPROTO_IP | IPPROTO_IPV6, _) => int(0),

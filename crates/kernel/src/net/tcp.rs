@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use jk_core::abi::errno::Errno;
-use jk_core::net::tcp::{Config, Error, Keepalive, State, Tcb, reset_for};
+use jk_core::net::tcp::{Config, Error, Info, Keepalive, State, Tcb, reset_for};
 use jk_core::net::wire::{Ip4, PROTO_TCP, SYN, Sum, TCP_LEN, Tcp};
 use jk_hal::addr::PAGE_SIZE;
 use jk_hal::sync::SpinLock;
@@ -240,6 +240,22 @@ impl TcpSock {
 
     pub fn mss(&self) -> usize {
         self.inner.lock().tcb.as_ref().map_or(536, |t| t.mss())
+    }
+
+    /// What `TCP_INFO` reads: a listener, a connection, or a socket that
+    /// is neither yet.
+    pub fn info(&self) -> Info {
+        let inner = self.inner.lock();
+        if inner.listen.is_some() {
+            return Info::default();
+        }
+        inner.tcb.as_ref().map_or(
+            Info {
+                state: Some(State::Closed),
+                ..Info::default()
+            },
+            |t| t.info(),
+        )
     }
 
     pub fn bind(&self, addr: Ip4, port: u16) -> Result<(), Errno> {

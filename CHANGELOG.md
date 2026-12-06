@@ -426,6 +426,10 @@ measurement on KVM is pending.
   `accept4`, `connect`, `send*`, `recv*`, `shutdown`, the options the
   standard libraries set, `poll` and `epoll` on them
   (`docs/SYSCALLS.md`).
+- `TCP_INFO` reports the connection's state, round-trip time, timeout,
+  segment size, congestion window and retransmissions, the rest of
+  `struct tcp_info` as 0. It used to be refused, and iperf3, which reads
+  it after every interval, gave up on the test.
 - Unix sockets: stream, datagram and sequenced packet, by path or by
   abstract name, and `socketpair`. `SCM_RIGHTS` is refused until B6.
 - `/etc/resolv.conf` holds the name servers the host gave.

@@ -134,7 +134,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `recvmmsg` | 299 | 243 | partial | as recvmsg; the timeout is not looked at |
 | `shutdown` | 48 | 210 | full |  |
 | `setsockopt` | 54 | 208 | partial | SO_REUSEADDR, SO_KEEPALIVE, SO_SNDBUF, SO_RCVBUF, SO_LINGER, SO_RCVTIMEO, TCP_NODELAY, TCP_CORK and the TCP_KEEP* options act; SO_SNDTIMEO, SO_BROADCAST and every IP, IPv6 and other TCP option are accepted without effect |
-| `getsockopt` | 55 | 209 | partial | the options setsockopt acts on, SO_ERROR, SO_TYPE, SO_DOMAIN, SO_PROTOCOL, SO_ACCEPTCONN and TCP_MAXSEG; TCP_INFO is refused; other IP and TCP options read as 0 |
+| `getsockopt` | 55 | 209 | partial | the options setsockopt acts on, SO_ERROR, SO_TYPE, SO_DOMAIN, SO_PROTOCOL, SO_ACCEPTCONN, TCP_MAXSEG and TCP_INFO (state, RTT, RTO, MSS, cwnd and retransmissions; the rest 0); other IP and TCP options read as 0 |
 | `brk` | 12 | 214 | full |  |
 | `mmap` | 9 | 222 | partial | anonymous memory, files and memory files (/dev/shm, memfd); shared anonymous memory is shared with the copies fork makes; of a file in a folder of the host, a private copy made at the call, and MAP_SHARED is ENODEV |
 | `munmap` | 11 | 215 | full |  |

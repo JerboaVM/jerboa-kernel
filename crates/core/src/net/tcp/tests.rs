@@ -211,6 +211,9 @@ impl Net {
                 for i in due.into_iter().rev() {
                     taken.push(self.wire.remove(i));
                 }
+                // Removed from the back: turned round, packets due at the
+                // same time keep the order they were sent in.
+                taken.reverse();
                 taken.sort_by_key(|p| p.at);
                 for p in taken {
                     self.deliver(p);
@@ -774,4 +777,69 @@ fn closing_before_the_answer_to_the_syn_is_acknowledged() {
     assert_eq!(n.a.tcb.state(), State::Closed);
     assert_eq!(n.b.tcb.state(), State::Closed);
     assert_eq!(n.b.tcb.error(), None);
+}
+
+fn u32_at(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+}
+
+// iperf3 reads `struct tcp_info` after every interval and gives up on the
+// test when the option is refused: what it reads is the connection's.
+#[test]
+fn tcp_info_describes_the_connection() {
+    let mut n = Net::established();
+    write(&mut n.a, &pattern(200_000, 4));
+    n.secs(1);
+    assert_eq!(read(&mut n.b).len(), 200_000);
+    let b = n.a.tcb.info().encode();
+    assert_eq!(b[0], 1, "ESTABLISHED");
+    assert_eq!(b[1], 0, "not recovering");
+    assert_eq!(u32_at(&b, 16), u32::from(MSS), "snd_mss");
+    assert_eq!(u32_at(&b, 24), 0, "everything acknowledged");
+    assert!(u32_at(&b, 68) > 0, "a round trip was measured");
+    assert!(u32_at(&b, 8) >= u32_at(&b, 68), "rto covers the rtt");
+    assert!(u32_at(&b, 80) >= 2, "cwnd in segments, grown");
+    assert_eq!(u32_at(&b, 100), 0, "a clean wire sends nothing twice");
+    assert_eq!(b[6] & 0xf, n.a.tcb.info().snd_wscale);
+}
+
+#[test]
+fn tcp_info_counts_what_was_sent_again() {
+    let mut n = Net::established();
+    let mut dropped = 0;
+    n.filter = Some(Box::new(move |from_a, h, d| {
+        if from_a && dropped < 2 && !d.is_empty() && h.seq == 1001 + 4 * u32::from(MSS) {
+            dropped += 1;
+            return false;
+        }
+        true
+    }));
+    write(&mut n.a, &pattern(100_000, 5));
+    n.secs(5);
+    assert_eq!(read(&mut n.b), pattern(100_000, 5));
+    let total = u32_at(&n.a.tcb.info().encode(), 100);
+    assert!(total >= 2, "the segment went three times: {total}");
+}
+
+#[test]
+fn tcp_info_of_a_listener_and_its_states() {
+    let listening = Info::default().encode();
+    assert_eq!(listening[0], 10, "LISTEN");
+    let i = Info {
+        state: Some(State::CloseWait),
+        recovering: true,
+        sack: true,
+        snd_wscale: 7,
+        rcv_wscale: 9,
+        rto_ns: u64::MAX,
+        ..Info::default()
+    };
+    let b = i.encode();
+    assert_eq!(b.len(), 104);
+    assert_eq!((b[0], b[1], b[5], b[6]), (8, 3, 0b110, 0x97));
+    assert_eq!(
+        u32_at(&b, 8),
+        u32::MAX,
+        "a time too long is clamped, not wrapped"
+    );
 }

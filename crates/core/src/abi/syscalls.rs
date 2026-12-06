@@ -170,7 +170,7 @@ syscalls! {
     Recvmmsg, "recvmmsg", Some(299), Some(243), Partial, "as recvmsg; the timeout is not looked at";
     Shutdown, "shutdown", Some(48), Some(210), Full, "";
     Setsockopt, "setsockopt", Some(54), Some(208), Partial, "SO_REUSEADDR, SO_KEEPALIVE, SO_SNDBUF, SO_RCVBUF, SO_LINGER, SO_RCVTIMEO, TCP_NODELAY, TCP_CORK and the TCP_KEEP* options act; SO_SNDTIMEO, SO_BROADCAST and every IP, IPv6 and other TCP option are accepted without effect";
-    Getsockopt, "getsockopt", Some(55), Some(209), Partial, "the options setsockopt acts on, SO_ERROR, SO_TYPE, SO_DOMAIN, SO_PROTOCOL, SO_ACCEPTCONN and TCP_MAXSEG; TCP_INFO is refused; other IP and TCP options read as 0";
+    Getsockopt, "getsockopt", Some(55), Some(209), Partial, "the options setsockopt acts on, SO_ERROR, SO_TYPE, SO_DOMAIN, SO_PROTOCOL, SO_ACCEPTCONN, TCP_MAXSEG and TCP_INFO (state, RTT, RTO, MSS, cwnd and retransmissions; the rest 0); other IP and TCP options read as 0";
     // Memory.
     Brk, "brk", Some(12), Some(214), Full, "";
     Mmap, "mmap", Some(9), Some(222), Partial, "anonymous memory, files and memory files (/dev/shm, memfd); shared anonymous memory is shared with the copies fork makes; of a file in a folder of the host, a private copy made at the call, and MAP_SHARED is ENODEV";
