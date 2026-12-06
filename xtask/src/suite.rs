@@ -777,6 +777,8 @@ const TESTS: &[Test] = &[
             "ok: the running program cannot be opened for writing",
             "ok: a rename replaces what had the name",
             "ok: an open file outlives its name",
+            "ok: AT_FDCWD in the low 32 bits of the register is the working directory",
+            "ok: a directory descriptor with the high bits set is that descriptor",
             "ok: it is told of a file and a directory made, a rename and two removals, in order",
             "ok: a write and a close of the file are told to its watch",
             "ok: the working directory has a path",

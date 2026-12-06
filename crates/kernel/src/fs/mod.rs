@@ -336,9 +336,11 @@ impl FdTable {
     }
 
     pub fn get(&self, fd: usize) -> Result<Arc<OpenFile>, Errno> {
+        // An `int`, as Linux reads it: the high bits of the register are
+        // whatever the caller left there.
         self.slots
             .lock()
-            .get(fd)
+            .get(fd as u32 as usize)
             .and_then(|s| s.as_ref())
             .map(|s| s.file.clone())
             .ok_or(Errno::EBADF)

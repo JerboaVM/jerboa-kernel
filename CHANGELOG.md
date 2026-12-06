@@ -658,6 +658,12 @@ Across phases:
   traefik the xattr calls, `mknodat` and a few more. A dynamically
   linked program's calls are in its C library and are not read. Fuzz
   target `uses`.
+- A descriptor argument is read as Linux reads it, an `int`: the low 32
+  bits of its register. PostgreSQL 17.12 on x86_64 passes `AT_FDCWD` to
+  `openat` without sign-extending it, and the kernel answered `EBADF`,
+  so the server stopped at start ("could not open directory
+  \"pg_notify\""). Checked by `disk-files` on both architectures and by
+  `scripts/postgres.sh --arch x86_64`.
 - Free page reporting. With a virtio-balloon that offers it (slot 4 of
   the contract; Spark with `memory_reclaim`, QEMU with
   `free-page-reporting=on`), the kernel tells the host about free blocks

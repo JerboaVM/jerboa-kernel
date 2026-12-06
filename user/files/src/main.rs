@@ -28,6 +28,7 @@ unsafe extern "C" {
     fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
     fn signal(sig: i32, handler: usize) -> usize;
     fn ftruncate(fd: i32, len: i64) -> i32;
+    fn syscall(number: i64, ...) -> i64;
     fn msync(addr: *mut c_void, len: usize, flags: i32) -> i32;
     fn sync_file_range(fd: i32, offset: i64, len: i64, flags: u32) -> i32;
     fn mremap(addr: *mut c_void, old: usize, new: usize, flags: i32, ...) -> *mut c_void;
@@ -947,6 +948,38 @@ fn errors(root: &Path) {
     );
 }
 
+/// A descriptor is an `int`: Linux reads the low 32 bits of its register,
+/// and C code may leave the high ones as they were. PostgreSQL 17.12's
+/// `opendir` passes `AT_FDCWD` that way.
+fn descriptor_width(root: &Path) {
+    #[cfg(target_arch = "x86_64")]
+    const OPENAT: i64 = 257;
+    #[cfg(target_arch = "aarch64")]
+    const OPENAT: i64 = 56;
+    const CLOSE: i64 = if OPENAT == 257 { 3 } else { 57 };
+    let open = |dirfd: u64, name: &[u8]| {
+        // SAFETY: a NUL-terminated name; the descriptor is closed below.
+        let fd = unsafe { syscall(OPENAT, dirfd, name.as_ptr(), 0i64, 0i64) };
+        if fd >= 0 {
+            // SAFETY: the descriptor just opened.
+            unsafe { syscall(CLOSE, fd) };
+        }
+        fd
+    };
+    std::env::set_current_dir(root).unwrap();
+    check(
+        "AT_FDCWD in the low 32 bits of the register is the working directory",
+        open(0xffff_ff9c, b"a.txt\0") >= 0,
+    );
+    let dir = File::open(root).unwrap();
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&dir) as u64;
+    check(
+        "a directory descriptor with the high bits set is that descriptor",
+        open(0xdead_beef_0000_0000 | fd, b"a.txt\0") >= 0,
+    );
+    std::env::set_current_dir("/").unwrap();
+}
+
 fn attributes(root: &Path) {
     let path = root.join("a.txt");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
@@ -1336,6 +1369,7 @@ fn main() {
     names(&root);
     removal(&root);
     errors(&root);
+    descriptor_width(&root);
     short_write(&root);
     range_sync(&root);
     send_file(&root);

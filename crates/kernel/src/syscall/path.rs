@@ -73,7 +73,9 @@ fn origin(c: &Caller, dirfd: usize, path: &[u8]) -> Result<Tree, Errno> {
     if path.first() == Some(&b'/') {
         return Ok(Tree::Disk(root.clone(), ROOT));
     }
-    if dirfd == AT_FDCWD {
+    // A descriptor is an `int`: only the low 32 bits of the register count,
+    // and C code may pass AT_FDCWD without sign-extending it.
+    if dirfd as u32 as i32 == AT_FDCWD as i32 {
         let cwd = c.process.cwd.lock();
         return Ok(match cwd.as_ref() {
             Some(Cwd::Disk(node)) => Tree::Disk(node.vol.clone(), node.ino),
