@@ -58,7 +58,8 @@ int main(int argc, char **argv)
         pid_t child = fork();
         if (child == 0) {
             pid_t me = getpid();
-            write(fds[1], &me, sizeof me);
+            if (write(fds[1], &me, sizeof me) != sizeof me)
+                _exit(4);
             /* The C library's own state must be the copy's: stdio, the heap. */
             char *text = malloc(64);
             snprintf(text, 64, "dynamic: the copy is process %d\n", (int)me);

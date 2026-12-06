@@ -47,11 +47,22 @@ fn tree(root: &Path) {
         use std::os::unix::fs::PermissionsExt;
         std::os::unix::fs::symlink("etc/app/config", root.join("link")).unwrap();
         std::fs::hard_link(root.join("hello.txt"), root.join("etc/hello-again")).unwrap();
-        std::fs::set_permissions(
-            root.join("hello.txt"),
-            std::fs::Permissions::from_mode(0o640),
-        )
-        .unwrap();
+        // Every mode is set, so that what the tests expect does not
+        // depend on the umask of whoever runs them (0002 on some hosts).
+        let modes = [
+            ("", 0o755),
+            ("etc", 0o755),
+            ("etc/app", 0o755),
+            ("empty", 0o755),
+            ("etc/app/config", 0o644),
+            ("etc/zero", 0o644),
+            ("big", 0o644),
+            ("hello.txt", 0o640),
+        ];
+        for (path, mode) in modes {
+            std::fs::set_permissions(root.join(path), std::fs::Permissions::from_mode(mode))
+                .unwrap();
+        }
     }
 }
 

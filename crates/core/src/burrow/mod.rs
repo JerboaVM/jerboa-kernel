@@ -540,13 +540,18 @@ impl Fs {
         Stats {
             blocks: self.sb.blocks - self.sb.data_start(),
             free_blocks: self.alloc.free() + waiting,
-            inodes: u64::from(self.root.inodes)
-                .max(u64::from(self.root.live_inodes) + self.alloc.free()),
+            // The slots made, less the two numbers no inode has, and one
+            // more for each free block, which can become a block of
+            // inodes. The free ones are the same less those in use, so
+            // that the two always differ by the inodes in use: the total
+            // was once the larger of two other things, and smaller than
+            // the free ones on a file system with few files.
+            inodes: u64::from(self.root.inodes.saturating_sub(2)) + self.alloc.free(),
             free_inodes: u64::from(
                 self.root
                     .inodes
-                    .saturating_sub(self.root.live_inodes)
-                    .saturating_sub(2),
+                    .saturating_sub(2)
+                    .saturating_sub(self.root.live_inodes),
             ) + self.alloc.free(),
         }
     }

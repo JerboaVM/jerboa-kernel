@@ -113,6 +113,12 @@ pub(crate) fn init_cpu() -> u32 {
         XAPIC.call_once(|| Mmio::map(PhysAddr(base & 0xf_ffff_f000), 0x1000));
     }
     write(REG_TPR, 0);
+    // Enabled before any entry of the local vector table is written: while
+    // the APIC is disabled by software every such write comes out masked
+    // (SDM 11.4.7.2), and a CPU that starts from reset, as one does under
+    // a VMM without firmware, has it disabled. The timer's entry, written
+    // once below, would then stay masked and the timer never fire.
+    write(REG_SVR, 0x100 | VECTOR_SPURIOUS);
     write(REG_LVT_LINT0, LVT_MASKED);
     write(REG_LVT_LINT1, LVT_MASKED);
     write(REG_LVT_ERROR, LVT_MASKED);
@@ -122,10 +128,15 @@ pub(crate) fn init_cpu() -> u32 {
     // timer does not fire.
     if features().tsc_deadline {
         write(REG_LVT_TIMER, VECTOR_TIMER | (0b10 << 17));
+        // A masked entry here is a machine whose threads never wake from
+        // a sleep: better said now, once per CPU, than found as a hang.
+        assert!(
+            read(REG_LVT_TIMER) & LVT_MASKED == 0,
+            "the APIC timer's entry came out masked"
+        );
     } else {
         write(REG_LVT_TIMER, LVT_MASKED);
     }
-    write(REG_SVR, 0x100 | VECTOR_SPURIOUS);
     let id = read(REG_ID);
     if X2APIC.load(Ordering::Relaxed) {
         id as u32

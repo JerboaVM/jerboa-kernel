@@ -505,6 +505,22 @@ with the capability off. Not met yet.
   open file, nobody woken) each fail them.
 - No `vfork`, no `exec`, no stopped processes.
 
+Fixed after the round on x86_64 with KVM (Spark):
+
+- The timer never fired on a CPU that starts with its APIC disabled, as
+  every CPU does under Spark, which has no firmware: the timer's entry
+  was written before the APIC was enabled and came out masked. Threads
+  hung in their first sleep (25 tests). The APIC is enabled first now,
+  and a masked entry stops the boot with a message instead of a hang.
+  Not reproducible here: QEMU under TCG has no TSC deadline.
+- `statfs` and `burrow info` gave a total of inodes below the free ones
+  on a file system with few files; `burrow info` panicked on a
+  converted image. The total is now the free ones and those in use.
+- The suite stopped at the first test program that did not build; such
+  a program now fails its own tests. `user/c/dynamic.c` did not build
+  with the warnings of Ubuntu's compiler.
+- A test of `burrow` depended on the umask of the host.
+
 ### B5. Volumes and compatibility (in progress)
 
 Exit criterion: existing TFS volumes readable or migrated without loss,

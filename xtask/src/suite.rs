@@ -2389,13 +2389,23 @@ pub fn run(o: &Options) -> Result<u8, String> {
             let payload = if t.program.is_empty() {
                 None
             } else {
-                let Some(payload) = build_program(arch, t.program)? else {
-                    println!(
-                        "SKIP  {label}: the compiler for {} is not installed",
-                        t.program
-                    );
-                    skipped += 1;
-                    continue;
+                // A program that does not build fails its own tests, not
+                // the whole run: the rest still says what it says.
+                let payload = match build_program(arch, t.program) {
+                    Ok(Some(payload)) => payload,
+                    Ok(None) => {
+                        println!(
+                            "SKIP  {label}: the compiler for {} is not installed",
+                            t.program
+                        );
+                        skipped += 1;
+                        continue;
+                    }
+                    Err(why) => {
+                        println!("FAIL  {label}: {} does not build: {why}", t.program);
+                        failed += 1;
+                        continue;
+                    }
                 };
                 // A compiler that links against the shared C library and
                 // has none to put in the image: nothing to run.

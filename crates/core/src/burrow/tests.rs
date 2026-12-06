@@ -730,6 +730,34 @@ fn a_new_file_system_is_empty_and_consistent() {
     assert!(!Fs::probe(&MemDisk::new(64)));
 }
 
+/// `burrow info` printed the inodes in use as the total less the free
+/// ones, and panicked on a converted image: the total was not the free
+/// ones and those in use.
+#[test]
+fn the_inodes_in_use_are_the_total_less_the_free() {
+    let dev = mem(512);
+    let mut fs = new_fs(&dev);
+    let in_use = |fs: &Fs| {
+        let stats = fs.stats();
+        assert!(stats.free_inodes <= stats.inodes, "{stats:?}");
+        stats.inodes - stats.free_inodes
+    };
+    // The root directory.
+    assert_eq!(in_use(&fs), 1);
+    let names: Vec<String> = (0..120).map(|i| format!("f{i}")).collect();
+    for (made, name) in names.iter().enumerate() {
+        fs.create(ROOT_INODE, name.as_bytes(), S_IFREG | 0o644, 0, 0, 0, 1)
+            .unwrap();
+        assert_eq!(in_use(&fs), made as u64 + 2);
+    }
+    // Few files and many inodes made: what a conversion leaves.
+    for name in &names {
+        let gone = fs.unlink(ROOT_INODE, name.as_bytes(), false, 2).unwrap();
+        fs.release(gone.ino).unwrap();
+    }
+    assert_eq!(in_use(&fs), 1);
+}
+
 #[test]
 fn a_device_too_small_is_refused() {
     assert_eq!(
