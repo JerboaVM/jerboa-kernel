@@ -394,8 +394,9 @@ either direction, no raw or packet sockets.
   named by a file of the disk or by an abstract name, and `socketpair`.
   Descriptors are not passed over them yet (`SCM_RIGHTS` is refused); that
   comes with B6, where there is a second process to pass them to.
-- `/etc/resolv.conf` is served from the name servers the host gave when
-  the image has none.
+- `/etc/resolv.conf` is served from the name servers the host gave, and
+  `/etc/hosts` with `localhost` at 127.0.0.1 and the machine's name at its
+  first address, whatever the image has: both are the host's to say.
 
 ## Processes
 

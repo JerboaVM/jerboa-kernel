@@ -478,6 +478,13 @@ measurement on KVM is pending.
   round trip of 1 byte 78 to 55 µs (test `net-jumbo-two-machines`,
   which fails on the datagrams without the change to the send queue).
 - `/etc/resolv.conf` holds the name servers the host gave.
+- `/etc/hosts` names `localhost` (127.0.0.1) and the machine (its first
+  address), as the name servers are: the host's word, whatever the image
+  has. Without it a resolver asked the name server for `localhost`;
+  PostgreSQL, which looks it up at start, waited 10 s for the question
+  to time out before it was ready, and then ran without its statistics
+  collector. The C kernel failed the lookup at once. The `net` tests
+  check that `localhost` is found, in under a second.
 - Addresses come from the control channel: static IPv4, no DHCP, no IPv6.
 - `idle.poll=MICROSECONDS` on the command line lets an idle CPU stay awake
   before it halts. Off by default.

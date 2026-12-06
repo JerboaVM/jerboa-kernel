@@ -656,6 +656,16 @@ fn with_host(addr: &str, port: u16, quit: bool) {
         assert!(meta.permissions().readonly());
         ok("the name servers are the ones the host gave");
     }
+    // `localhost` without a name server: from /etc/hosts, at once.
+    let hosts = std::fs::read_to_string("/etc/hosts").expect("/etc/hosts");
+    assert!(hosts.starts_with("127.0.0.1\tlocalhost\n"), "{hosts:?}");
+    let start = Instant::now();
+    let found: Vec<_> = std::net::ToSocketAddrs::to_socket_addrs(&("localhost", 80))
+        .expect("localhost")
+        .collect();
+    assert!(found.iter().any(|a| a.ip() == std::net::Ipv4Addr::LOCALHOST));
+    assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+    ok("localhost is found in /etc/hosts at once");
     if quit {
         let mut c = TcpStream::connect(target).expect("connect to say quit");
         c.write_all(b"quit").unwrap();

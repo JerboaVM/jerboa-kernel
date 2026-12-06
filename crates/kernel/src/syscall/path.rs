@@ -63,8 +63,28 @@ fn device(path: &[u8]) -> Option<Arc<dyn File>> {
             }
             Some(Arc::new(devices::Text(text)))
         }
+        // As the name servers: the machine's own names are the host's.
+        // Without the file a resolver asks the name server for
+        // `localhost`, and a program that looks it up at start (PostgreSQL)
+        // waits for the question to time out.
+        b"/etc/hosts" => Some(Arc::new(devices::Text(hosts()))),
         _ => None,
     }
+}
+
+/// `/etc/hosts`: the loopback as `localhost`, and the machine's name at
+/// its first address. No IPv6 line: the kernel has no IPv6, and a
+/// program that found `::1` would try to listen there.
+fn hosts() -> Vec<u8> {
+    let mut text = b"127.0.0.1\tlocalhost\n".to_vec();
+    let name = crate::control::hostname().unwrap_or("jerboa");
+    if let Some(link) = crate::net::links().get(1) {
+        let [a, b, c, d] = link.addr;
+        text.extend_from_slice(alloc::format!("{a}.{b}.{c}.{d}\t{name}\n").as_bytes());
+    } else {
+        text.extend_from_slice(alloc::format!("127.0.1.1\t{name}\n").as_bytes());
+    }
+    text
 }
 
 /// The directory a path is looked up from.
