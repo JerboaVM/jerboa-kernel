@@ -316,3 +316,79 @@ pub fn eventfd(c: &Caller, initial: usize, flags: usize) -> SysResult {
         0,
     )
 }
+
+/// `inotify_init1`: an instance with no watches.
+pub fn inotify_init(c: &Caller, flags: usize) -> SysResult {
+    let flags = flags as u32;
+    if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    c.process.files.install(
+        OpenFile::new(Arc::new(fs::inotify::Inotify::new()), flags & O_NONBLOCK),
+        flags & O_CLOEXEC != 0,
+        0,
+    )
+}
+
+/// `sendfile`: bytes of a file with positions go to another file, a
+/// socket most often, without passing through the program. A piece at a
+/// time through a buffer of the kernel; what was sent is counted even if
+/// a later piece fails, as on Linux.
+pub fn sendfile(c: &Caller, out_fd: usize, in_fd: usize, offset: usize, count: usize) -> SysResult {
+    const PIECE: usize = 64 * 1024;
+    let input = c.process.files.get(in_fd)?;
+    let output = c.process.files.get(out_fd)?;
+    if !input.readable() || !output.writable() {
+        return Err(Errno::EBADF);
+    }
+    if !input.file.seekable() || output.flags() & fs::O_APPEND != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let count = count.min(0x7fff_f000);
+    let mut at = if offset != 0 {
+        let at = uaccess::read_u64(offset)?;
+        if (at as i64) < 0 {
+            return Err(Errno::EINVAL);
+        }
+        at
+    } else {
+        *input.pos.lock()
+    };
+    let mut sent = 0;
+    let mut failed = None;
+    while sent < count {
+        let mut sink = UserIo::kernel(alloc::vec![0; (count - sent).min(PIECE)]);
+        let read = match input.file.read_at(&mut sink, at) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                failed = Some(e);
+                break;
+            }
+        };
+        let mut data = sink.into_kernel();
+        data.truncate(read);
+        match output.write(&mut UserIo::kernel(data)) {
+            Ok(n) => {
+                sent += n;
+                at += n as u64;
+                if n < read {
+                    break;
+                }
+            }
+            Err(e) => {
+                failed = Some(e);
+                break;
+            }
+        }
+    }
+    if offset != 0 {
+        uaccess::write_u64(offset, at)?;
+    } else {
+        *input.pos.lock() = at;
+    }
+    match failed {
+        Some(e) if sent == 0 => Err(e),
+        _ => Ok(sent),
+    }
+}

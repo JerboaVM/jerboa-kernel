@@ -4,6 +4,7 @@ use jk_core::abi::errno::Errno;
 use jk_hal::time::now_ns;
 
 use super::{Caller, SysResult, read_sigset};
+use crate::fs::pidfd::PidFd;
 use crate::process;
 use crate::signal::{
     self, AltStack, MINSIGSTKSZ, NSIG, SI_TKILL, SI_USER, SIGKILL, SIGSTOP, SS_DISABLE, SS_ONSTACK,
@@ -199,5 +200,69 @@ pub fn tgkill(c: &Caller, tgid: Option<usize>, tid: usize, sig: usize) -> SysRes
     }
     let sig = signal_number(sig)?;
     signal::send_thread(&target, SigInfo::user(sig, SI_TKILL, c.process.pid));
+    Ok(0)
+}
+
+/// `pidfd_open`: a descriptor of the process `pid`, closed on `exec`
+/// always, as on Linux.
+pub fn pidfd_open(c: &Caller, pid: usize, flags: usize) -> SysResult {
+    const PIDFD_NONBLOCK: usize = 0o4000;
+    const PIDFD_THREAD: usize = 0o200;
+    if flags & !(PIDFD_NONBLOCK | PIDFD_THREAD) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let pid = i32::try_from(pid)
+        .ok()
+        .filter(|p| *p > 0)
+        .ok_or(Errno::EINVAL)?;
+    let target = process::find(pid as u32).ok_or(Errno::ESRCH)?;
+    let status = crate::fs::O_RDWR | (flags & PIDFD_NONBLOCK) as u32;
+    c.process.files.install(
+        crate::fs::OpenFile::new(alloc::sync::Arc::new(PidFd::new(&target)), status),
+        true,
+        0,
+    )
+}
+
+/// The process a pidfd names; `EBADF` for another kind of descriptor.
+pub fn pidfd_pid(c: &Caller, fd: usize) -> Result<PidTarget, Errno> {
+    let file = c.process.files.get(fd)?;
+    let pidfd = file
+        .file
+        .as_any()
+        .downcast_ref::<PidFd>()
+        .ok_or(Errno::EBADF)?;
+    Ok(PidTarget {
+        pid: pidfd.pid,
+        alive: pidfd.process(),
+    })
+}
+
+pub struct PidTarget {
+    pub pid: u32,
+    pub alive: Option<alloc::sync::Arc<process::Process>>,
+}
+
+/// `pidfd_send_signal`: `kill` through a pidfd. A `siginfo` of the
+/// caller's own is not taken.
+pub fn pidfd_send_signal(
+    c: &Caller,
+    fd: usize,
+    sig: usize,
+    info: usize,
+    flags: usize,
+) -> SysResult {
+    if flags != 0 || info != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let target = pidfd_pid(c, fd)?;
+    let process = target.alive.ok_or(Errno::ESRCH)?;
+    if sig == 0 {
+        return Ok(0);
+    }
+    let sig = signal_number(sig)?;
+    if !process.ended() {
+        signal::send_process(&process, SigInfo::user(sig, SI_USER, c.process.pid));
+    }
     Ok(0)
 }

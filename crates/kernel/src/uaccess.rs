@@ -174,6 +174,10 @@ pub struct UserIo {
     /// The caller holds something that reading a file needs: a page that
     /// is not there fails the copy, and the caller brings it.
     atomic: bool,
+    /// A buffer of the kernel instead of the application's memory, for a
+    /// transfer between two files (`sendfile`). Its bytes from `done` on
+    /// are the ones still to move.
+    kernel: Option<Vec<u8>>,
 }
 
 /// Most pieces an `iovec` array may have (`IOV_MAX`).
@@ -191,7 +195,39 @@ impl UserIo {
             remaining: len,
             done: 0,
             atomic: false,
+            kernel: None,
         }
+    }
+
+    /// A buffer of the kernel: what is written to it lands in `buf`, what
+    /// is read from it comes from `buf`. [`UserIo::into_kernel`] gives it
+    /// back.
+    pub fn kernel(buf: Vec<u8>) -> Self {
+        let len = buf.len();
+        Self {
+            pieces: Vec::new(),
+            index: 0,
+            offset: 0,
+            remaining: len,
+            done: 0,
+            atomic: false,
+            kernel: Some(buf),
+        }
+    }
+
+    /// The buffer of [`UserIo::kernel`].
+    pub fn into_kernel(self) -> Vec<u8> {
+        self.kernel.unwrap_or_default()
+    }
+
+    /// The part of the kernel's buffer the next `len` bytes move through,
+    /// counted as moved.
+    fn kernel_span(&mut self, len: usize) -> core::ops::Range<usize> {
+        let n = len.min(self.remaining);
+        let start = self.done;
+        self.remaining -= n;
+        self.done += n;
+        start..start + n
     }
 
     /// The `count` pieces of the `iovec` array at `iov`.
@@ -217,6 +253,7 @@ impl UserIo {
             remaining: total.min(0x7fff_f000),
             done: 0,
             atomic: false,
+            kernel: None,
         })
     }
 
@@ -240,7 +277,7 @@ impl UserIo {
     /// Brings the page the next byte to transfer is in. Whether it is
     /// there now.
     pub fn fault_in(&self, write: bool) -> bool {
-        if self.remaining == 0 {
+        if self.remaining == 0 || self.kernel.is_some() {
             return false;
         }
         let mut offset = self.offset;
@@ -296,6 +333,14 @@ impl UserIo {
 
     /// Copies `data` to the application. Returns how much fit.
     pub fn put(&mut self, data: &[u8]) -> Result<usize, Errno> {
+        if self.kernel.is_some() {
+            let span = self.kernel_span(data.len());
+            let n = span.len();
+            if let Some(buf) = &mut self.kernel {
+                buf[span].copy_from_slice(&data[..n]);
+            }
+            return Ok(n);
+        }
         self.step(data.len(), true, |addr, at, n| {
             user::copy_out(addr, &data[at..at + n]).map_err(|_| Errno::EFAULT)
         })
@@ -304,6 +349,14 @@ impl UserIo {
     /// Copies `len` bytes of the frame at `pa`, from byte `off`, to the
     /// application.
     pub fn put_frame(&mut self, pa: PhysAddr, off: usize, len: usize) -> Result<usize, Errno> {
+        if self.kernel.is_some() {
+            let span = self.kernel_span(len);
+            let n = span.len();
+            if let Some(buf) = &mut self.kernel {
+                jk_hal::frame::read(pa, off, &mut buf[span]);
+            }
+            return Ok(n);
+        }
         self.step(len, true, |addr, at, n| {
             user::copy_out_frame(addr, pa, off + at, n).map_err(|_| Errno::EFAULT)
         })
@@ -312,6 +365,14 @@ impl UserIo {
     /// Fills `len` bytes of the frame at `pa`, from byte `off`, from the
     /// application. Returns how much there was.
     pub fn take_frame(&mut self, pa: PhysAddr, off: usize, len: usize) -> Result<usize, Errno> {
+        if self.kernel.is_some() {
+            let span = self.kernel_span(len);
+            let n = span.len();
+            if let Some(buf) = &self.kernel {
+                jk_hal::frame::write(pa, off, &buf[span]);
+            }
+            return Ok(n);
+        }
         self.step(len, false, |addr, at, n| {
             user::copy_in_frame(pa, off + at, addr, n).map_err(|_| Errno::EFAULT)
         })
@@ -319,6 +380,14 @@ impl UserIo {
 
     /// Fills `buf` from the application. Returns how much there was.
     pub fn take(&mut self, buf: &mut [u8]) -> Result<usize, Errno> {
+        if self.kernel.is_some() {
+            let span = self.kernel_span(buf.len());
+            let n = span.len();
+            if let Some(src) = &self.kernel {
+                buf[..n].copy_from_slice(&src[span]);
+            }
+            return Ok(n);
+        }
         self.step(buf.len(), false, |addr, at, n| {
             user::copy_in(&mut buf[at..at + n], addr).map_err(|_| Errno::EFAULT)
         })

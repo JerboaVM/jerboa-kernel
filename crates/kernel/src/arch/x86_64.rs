@@ -6,7 +6,12 @@ pub const NAME: &str = "x86_64";
 pub const ARCH: Arch = Arch::X86_64;
 /// `AT_HWCAP` on x86_64 is CPUID.1:EDX; programs read CPUID themselves,
 /// so the baseline every x86_64 CPU has is enough.
-pub const HWCAP: usize = 0x178b_fbff;
+const HWCAP: usize = 0x178b_fbff;
+
+/// `AT_HWCAP` and `AT_HWCAP2`.
+pub fn hwcaps() -> (usize, usize) {
+    (HWCAP, 0)
+}
 
 pub mod signal {
     //! Linux's `rt_sigframe` on x86_64:

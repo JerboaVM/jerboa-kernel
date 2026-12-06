@@ -4,9 +4,13 @@ use jk_core::abi::syscalls::Arch;
 
 pub const NAME: &str = "aarch64";
 pub const ARCH: Arch = Arch::Aarch64;
-/// `AT_HWCAP`: floating point and Advanced SIMD, which the kernel saves
-/// and restores. More is advertised once it is probed from the CPU.
-pub const HWCAP: usize = 0b11;
+/// `AT_HWCAP` and `AT_HWCAP2`: what the CPU's identification registers
+/// say, as a program that reads them is told.
+/// Read once: each identification register is a trap to the hypervisor.
+pub fn hwcaps() -> (usize, usize) {
+    static HWCAPS: jk_hal::sync::Once<(usize, usize)> = jk_hal::sync::Once::new();
+    *HWCAPS.call_once(jk_hal::cpu::user_hwcaps)
+}
 
 pub mod signal {
     //! Linux's `rt_sigframe` on ARM64:

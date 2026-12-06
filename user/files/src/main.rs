@@ -31,6 +31,12 @@ unsafe extern "C" {
     fn msync(addr: *mut c_void, len: usize, flags: i32) -> i32;
     fn sync_file_range(fd: i32, offset: i64, len: i64, flags: u32) -> i32;
     fn mremap(addr: *mut c_void, old: usize, new: usize, flags: i32, ...) -> *mut c_void;
+    fn sendfile(out_fd: i32, in_fd: i32, offset: *mut i64, count: usize) -> isize;
+    fn inotify_init1(flags: i32) -> i32;
+    fn inotify_add_watch(fd: i32, path: *const std::ffi::c_char, mask: u32) -> i32;
+    fn inotify_rm_watch(fd: i32, wd: i32) -> i32;
+    fn read(fd: i32, buf: *mut c_void, len: usize) -> isize;
+    fn close(fd: i32) -> i32;
 }
 
 const EFAULT: i32 = 14;
@@ -1065,6 +1071,247 @@ fn range_sync(root: &Path) {
     fs::remove_file(root.join("ranges")).unwrap();
 }
 
+/// `sendfile`, as a web server sends a file: to a socket, to another
+/// file, from where the file is or from an offset of its own.
+fn send_file(root: &Path) {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    let data = pattern(300 * 1024 + 17, 11);
+    fs::write(root.join("send"), &data).unwrap();
+    let mut from = File::open(root.join("send")).unwrap();
+    let errno = || std::io::Error::last_os_error().raw_os_error();
+
+    // To a socket, all of it, while the other end reads.
+    let (a, mut b) = UnixStream::pair().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut got = Vec::new();
+        b.read_to_end(&mut got).unwrap();
+        got
+    });
+    let mut sent = 0;
+    while sent < data.len() {
+        // SAFETY: two descriptors, and no offset: the file's own position.
+        let n = unsafe {
+            sendfile(
+                a.as_raw_fd(),
+                from.as_raw_fd(),
+                std::ptr::null_mut(),
+                1 << 20,
+            )
+        };
+        if n <= 0 {
+            break;
+        }
+        sent += n as usize;
+    }
+    drop(a);
+    let got = reader.join().unwrap();
+    check(
+        "sendfile moves a file to a socket, every byte in order",
+        sent == data.len() && got == data,
+    );
+    check(
+        "and the file's position is where it stopped",
+        from.stream_position().unwrap() == data.len() as u64,
+    );
+
+    // From an offset of its own: the file's position does not move.
+    from.seek(SeekFrom::Start(5)).unwrap();
+    let to = File::create(root.join("sent")).unwrap();
+    let mut offset: i64 = 1000;
+    // SAFETY: as above, with an offset the call reads and writes.
+    let n = unsafe { sendfile(to.as_raw_fd(), from.as_raw_fd(), &mut offset, 70_000) };
+    check(
+        "from an offset to another file, which gets those bytes",
+        n == 70_000 && fs::read(root.join("sent")).unwrap() == data[1000..71_000],
+    );
+    check(
+        "the offset moves and the file's position does not",
+        offset == 71_000 && from.stream_position().unwrap() == 5,
+    );
+    // Past the end: nothing, and no error.
+    let mut end = data.len() as i64;
+    // SAFETY: as above.
+    let n = unsafe { sendfile(to.as_raw_fd(), from.as_raw_fd(), &mut end, 10) };
+    check("past the end it sends nothing", n == 0);
+
+    // What has no positions cannot be sent from.
+    let (r, _other) = UnixStream::pair().unwrap();
+    // SAFETY: as above.
+    let (n, e) = unsafe {
+        (
+            sendfile(to.as_raw_fd(), r.as_raw_fd(), std::ptr::null_mut(), 10),
+            errno(),
+        )
+    };
+    check("from a socket it is EINVAL", n == -1 && e == Some(EINVAL));
+    fs::remove_file(root.join("send")).unwrap();
+    fs::remove_file(root.join("sent")).unwrap();
+}
+
+/// One `struct inotify_event`: watch, mask, cookie and name.
+type Event = (i32, u32, u32, String);
+
+/// Every event waiting on `fd`, which is non-blocking.
+fn events(fd: i32) -> Vec<Event> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        // SAFETY: a buffer of our own, and its length.
+        let n = unsafe { read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n <= 0 {
+            return out;
+        }
+        let mut at = 0;
+        while at < n as usize {
+            let word = |i: usize| u32::from_le_bytes(buf[at + i..at + i + 4].try_into().unwrap());
+            let len = word(12) as usize;
+            let name = &buf[at + 16..at + 16 + len];
+            let name = name.split(|b| *b == 0).next().unwrap_or_default();
+            out.push((
+                word(0) as i32,
+                word(4),
+                word(8),
+                String::from_utf8_lossy(name).into_owned(),
+            ));
+            at += 16 + len;
+        }
+    }
+}
+
+/// `inotify`, as a program that reloads its configuration uses it: a
+/// directory watched for names that come and go, a file for its writes.
+fn watches(root: &Path) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    const IN_MODIFY: u32 = 0x2;
+    const IN_ATTRIB: u32 = 0x4;
+    const IN_CLOSE_WRITE: u32 = 0x8;
+    const IN_MOVED_FROM: u32 = 0x40;
+    const IN_MOVED_TO: u32 = 0x80;
+    const IN_CREATE: u32 = 0x100;
+    const IN_DELETE: u32 = 0x200;
+    const IN_DELETE_SELF: u32 = 0x400;
+    const IN_IGNORED: u32 = 0x8000;
+    const IN_ONLYDIR: u32 = 0x0100_0000;
+    const IN_ISDIR: u32 = 0x4000_0000;
+    const IN_NONBLOCK: i32 = 0o4000;
+    const IN_CLOEXEC: i32 = 0o2000000;
+    const EAGAIN: i32 = 11;
+    let errno = || std::io::Error::last_os_error().raw_os_error();
+    let dir = root.join("watched");
+    fs::create_dir(&dir).unwrap();
+    let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).unwrap();
+
+    // SAFETY: plain calls on descriptors and strings of our own.
+    let fd = unsafe { inotify_init1(IN_NONBLOCK | IN_CLOEXEC) };
+    check("inotify_init1 gives a descriptor", fd >= 0);
+    let all = IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_ATTRIB | IN_DELETE_SELF;
+    // SAFETY: as above.
+    let wd = unsafe { inotify_add_watch(fd, c(&dir).as_ptr(), all | IN_ONLYDIR) };
+    check("a directory is watched", wd >= 1);
+    // SAFETY: as above.
+    let (n, e) = unsafe { (read(fd, [0u8; 64].as_mut_ptr().cast(), 64), errno()) };
+    check(
+        "with nothing done, a read is EAGAIN",
+        n == -1 && e == Some(EAGAIN),
+    );
+
+    fs::write(dir.join("a.conf"), b"one").unwrap();
+    fs::create_dir(dir.join("sub")).unwrap();
+    fs::rename(dir.join("a.conf"), dir.join("b.conf")).unwrap();
+    fs::remove_file(dir.join("b.conf")).unwrap();
+    fs::remove_dir(dir.join("sub")).unwrap();
+    let got = events(fd);
+    let names: Vec<(u32, &str)> = got.iter().map(|e| (e.1, e.3.as_str())).collect();
+    check(
+        "it is told of a file and a directory made, a rename and two removals, in order",
+        names
+            == [
+                (IN_CREATE, "a.conf"),
+                (IN_CREATE | IN_ISDIR, "sub"),
+                (IN_MOVED_FROM, "a.conf"),
+                (IN_MOVED_TO, "b.conf"),
+                (IN_DELETE, "b.conf"),
+                (IN_DELETE | IN_ISDIR, "sub"),
+            ],
+    );
+    check(
+        "every event is of the watch, and a rename's two halves share a cookie",
+        got.iter().all(|e| e.0 == wd) && got[2].2 != 0 && got[2].2 == got[3].2,
+    );
+
+    // The same file watched again keeps its number; a file is told of its
+    // own writes and of its close.
+    fs::write(dir.join("c.conf"), b"x").unwrap();
+    // SAFETY: as above.
+    let again = unsafe { inotify_add_watch(fd, c(&dir).as_ptr(), all) };
+    check("watching it again keeps the number", again == wd);
+    // SAFETY: as above.
+    let file_wd = unsafe {
+        inotify_add_watch(
+            fd,
+            c(&dir.join("c.conf")).as_ptr(),
+            IN_MODIFY | IN_CLOSE_WRITE,
+        )
+    };
+    // SAFETY: as above.
+    let (bad, e) = unsafe {
+        (
+            inotify_add_watch(fd, c(&dir.join("c.conf")).as_ptr(), IN_MODIFY | IN_ONLYDIR),
+            errno(),
+        )
+    };
+    check(
+        "IN_ONLYDIR on a file is ENOTDIR",
+        bad == -1 && e == Some(ENOTDIR),
+    );
+    let _ = events(fd);
+    {
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("c.conf"))
+            .unwrap();
+        f.write_all(b"y").unwrap();
+    }
+    let got = events(fd);
+    check(
+        "a write and a close of the file are told to its watch",
+        got.iter().any(|e| e.0 == file_wd && e.1 == IN_MODIFY)
+            && got.iter().any(|e| e.0 == file_wd && e.1 == IN_CLOSE_WRITE),
+    );
+
+    // Removing a watch says IN_IGNORED, and a second time is EINVAL.
+    // SAFETY: as above.
+    let removed = unsafe { inotify_rm_watch(fd, file_wd) };
+    // SAFETY: as above.
+    let (twice, e) = unsafe { (inotify_rm_watch(fd, file_wd), errno()) };
+    let got = events(fd);
+    check(
+        "a watch removed says IN_IGNORED once, and cannot be removed again",
+        removed == 0
+            && got.iter().any(|e| e.0 == file_wd && e.1 == IN_IGNORED)
+            && twice == -1
+            && e == Some(EINVAL),
+    );
+
+    // A directory removed tells its own watch, which then ends.
+    fs::remove_file(dir.join("c.conf")).unwrap();
+    fs::remove_dir(&dir).unwrap();
+    let got = events(fd);
+    check(
+        "the watched directory's removal is IN_DELETE_SELF and then IN_IGNORED",
+        got.iter()
+            .map(|e| (e.0, e.1))
+            .rev()
+            .take(2)
+            .collect::<Vec<_>>()
+            == [(wd, IN_IGNORED), (wd, IN_DELETE_SELF)],
+    );
+    // SAFETY: our descriptor.
+    unsafe { close(fd) };
+}
+
 fn main() {
     let root = PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| "/work".into()));
     let _ = fs::remove_dir_all(&root);
@@ -1091,6 +1338,8 @@ fn main() {
     errors(&root);
     short_write(&root);
     range_sync(&root);
+    send_file(&root);
+    watches(&root);
     attributes(&root);
     threads(&root);
     // For whoever reads the disk after the VM is gone.

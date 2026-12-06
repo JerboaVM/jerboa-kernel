@@ -100,6 +100,153 @@ unsafe extern "C" {
     -> *mut c_void;
     fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
     fn __errno_location() -> *mut i32;
+    fn timer_create(clock: i32, event: *const SigEvent, id: *mut usize) -> i32;
+    fn timer_settime(id: usize, flags: i32, new: *const ITimerSpec, old: *mut ITimerSpec) -> i32;
+    fn timer_gettime(id: usize, value: *mut ITimerSpec) -> i32;
+    fn timer_getoverrun(id: usize) -> i32;
+    fn timer_delete(id: usize) -> i32;
+    fn clock_gettime(clock: i32, ts: *mut TimeSpec) -> i32;
+}
+
+/// `struct sigevent`.
+#[repr(C)]
+struct SigEvent {
+    value: usize,
+    signo: i32,
+    notify: i32,
+    tid: i32,
+    _pad: [i32; 11],
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ITimerSpec {
+    interval: TimeSpec,
+    value: TimeSpec,
+}
+
+fn spec_ms(ms: i64, interval_ms: i64) -> ITimerSpec {
+    ITimerSpec {
+        interval: TimeSpec {
+            sec: interval_ms / 1000,
+            nsec: interval_ms % 1000 * 1_000_000,
+        },
+        value: TimeSpec {
+            sec: ms / 1000,
+            nsec: ms % 1000 * 1_000_000,
+        },
+    }
+}
+
+fn clock_ns(clock: i32) -> i64 {
+    let mut ts = TimeSpec::default();
+    unsafe { clock_gettime(clock, &mut ts) };
+    ts.sec * 1_000_000_000 + ts.nsec
+}
+
+/// POSIX timers, as HAProxy's watchdog and the C library's own timers use
+/// them: a signal with the timer's value, overruns counted while it waits,
+/// and a timer on the thread's CPU time that idleness does not fire.
+fn posix_timers() {
+    const SIGEV_SIGNAL: i32 = 0;
+    const CLOCK_MONOTONIC: i32 = 1;
+    const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+    const SI_TIMER: i32 = -2;
+    const EINVAL: i32 = 22;
+    let mask = set_of(&[SIGUSR1]);
+    unsafe { pthread_sigmask(SIG_BLOCK, &mask, std::ptr::null_mut()) };
+    let event = SigEvent {
+        value: 0x5eed,
+        signo: SIGUSR1,
+        notify: SIGEV_SIGNAL,
+        tid: 0,
+        _pad: [0; 11],
+    };
+    let take = |ms: i64| {
+        let mut info: SigInfo = unsafe { std::mem::zeroed() };
+        let wait = TimeSpec {
+            sec: ms / 1000,
+            nsec: ms % 1000 * 1_000_000,
+        };
+        let got = unsafe { sigtimedwait(&mask, &mut info, &wait) };
+        (got, info)
+    };
+
+    let mut id = 0usize;
+    let made = unsafe { timer_create(CLOCK_MONOTONIC, &event, &mut id) };
+    check("timer_create makes a timer", made == 0);
+    let mut now = ITimerSpec::default();
+    unsafe { timer_gettime(id, &mut now) };
+    check(
+        "a new timer is disarmed",
+        now.value.sec == 0 && now.value.nsec == 0,
+    );
+    unsafe { timer_settime(id, 0, &spec_ms(10, 0), std::ptr::null_mut()) };
+    let (got, info) = take(2000);
+    check(
+        "it fires once with SI_TIMER, its id and its value",
+        got == SIGUSR1
+            && info.code == SI_TIMER
+            && info.first as u32 as usize == id
+            && info._rest[0] == 0x5eed,
+    );
+    let (got, _) = take(50);
+    check("and only once", got == -1);
+
+    // Every millisecond, with the signal left waiting: one signal, the
+    // rest counted.
+    unsafe { timer_settime(id, 0, &spec_ms(1, 1), std::ptr::null_mut()) };
+    thread::sleep(Duration::from_millis(60));
+    let (got, _) = take(1000);
+    let overrun = unsafe { timer_getoverrun(id) };
+    check(
+        "a periodic timer's signal that waited counts the overruns",
+        got == SIGUSR1 && overrun >= 20,
+    );
+    let mut before = ITimerSpec::default();
+    unsafe { timer_settime(id, 0, &spec_ms(5000, 0), &mut before) };
+    unsafe { timer_gettime(id, &mut now) };
+    check(
+        "timer_settime says what was set before, timer_gettime what is left",
+        before.interval.nsec == 1_000_000
+            && now.value.sec <= 5
+            && (now.value.sec > 0 || now.value.nsec > 0)
+            && now.interval.sec == 0
+            && now.interval.nsec == 0,
+    );
+    unsafe { timer_delete(id) };
+    let gone = unsafe { timer_settime(id, 0, &spec_ms(1, 0), std::ptr::null_mut()) };
+    check("a deleted timer is EINVAL", gone == -1 && errno() == EINVAL);
+    let _ = take(0);
+
+    // On the thread's CPU time: asleep it does not fire; busy it does,
+    // once the thread has used that much.
+    let made = unsafe { timer_create(CLOCK_THREAD_CPUTIME_ID, &event, &mut id) };
+    unsafe { timer_settime(id, 0, &spec_ms(30, 0), std::ptr::null_mut()) };
+    thread::sleep(Duration::from_millis(100));
+    let (idle, _) = take(0);
+    check(
+        "a timer on the thread's CPU time does not fire while it sleeps",
+        made == 0 && idle == -1,
+    );
+    let start = clock_ns(CLOCK_THREAD_CPUTIME_ID);
+    let wall = Instant::now();
+    let mut pending = SigSet([0; 16]);
+    while wall.elapsed() < Duration::from_secs(5) {
+        unsafe { sigpending(&mut pending) };
+        if pending.0[0] & mask.0[0] != 0 {
+            break;
+        }
+        std::hint::black_box((0..1000).sum::<u64>());
+    }
+    let used = clock_ns(CLOCK_THREAD_CPUTIME_ID) - start;
+    let (got, info) = take(0);
+    check(
+        "and fires once it has run for that long",
+        got == SIGUSR1 && info.code == SI_TIMER && used >= 25_000_000,
+    );
+    unsafe { timer_delete(id) };
+    unsafe { pthread_sigmask(SIG_UNBLOCK, &mask, std::ptr::null_mut()) };
 }
 
 fn errno() -> i32 {
@@ -517,6 +664,8 @@ fn main() {
         RUNS.load(Ordering::SeqCst) == 1,
     );
     unsafe { pthread_sigmask(SIG_UNBLOCK, &set_of(&[SIGUSR2]), std::ptr::null_mut()) };
+
+    posix_timers();
 
     println!("signals: ok");
 }

@@ -192,13 +192,19 @@ pub fn waitid(
     const P_ALL: usize = 0;
     const P_PID: usize = 1;
     const P_PGID: usize = 2;
+    const P_PIDFD: usize = 3;
     if options & !(WNOHANG | WUNTRACED | WEXITED | WCONTINUED | WNOWAIT | WKINDS) != 0
         || options & (WEXITED | WUNTRACED | WCONTINUED) == 0
     {
         return Err(Errno::EINVAL);
     }
-    let id = u32::try_from(id).map_err(|_| Errno::EINVAL)?;
+    let id = if kind == P_PIDFD {
+        super::sig::pidfd_pid(c, id)?.pid
+    } else {
+        u32::try_from(id).map_err(|_| Errno::EINVAL)?
+    };
     let which = match kind {
+        P_PIDFD => Which::Pid(id),
         P_ALL => Which::Any,
         P_PID => Which::Pid(id),
         P_PGID if id == 0 => Which::Group(c.process.pgid.load(Ordering::Relaxed)),

@@ -24,8 +24,10 @@ pub mod devices;
 pub mod disk;
 pub mod epoll;
 pub mod eventfd;
+pub mod inotify;
 pub mod lock;
 pub mod mount;
+pub mod pidfd;
 pub mod pipe;
 pub mod share;
 pub mod signalfd;
@@ -219,6 +221,16 @@ impl Drop for OpenFile {
     fn drop(&mut self) {
         // The locks it held are for nobody now.
         lock::closed(self);
+        if inotify::active()
+            && let Some(node) = self.file.node()
+        {
+            let how = if self.flags() & O_ACCMODE != 0 {
+                inotify::IN_CLOSE_WRITE
+            } else {
+                inotify::IN_CLOSE_NOWRITE
+            };
+            inotify::tell(node.key(), how, 0, &[]);
+        }
     }
 }
 

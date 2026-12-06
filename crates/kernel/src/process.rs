@@ -149,6 +149,8 @@ pub struct Process {
     pub cwd: SpinLock<Option<Cwd>>,
     /// The `ITIMER_REAL` timer, once the program has used it.
     pub itimer: SpinLock<Option<Arc<Periodic>>>,
+    /// Its POSIX timers, which a copy made by `fork` does not have.
+    pub timers: crate::timers::Timers,
     /// CPU time of the threads that have ended.
     pub dead_cpu_ns: AtomicU64,
     /// Set once the process is ending; its threads leave at their next
@@ -261,6 +263,7 @@ impl Process {
             umask: AtomicU32::new(0o022),
             cwd: SpinLock::new(None),
             itimer: SpinLock::new(None),
+            timers: crate::timers::Timers::default(),
             dead_cpu_ns: AtomicU64::new(0),
             exiting: AtomicBool::new(false),
             exit_code: AtomicI32::new(0),
@@ -308,6 +311,7 @@ impl Process {
             umask: AtomicU32::new(self.umask.load(Ordering::Relaxed)),
             cwd: SpinLock::new(self.cwd.lock().clone()),
             itimer: SpinLock::new(None),
+            timers: crate::timers::Timers::default(),
             dead_cpu_ns: AtomicU64::new(0),
             exiting: AtomicBool::new(false),
             exit_code: AtomicI32::new(0),
@@ -651,6 +655,7 @@ pub fn exit_current_thread() -> ! {
         // Stop the timer before the process goes: it holds no reference
         // to it, but there is nobody left to signal.
         process.itimer.lock().take();
+        process.timers.clear();
         process.files.close_all();
         crate::fs::lock::process_gone(process.pid);
         if process.is_first() {

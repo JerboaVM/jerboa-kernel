@@ -32,6 +32,7 @@ use crate::sched::wait::WaitQueue;
 use buf::Bytes;
 
 pub mod buf;
+pub mod netlink;
 pub mod socket;
 pub mod tcp;
 pub mod udp;
@@ -101,6 +102,32 @@ static IP_ID: AtomicU16 = AtomicU16::new(1);
 
 fn ifaces() -> &'static [Iface] {
     IFACES.get().map_or(&[], |v| v.as_slice())
+}
+
+/// The interfaces as route netlink tells a program about them: the
+/// loopback first, then each card that has an address, as `ethN`.
+pub fn links() -> Vec<jk_core::netlink::Link> {
+    let mut links = alloc::vec![jk_core::netlink::Link {
+        index: 1,
+        name: String::from("lo"),
+        mac: None,
+        mtu: 65536,
+        addr: [127, 0, 0, 1],
+        prefix: 8,
+        gateway: None,
+    }];
+    for (i, iface) in ifaces().iter().enumerate() {
+        links.push(jk_core::netlink::Link {
+            index: i as u32 + 2,
+            name: alloc::format!("eth{i}"),
+            mac: Some(iface.nic.mac()),
+            mtu: iface.mtu as u32,
+            addr: iface.addr,
+            prefix: iface.prefix,
+            gateway: iface.gateway,
+        });
+    }
+    links
 }
 
 /// The DNS servers the host named.

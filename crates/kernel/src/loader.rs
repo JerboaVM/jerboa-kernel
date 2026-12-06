@@ -124,6 +124,7 @@ const AT_EUID: usize = 12;
 const AT_GID: usize = 13;
 const AT_EGID: usize = 14;
 const AT_HWCAP: usize = 16;
+const AT_HWCAP2: usize = 26;
 const AT_CLKTCK: usize = 17;
 const AT_SECURE: usize = 23;
 const AT_RANDOM: usize = 25;
@@ -351,6 +352,7 @@ pub fn load(
     let vdso = crate::vdso::map(space).map_err(LoadError::Map)?;
     let entry = interpreter.as_ref().map_or(program.entry, |i| i.entry);
     let (uid, gid) = crate::process::starts_as();
+    let (hwcap, hwcap2) = crate::arch::hwcaps();
     let aux = [
         (AT_PHDR, program.phdr),
         (AT_PHENT, 56),
@@ -362,7 +364,8 @@ pub fn load(
         (AT_EUID, uid as usize),
         (AT_GID, gid as usize),
         (AT_EGID, gid as usize),
-        (AT_HWCAP, crate::arch::HWCAP),
+        (AT_HWCAP, hwcap),
+        (AT_HWCAP2, hwcap2),
         (AT_CLKTCK, 100),
         (AT_SECURE, 0),
         (AT_SYSINFO_EHDR, vdso.image),

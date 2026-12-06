@@ -23,6 +23,7 @@ pub mod filelock;
 pub mod layout;
 pub mod manifest;
 pub mod net;
+pub mod netlink;
 pub mod p9;
 pub mod pci;
 pub mod runset;

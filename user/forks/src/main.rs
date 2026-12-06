@@ -116,6 +116,101 @@ unsafe extern "C" {
     fn setuid(uid: u32) -> i32;
     fn setgroups(count: usize, list: *const u32) -> i32;
     fn __errno_location() -> *mut i32;
+    fn syscall(number: i64, ...) -> i64;
+}
+
+const SYS_PIDFD_OPEN: i64 = 434;
+const SYS_PIDFD_SEND_SIGNAL: i64 = 424;
+const P_PIDFD: i32 = 3;
+
+fn pidfd_open(pid: i32) -> i32 {
+    // SAFETY: numbers only.
+    unsafe { syscall(SYS_PIDFD_OPEN, i64::from(pid), 0i64) as i32 }
+}
+
+fn pidfd_send_signal(fd: i32, sig: i32) -> i64 {
+    // SAFETY: numbers only; no siginfo.
+    unsafe {
+        syscall(
+            SYS_PIDFD_SEND_SIGNAL,
+            i64::from(fd),
+            i64::from(sig),
+            0i64,
+            0i64,
+        )
+    }
+}
+
+/// Processes by descriptor, as Go 1.23 and later use them to wait for
+/// and signal what they start.
+fn pidfds() {
+    // The checks Go makes on itself at start: a descriptor of itself,
+    // which waitid refuses with ECHILD, and a signal 0 through it.
+    // SAFETY: plain calls.
+    let own = pidfd_open(unsafe { getpid() });
+    check("pidfd_open names this process", own >= 0);
+    // SAFETY: as above.
+    let waited = unsafe { waitid(P_PIDFD, own as u32, std::ptr::null_mut(), WEXITED | WNOHANG) };
+    check(
+        "waitid through it is ECHILD: no process is its own child",
+        waited == -1 && errno() == ECHILD,
+    );
+    check(
+        "a signal 0 through it is taken",
+        pidfd_send_signal(own, 0) == 0,
+    );
+
+    let (r, w) = make_pipe();
+    let child = spawn(|| {
+        let mut byte = [0u8; 1];
+        get(r, &mut byte);
+        5
+    });
+    let fd = pidfd_open(child);
+    let mut ready = PollFd {
+        fd,
+        events: 1,
+        revents: 0,
+    };
+    // SAFETY: one PollFd of this function.
+    check(
+        "a running child's descriptor is not readable",
+        fd >= 0 && unsafe { poll(&mut ready, 1, 0) } == 0,
+    );
+    put(w, b"x");
+    // SAFETY: an info of this function.
+    let mut info: SigInfo = unsafe { std::mem::zeroed() };
+    let ended = unsafe { waitid(P_PIDFD, fd as u32, &mut info, WEXITED) };
+    check(
+        "waitid through it gives the child's end",
+        ended == 0 && info.pid == child && info.code == CLD_EXITED && info.status == 5,
+    );
+    check(
+        "after which it names nobody",
+        pidfd_send_signal(fd, SIGTERM) == -1 && errno() == ESRCH,
+    );
+
+    let sleeper = spawn(|| {
+        // SAFETY: waits for a signal.
+        unsafe { pause() };
+        0
+    });
+    let fd = pidfd_open(sleeper);
+    check(
+        "a signal through a descriptor ends the child",
+        pidfd_send_signal(fd, SIGTERM) == 0 && wait_for(sleeper) == (0, SIGTERM),
+    );
+    check(
+        "a process that is not there has no descriptor",
+        pidfd_open(999_999) == -1 && errno() == ESRCH,
+    );
+    // SAFETY: descriptors of this function.
+    unsafe {
+        close(own);
+        close(fd);
+        close(r);
+        close(w);
+    }
 }
 
 fn errno() -> i32 {
@@ -693,5 +788,6 @@ fn main() {
         "two hundred copies later the memory is back",
         before.saturating_sub(after) < 64,
     );
+    pidfds();
     println!("forks: ok");
 }

@@ -11,6 +11,7 @@ use jk_core::p9;
 
 use super::{Caller, SysResult};
 use crate::fs::disk::{self, DiskFile, Found, Locked, NAME_MAX, ROOT, Target, Tree, Volume, errno};
+use crate::fs::inotify;
 use crate::fs::share::{self, Pos, Share, ShareFile};
 use crate::fs::{
     self, File, O_ACCMODE, O_CLOEXEC, O_CREAT, O_EXCL, O_NONBLOCK, O_TRUNC, OpenFile, devices,
@@ -170,6 +171,17 @@ fn same_place(
     }
 }
 
+/// Tells the watches of a file that lost a name: it is gone with its
+/// last one, and its link count changed otherwise.
+fn told_gone(vol: &Locked, ino: u32, last: bool) {
+    let what = if last {
+        inotify::IN_DELETE_SELF
+    } else {
+        inotify::IN_ATTRIB
+    };
+    inotify::tell(vol.key(ino), what, 0, &[]);
+}
+
 /// The last name of a path that must name something new or something to
 /// remove: the root, `.` and `..` have none.
 fn leaf(found: &Found) -> Result<&[u8], Errno> {
@@ -262,6 +274,7 @@ pub fn open(c: &Caller, dirfd: usize, path: usize, flags: usize, mode: usize) ->
                         now,
                     )
                     .map_err(errno)?;
+                inotify::tell(vol.key(found.parent), inotify::IN_CREATE, 0, &found.name);
                 (ino, S_IFREG)
             }
             None => return Err(Errno::ENOENT),
@@ -500,6 +513,12 @@ pub fn mkdir(c: &Caller, dirfd: usize, path: usize, mode: usize) -> SysResult {
                 time::realtime_ns(),
             )
             .map_err(errno)?;
+        inotify::tell(
+            vol.key(found.parent),
+            inotify::IN_CREATE | inotify::IN_ISDIR,
+            0,
+            name,
+        );
         Ok(0)
     };
     with_place(c, dirfd, &path, false, on_disk, in_share)
@@ -551,6 +570,16 @@ pub fn unlink(c: &Caller, dirfd: usize, path: usize, flags: usize) -> SysResult 
             .fs
             .unlink(found.parent, &found.name, directory, time::realtime_ns())
             .map_err(errno)?;
+        if inotify::active() {
+            let dir = if directory { inotify::IN_ISDIR } else { 0 };
+            inotify::tell(
+                vol.key(found.parent),
+                inotify::IN_DELETE | dir,
+                0,
+                &found.name,
+            );
+            told_gone(vol, gone.ino, gone.last);
+        }
         if gone.last {
             vol.orphaned(gone.ino)?;
         }
@@ -632,6 +661,30 @@ pub fn rename(
             time::realtime_ns(),
         )
         .map_err(errno)?;
+    if inotify::active() {
+        let dir = if kind == S_IFDIR {
+            inotify::IN_ISDIR
+        } else {
+            0
+        };
+        let cookie = inotify::cookie();
+        inotify::tell(
+            vol.key(from.parent),
+            inotify::IN_MOVED_FROM | dir,
+            cookie,
+            &from.name,
+        );
+        inotify::tell(
+            vol.key(to.parent),
+            inotify::IN_MOVED_TO | dir,
+            cookie,
+            &to.name,
+        );
+        inotify::tell(vol.key(source), inotify::IN_MOVE_SELF, 0, &[]);
+        if let Some(gone) = &replaced {
+            told_gone(&vol, gone.ino, gone.last);
+        }
+    }
     if let Some(gone) = replaced.filter(|gone| gone.last) {
         vol.orphaned(gone.ino)?;
     }
@@ -680,6 +733,8 @@ pub fn link(
     vol.fs
         .link(ino, to.parent, &to.name, time::realtime_ns())
         .map_err(errno)?;
+    inotify::tell(vol.key(to.parent), inotify::IN_CREATE, 0, &to.name);
+    inotify::tell(vol.key(ino), inotify::IN_ATTRIB, 0, &[]);
     Ok(0)
 }
 
@@ -709,6 +764,7 @@ pub fn symlink(c: &Caller, target: usize, dirfd: usize, path: usize) -> SysResul
                 time::realtime_ns(),
             )
             .map_err(errno)?;
+        inotify::tell(vol.key(found.parent), inotify::IN_CREATE, 0, &found.name);
         Ok(0)
     };
     with_place(c, dirfd, &path, false, on_disk, in_share)
@@ -1333,4 +1389,49 @@ pub fn getcwd(c: &Caller, buf: usize, len: usize) -> SysResult {
     }
     uaccess::write(buf, &path)?;
     Ok(path.len())
+}
+
+/// `inotify_add_watch`: what the path names, on a volume, is watched by
+/// the instance `fd`. In a folder of the host the watch is made and says
+/// nothing.
+pub fn inotify_add_watch(c: &Caller, fd: usize, path: usize, mask: usize) -> SysResult {
+    let file = c.process.files.get(fd)?;
+    let instance = file
+        .file
+        .as_any()
+        .downcast_ref::<inotify::Inotify>()
+        .ok_or(Errno::EINVAL)?;
+    let path = read_path(path)?;
+    let mask = mask as u32;
+    let follow = mask & inotify::IN_DONT_FOLLOW == 0;
+    let (key, is_dir) = with_place(
+        c,
+        AT_FDCWD,
+        &path,
+        follow,
+        |vol, found| {
+            let (ino, kind) = found.entry.ok_or(Errno::ENOENT)?;
+            Ok((vol.key(ino), kind == S_IFDIR))
+        },
+        |pos| {
+            let kind = pos.kind().ok_or(Errno::ENOENT)?;
+            // A key no volume has: the address of the folder, and the
+            // largest inode.
+            Ok((
+                (Arc::as_ptr(&pos.share) as usize, u32::MAX),
+                kind == S_IFDIR,
+            ))
+        },
+    )?;
+    instance.add(key, mask, is_dir).map(|wd| wd as usize)
+}
+
+pub fn inotify_rm_watch(c: &Caller, fd: usize, wd: usize) -> SysResult {
+    let file = c.process.files.get(fd)?;
+    let instance = file
+        .file
+        .as_any()
+        .downcast_ref::<inotify::Inotify>()
+        .ok_or(Errno::EINVAL)?;
+    instance.remove(wd as i32).map(|()| 0)
 }

@@ -35,6 +35,7 @@ pub mod signal;
 pub mod sync;
 pub mod syscall;
 pub mod time;
+pub mod timers;
 pub mod trap;
 pub mod uaccess;
 mod vdso;

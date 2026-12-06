@@ -7,6 +7,7 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"runtime"
 	"sort"
@@ -23,7 +24,28 @@ func check(what string, ok bool) {
 	fmt.Println("ok:", what)
 }
 
+// What route netlink tells Go about the machine: the loopback and one
+// card, with the address the host gave it.
+func interfaces() {
+	ifs, err := net.Interfaces()
+	check("the interfaces can be listed", err == nil && len(ifs) == 2)
+	lo, eth := ifs[0], ifs[1]
+	check("the first is the loopback, up", lo.Name == "lo" && lo.Flags&net.FlagLoopback != 0 && lo.Flags&net.FlagUp != 0)
+	check("the second is the card, with its hardware address", eth.Name == "eth0" && len(eth.HardwareAddr) == 6 && eth.MTU >= 576 && eth.Flags&net.FlagUp != 0)
+	addrs, err := eth.Addrs()
+	check("the card has the address the host gave", err == nil && len(addrs) == 1 && addrs[0].String() == "10.0.2.15/24")
+	all, err := net.InterfaceAddrs()
+	check("every address of the machine", err == nil && len(all) == 2)
+	byName, err := net.InterfaceByName("eth0")
+	check("an interface by its name", err == nil && byName.Index == 2)
+	fmt.Println("go: ok")
+	os.Exit(7)
+}
+
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "interfaces" {
+		interfaces()
+	}
 	fmt.Printf("go: %s on %s/%s, %d CPUs\n", runtime.Version(), runtime.GOOS, runtime.GOARCH, runtime.NumCPU())
 	check("the runtime sees its CPUs", runtime.NumCPU() >= 1)
 	check("arguments and environment arrive", len(os.Args) >= 1 && os.Getenv("GREETING") == "hola")

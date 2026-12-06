@@ -50,6 +50,14 @@ impl TrapFrame {
         self.pc as usize
     }
 
+    /// Sets a general register; 31 is the zero register, and writing it
+    /// does nothing.
+    pub(crate) fn set_x(&mut self, reg: usize, value: u64) {
+        if let Some(x) = self.x.get_mut(reg) {
+            *x = value;
+        }
+    }
+
     /// Sets the user program counter.
     pub fn set_pc(&mut self, pc: usize) {
         self.pc = pc as u64;
@@ -197,6 +205,7 @@ extern "C" fn jk_hal_el0_sync(frame: &mut TrapFrame) {
     cpu::irq_enable();
     match esr >> 26 {
         0x15 => upcall::jk_syscall(frame),
+        0x18 if super::idregs::emulate(frame, esr) => {}
         0x20 => upcall::jk_user_fault(frame, abort_fault(esr, far, true)),
         0x24 => upcall::jk_user_fault(frame, abort_fault(esr, far, false)),
         0x22 | 0x26 => upcall::jk_user_fault(frame, Fault::Alignment),

@@ -11,6 +11,7 @@ use crate::paging::Prot;
 use crate::sync::Once;
 
 mod gic;
+pub(crate) mod idregs;
 mod start;
 mod trap;
 

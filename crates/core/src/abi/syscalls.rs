@@ -56,6 +56,7 @@ syscalls! {
     Preadv, "preadv", Some(295), Some(69), Full, "";
     Pwrite64, "pwrite64", Some(18), Some(68), Partial, "with O_APPEND it writes at the offset given, where Linux appends";
     Pwritev, "pwritev", Some(296), Some(70), Partial, "as pwrite64";
+    Sendfile, "sendfile", Some(40), Some(71), Partial, "the file read from must have positions, as before Linux 5.12";
     Lseek, "lseek", Some(8), Some(62), Partial, "SEEK_DATA and SEEK_HOLE report no holes";
     Close, "close", Some(3), Some(57), Full, "";
     CloseRange, "close_range", Some(436), Some(436), Partial, "CLOSE_RANGE_UNSHARE is refused";
@@ -70,6 +71,10 @@ syscalls! {
     Signalfd, "signalfd", Some(282), None, Full, "";
     Signalfd4, "signalfd4", Some(289), Some(74), Full, "";
     Eventfd2, "eventfd2", Some(290), Some(19), Full, "";
+    InotifyInit, "inotify_init", Some(253), None, Full, "";
+    InotifyInit1, "inotify_init1", Some(294), Some(26), Full, "";
+    InotifyAddWatch, "inotify_add_watch", Some(254), Some(27), Partial, "on a volume; a watch in a folder of the host is made and tells nothing, and a directory is not told of writes to the files in it";
+    InotifyRmWatch, "inotify_rm_watch", Some(255), Some(28), Full, "";
     Open, "open", Some(2), None, Partial, "FIFOs, sockets and device nodes on disk cannot be opened; O_TMPFILE, O_PATH and O_DIRECT are not offered";
     Openat, "openat", Some(257), Some(56), Partial, "as open";
     Creat, "creat", Some(85), None, Full, "";
@@ -136,7 +141,7 @@ syscalls! {
     TimerfdSettime, "timerfd_settime", Some(286), Some(86), Partial, "TFD_TIMER_CANCEL_ON_SET has no effect: the wall clock is never stepped";
     TimerfdGettime, "timerfd_gettime", Some(287), Some(87), Full, "";
     // Sockets.
-    Socket, "socket", Some(41), Some(198), Partial, "TCP and UDP over IPv4; an AF_INET6 socket takes the IPv4 addresses written as IPv6 (::, ::1, ::ffff:a.b.c.d) and no other; Unix sockets of the three kinds; no raw sockets, no netlink";
+    Socket, "socket", Some(41), Some(198), Partial, "TCP and UDP over IPv4; an AF_INET6 socket takes the IPv4 addresses written as IPv6 (::, ::1, ::ffff:a.b.c.d) and no other; Unix sockets of the three kinds; route netlink, which answers what interfaces, addresses and routes the machine has and changes none; no raw sockets";
     Socketpair, "socketpair", Some(53), Some(199), Partial, "AF_UNIX";
     Bind, "bind", Some(49), Some(200), Partial, "one UDP socket per port; a TCP port somebody listens on is taken whatever SO_REUSEADDR says";
     Listen, "listen", Some(50), Some(201), Full, "";
@@ -179,7 +184,9 @@ syscalls! {
     Clone, "clone", Some(56), Some(220), Partial, "threads (CLONE_VM with CLONE_THREAD and CLONE_SIGHAND), and with the fork capability a copy of the process (none of the three); no vfork, no namespaces";
     Fork, "fork", Some(57), None, Partial, "ENOSYS without the fork capability";
     Wait4, "wait4", Some(61), Some(260), Partial, "children that ended; none is ever reported stopped or continued";
-    Waitid, "waitid", Some(247), Some(95), Partial, "P_ALL, P_PID and P_PGID with WEXITED; no pidfd";
+    Waitid, "waitid", Some(247), Some(95), Partial, "P_ALL, P_PID, P_PGID and P_PIDFD with WEXITED";
+    PidfdOpen, "pidfd_open", Some(434), Some(434), Partial, "readable once the process ends, but an epoll on it is not woken by the end";
+    PidfdSendSignal, "pidfd_send_signal", Some(424), Some(424), Partial, "no siginfo of the caller's";
     Clone3, "clone3", Some(435), Some(435), Stub, "ENOSYS: C libraries fall back to clone";
     Futex, "futex", Some(202), Some(98), Partial, "WAIT, WAKE, REQUEUE, CMP_REQUEUE, WAIT_BITSET and WAKE_BITSET, in a process and across processes on shared memory; no priority inheritance, no WAKE_OP";
     SetTidAddress, "set_tid_address", Some(218), Some(96), Full, "";
@@ -246,6 +253,11 @@ syscalls! {
     Setitimer, "setitimer", Some(38), Some(103), Partial, "ITIMER_REAL only";
     Getitimer, "getitimer", Some(36), Some(102), Partial, "ITIMER_REAL only";
     Alarm, "alarm", Some(37), None, Full, "";
+    TimerCreate, "timer_create", Some(222), Some(107), Partial, "SIGEV_SIGNAL, SIGEV_THREAD_ID and SIGEV_NONE; a CPU-time clock is looked at, never early and late by at most a look; not the CPU clocks of other processes";
+    TimerSettime, "timer_settime", Some(223), Some(110), Full, "";
+    TimerGettime, "timer_gettime", Some(224), Some(108), Full, "";
+    TimerGetoverrun, "timer_getoverrun", Some(225), Some(109), Full, "";
+    TimerDelete, "timer_delete", Some(226), Some(111), Full, "";
     // System.
     Getrandom, "getrandom", Some(318), Some(278), Partial, "never blocks: if the machine gives no entropy at boot the kernel says so and goes on";
 }

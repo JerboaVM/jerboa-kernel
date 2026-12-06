@@ -599,3 +599,37 @@ the 41 official images start and pass their tests. Not met yet.
 - Tests: `image-runs-what-it-says`, `image-command-line-wins`,
   `image-damaged-manifest`, `image-fork-capability` in the suite; the
   manifest's reader in `jk-core` and `fuzz/fuzz_targets/manifest.rs`.
+
+What the first round of official images on ARM64 asked for (22 of 42
+passed; these are the reasons of the other 20):
+
+- `AF_NETLINK` sockets of the route family answer `RTM_GETLINK`,
+  `RTM_GETADDR` and `RTM_GETROUTE` with the loopback and the VM's
+  interfaces, its IPv4 addresses and its default route; requests to
+  change anything are `EPERM`. Go's `net.Interfaces` and
+  `net.InterfaceAddrs` read them (AdGuard Home). Test `go-interfaces`;
+  the codec in `jk-core` and `fuzz/fuzz_targets/netlink.rs`.
+- ARM64: a program's read of an identification register
+  (`ID_AA64ISAR0_EL1` and the rest of `ID_AA64*`, `MIDR_EL1`) is
+  answered, as Linux does and says with `HWCAP_CPUID`, with the
+  hardware's value less what the kernel does not enable for programs
+  (pointer authentication, SVE, SME, MTE, BTI, MOPS). Go programs that
+  use `golang.org/x/sys/cpu` died of `SIGILL` (etcd 3.7, NATS, Loki,
+  Traefik, Jaeger, OpenBao and seven more). `AT_HWCAP2` is now in the
+  auxiliary vector, and both say the same as the registers.
+- `sendfile`, from a file with positions to anything (nginx).
+- `pidfd_open`, `pidfd_send_signal` and `waitid(P_PIDFD)` (the
+  OpenTelemetry Collector).
+- `inotify_init`, `inotify_init1`, `inotify_add_watch` and
+  `inotify_rm_watch`, on volumes: names made, removed and renamed in a
+  watched directory, attribute changes, writes and closes of a watched
+  file, a watched file removed. A folder of the host accepts a watch
+  and tells nothing; a directory is not told of writes to its files.
+  With no watch the cost is one counter read (PocketBase, AdGuard Home).
+- `timer_create`, `timer_settime`, `timer_gettime`, `timer_getoverrun`
+  and `timer_delete`, with `SIGEV_SIGNAL`, `SIGEV_THREAD_ID` and
+  `SIGEV_NONE`, on the wall and monotonic clocks and on the CPU time of
+  the process or the thread. A signal that is still waiting counts the
+  expirations after it as overruns. A CPU-time timer looks at the clock
+  when it could have expired: never early, late by one look at most
+  (HAProxy's watchdog).

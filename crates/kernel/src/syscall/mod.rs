@@ -25,7 +25,7 @@ mod path;
 mod poll;
 mod sig;
 mod task;
-mod time;
+pub(crate) mod time;
 
 type SysResult = Result<usize, Errno>;
 
@@ -128,6 +128,7 @@ fn call(sys: Sys, a: [usize; 6], c: &Caller) -> SysResult {
         Sys::Write => file::write(c, a[0], a[1], a[2]),
         Sys::Readv => file::readv(c, a[0], a[1], a[2]),
         Sys::Writev => file::writev(c, a[0], a[1], a[2]),
+        Sys::Sendfile => file::sendfile(c, a[0], a[1], a[2], a[3]),
         Sys::Pread64 => path::pread(c, a[0], UserIo::buffer(a[1], a[2]), a[3]),
         Sys::Pwrite64 => path::pwrite(c, a[0], UserIo::buffer(a[1], a[2]), a[3]),
         Sys::Preadv => path::pread(c, a[0], UserIo::iovec(a[1], a[2])?, a[3]),
@@ -146,6 +147,10 @@ fn call(sys: Sys, a: [usize; 6], c: &Caller) -> SysResult {
         Sys::Signalfd4 => file::signalfd(c, a[0], a[1], a[2], a[3]),
         Sys::Eventfd => file::eventfd(c, a[0], 0),
         Sys::Eventfd2 => file::eventfd(c, a[0], a[1]),
+        Sys::InotifyInit => file::inotify_init(c, 0),
+        Sys::InotifyInit1 => file::inotify_init(c, a[0]),
+        Sys::InotifyAddWatch => path::inotify_add_watch(c, a[0], a[1], a[2]),
+        Sys::InotifyRmWatch => path::inotify_rm_watch(c, a[0], a[1]),
         Sys::Open => path::open(c, AT_FDCWD, a[0], a[1], a[2]),
         Sys::Creat => path::open(c, AT_FDCWD, a[0], 0o1101, a[1]),
         Sys::Openat => path::open(c, a[0], a[1], a[2], a[3]),
@@ -286,6 +291,8 @@ fn call(sys: Sys, a: [usize; 6], c: &Caller) -> SysResult {
         }
         Sys::Clone | Sys::Fork => unreachable!("handled by dispatch"),
         Sys::Wait4 => task::wait4(c, a[0] as i32, a[1], a[2], a[3]),
+        Sys::PidfdOpen => sig::pidfd_open(c, a[0], a[1]),
+        Sys::PidfdSendSignal => sig::pidfd_send_signal(c, a[0], a[1], a[2], a[3]),
         Sys::Waitid => task::waitid(c, a[0], a[1], a[2], a[3], a[4]),
         Sys::Clone3 | Sys::Rseq => Err(Errno::ENOSYS),
         Sys::Futex => task::futex(c, a),
@@ -358,6 +365,11 @@ fn call(sys: Sys, a: [usize; 6], c: &Caller) -> SysResult {
         Sys::Setitimer => time::setitimer(c, a[0], a[1], a[2]),
         Sys::Getitimer => time::getitimer(c, a[0], a[1]),
         Sys::Alarm => time::alarm(c, a[0]),
+        Sys::TimerCreate => time::timer_create(c, a[0], a[1], a[2]),
+        Sys::TimerSettime => time::timer_settime(c, a[0], a[1], a[2], a[3]),
+        Sys::TimerGettime => time::timer_gettime(c, a[0], a[1]),
+        Sys::TimerGetoverrun => time::timer_getoverrun(c, a[0]),
+        Sys::TimerDelete => time::timer_delete(c, a[0]),
         // System.
         Sys::Getrandom => task::getrandom(a[0], a[1], a[2]),
     }

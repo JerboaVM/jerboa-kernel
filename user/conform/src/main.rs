@@ -1248,6 +1248,40 @@ fn vdso() {
     }
 }
 
+/// ARM64: a program reads the CPU's identification registers itself, as
+/// Go's `golang.org/x/sys/cpu` does, and the kernel answers; what it
+/// answers and `AT_HWCAP` agree.
+#[cfg(target_arch = "aarch64")]
+fn cpu_identity() {
+    const AT_HWCAP: u64 = 16;
+    const HWCAP_ATOMICS: u64 = 1 << 8;
+    const HWCAP_CPUID: u64 = 1 << 11;
+    let hwcap = unsafe { getauxval(AT_HWCAP) };
+    check(
+        "AT_HWCAP says the identification registers can be read",
+        hwcap & HWCAP_CPUID != 0,
+    );
+    let isar0: u64;
+    // SAFETY: an MRS the kernel answers, as HWCAP_CPUID promises.
+    unsafe { std::arch::asm!("mrs {}, id_aa64isar0_el1", out(reg) isar0) };
+    let pfr0: u64;
+    unsafe { std::arch::asm!("mrs {}, id_aa64pfr0_el1", out(reg) pfr0) };
+    check(
+        "ID_AA64PFR0_EL1 says floating point and Advanced SIMD are there",
+        (pfr0 >> 16) & 0xf != 0xf && (pfr0 >> 20) & 0xf != 0xf,
+    );
+    check(
+        "AT_HWCAP and ID_AA64ISAR0_EL1 agree on the atomic instructions",
+        ((isar0 >> 20) & 0xf >= 2) == (hwcap & HWCAP_ATOMICS != 0),
+    );
+    // Through the zero register: nothing to write, and no fault.
+    unsafe { std::arch::asm!("mrs xzr, id_aa64isar1_el1") };
+    check("a read into the zero register is answered too", true);
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn cpu_identity() {}
+
 fn main() {
     if std::env::args().any(|a| a == "--clock-only") {
         // For the test that watches the system calls: nothing here may
@@ -1277,6 +1311,7 @@ fn main() {
     process();
     signals_and_futexes();
     events();
+    cpu_identity();
     let (checks, failures) = (
         CHECKS.load(Ordering::Relaxed),
         FAILURES.load(Ordering::Relaxed),

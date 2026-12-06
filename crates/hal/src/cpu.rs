@@ -173,6 +173,13 @@ pub fn counts(cpu: usize) -> (u64, u64) {
     )
 }
 
+/// `AT_HWCAP` and `AT_HWCAP2` for programs: what the CPU has and the
+/// kernel lets them use.
+#[cfg(target_arch = "aarch64")]
+pub fn user_hwcaps() -> (usize, usize) {
+    arch::idregs::hwcaps()
+}
+
 /// A random number from the processor's own generator (RDSEED or RDRAND
 /// on x86_64, RNDR on ARM64), or `None` when it has none or it gave
 /// nothing this time.

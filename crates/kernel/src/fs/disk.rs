@@ -24,9 +24,9 @@ use jk_core::manifest::{self, Manifest};
 use jk_hal::addr::PhysAddr;
 use jk_hal::sync::{Once, SpinLock};
 
-use super::File;
 use super::cache::{self, Shared};
 use super::share::{self, Share};
+use super::{File, inotify};
 use crate::dev::blk::Disk;
 use crate::dev::p9::Channel;
 use crate::sync::{Mutex, MutexGuard};
@@ -293,6 +293,11 @@ impl Volume {
 }
 
 impl Locked<'_> {
+    /// Inode `ino` as `inotify` watches it.
+    pub fn key(&self, ino: u32) -> super::inotify::Key {
+        (Arc::as_ptr(self.vol) as usize, ino)
+    }
+
     /// The node of inode `ino`, shared with whoever else uses the file.
     pub fn node(&self, ino: u32, kind: u32) -> Arc<Node> {
         let mut nodes = self.vol.nodes.lock();
@@ -498,6 +503,12 @@ impl Locked<'_> {
 
     /// Changes attributes of an inode.
     pub fn set_attr(&mut self, ino: u32, attr: &SetAttr) -> Result<(), Errno> {
+        self.set_attr_quietly(ino, attr)?;
+        inotify::tell(self.key(ino), inotify::IN_ATTRIB, 0, &[]);
+        Ok(())
+    }
+
+    fn set_attr_quietly(&mut self, ino: u32, attr: &SetAttr) -> Result<(), Errno> {
         self.fs
             .setattr(ino, attr, time::realtime_ns())
             .map_err(errno)?;
@@ -652,6 +663,11 @@ impl DiskFile {
 }
 
 impl Node {
+    /// The file as `inotify` watches it.
+    pub fn key(&self) -> super::inotify::Key {
+        (Arc::as_ptr(&self.vol) as usize, self.ino)
+    }
+
     /// Marks the file as the program that runs: from now on it cannot be
     /// opened for writing or change size.
     pub fn set_text(&self) {
@@ -686,7 +702,9 @@ impl Node {
         if self.is_text() {
             return Err(Errno::ETXTBSY);
         }
-        cache::truncate(&self.vol, &self.shared, size)
+        cache::truncate(&self.vol, &self.shared, size)?;
+        inotify::tell(self.key(), inotify::IN_MODIFY, 0, &[]);
+        Ok(())
     }
 
     /// The page at `offset` of the file, for a mapping of it.
@@ -730,7 +748,11 @@ impl File for DiskFile {
         if self.node.kind != S_IFREG {
             return Err(Errno::EINVAL);
         }
-        cache::write(&self.node.vol, &self.node.shared, io, offset)
+        let wrote = cache::write(&self.node.vol, &self.node.shared, io, offset)?;
+        if wrote.0 > 0 {
+            inotify::tell(self.node.key(), inotify::IN_MODIFY, 0, &[]);
+        }
+        Ok(wrote)
     }
 
     fn sync(&self, data_only: bool) -> Result<(), Errno> {

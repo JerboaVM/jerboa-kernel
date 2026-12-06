@@ -9,6 +9,7 @@ use super::{Caller, SysResult};
 use crate::sched::wait::{self, Wake};
 use crate::signal::{self, SI_KERNEL, SIGALRM, SigInfo};
 use crate::time::{self, Periodic};
+use crate::timers::{Notify, PosixTimer};
 use crate::uaccess::{self, get_u64, put_u64};
 
 pub const CLOCK_REALTIME: usize = 0;
@@ -209,4 +210,97 @@ pub fn alarm(c: &Caller, seconds: usize) -> SysResult {
     let (left, _) = itimer(c).set((value != 0).then(|| now_ns().saturating_add(value)), 0);
     // Seconds left of the previous alarm, rounded up.
     Ok(left.div_ceil(1_000_000_000) as usize)
+}
+
+/// Reads a `struct itimerspec` as `(value, interval)` nanoseconds.
+fn read_itimerspec(addr: usize) -> Result<(u64, u64), Errno> {
+    let raw = uaccess::read::<32>(addr)?;
+    let one = |at: usize| {
+        let (sec, nsec) = (get_u64(&raw, at) as i64, get_u64(&raw, at + 8) as i64);
+        if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+            return Err(Errno::EINVAL);
+        }
+        Ok((sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(nsec as u64))
+    };
+    Ok((one(16)?, one(0)?))
+}
+
+fn write_itimerspec(addr: usize, (value, interval): (u64, u64)) -> Result<(), Errno> {
+    uaccess::write_timespec(addr, interval)?;
+    uaccess::write_timespec(addr + 16, value)
+}
+
+/// `timer_create`: a timer on `clock` that tells its expirations as
+/// `struct sigevent` at `event` says, a signal of `SIGALRM` when null.
+pub fn timer_create(c: &Caller, clock_id: usize, event: usize, out: usize) -> SysResult {
+    const SIGEV_SIGNAL: u32 = 0;
+    const SIGEV_NONE: u32 = 1;
+    const SIGEV_THREAD_ID: u32 = 4;
+    let clock = clock(clock_id)?;
+    let (notify, value) = if event == 0 {
+        (Notify::Process(SIGALRM), None)
+    } else {
+        let raw = uaccess::read::<20>(event)?;
+        let signo = uaccess::get_u32(&raw, 8);
+        let how = uaccess::get_u32(&raw, 12);
+        let tid = uaccess::get_u32(&raw, 16);
+        let signal = || {
+            u8::try_from(signo)
+                .ok()
+                .filter(|s| (1..=signal::NSIG as u8).contains(s))
+                .ok_or(Errno::EINVAL)
+        };
+        let notify = match how {
+            SIGEV_NONE => Notify::None,
+            SIGEV_SIGNAL => Notify::Process(signal()?),
+            // A thread of this process only.
+            SIGEV_THREAD_ID => {
+                c.process.thread(tid).ok_or(Errno::EINVAL)?;
+                Notify::Thread(signal()?, tid)
+            }
+            // SIGEV_THREAD is the C library's, made of SIGEV_THREAD_ID.
+            _ => return Err(Errno::EINVAL),
+        };
+        (notify, Some(get_u64(&raw, 0)))
+    };
+    let id = c.process.timers.create(|id| {
+        // With no event the value is the timer's own id.
+        let value = value.unwrap_or(id as u64);
+        PosixTimer::new(c.process, id, clock, notify, value, c.thread.tid)
+    })?;
+    if let Err(e) = uaccess::write_u32(out, id as u32) {
+        let _ = c.process.timers.delete(id as usize);
+        return Err(e);
+    }
+    Ok(0)
+}
+
+pub fn timer_settime(c: &Caller, id: usize, flags: usize, new: usize, old: usize) -> SysResult {
+    const TIMER_ABSTIME: usize = 1;
+    if flags & !TIMER_ABSTIME != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let timer = c.process.timers.get(id)?;
+    let (value, interval) = read_itimerspec(new)?;
+    let before = timer.set(value, interval, flags & TIMER_ABSTIME != 0)?;
+    if old != 0 {
+        write_itimerspec(old, before)?;
+    }
+    Ok(0)
+}
+
+pub fn timer_gettime(c: &Caller, id: usize, out: usize) -> SysResult {
+    let timer = c.process.timers.get(id)?;
+    write_itimerspec(out, timer.get())?;
+    Ok(0)
+}
+
+pub fn timer_getoverrun(c: &Caller, id: usize) -> SysResult {
+    Ok(c.process.timers.get(id)?.overrun() as usize)
+}
+
+pub fn timer_delete(c: &Caller, id: usize) -> SysResult {
+    c.process.timers.delete(id).map(|()| 0)
 }

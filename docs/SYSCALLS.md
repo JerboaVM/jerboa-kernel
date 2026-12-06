@@ -10,7 +10,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 - **partial**: works for the common cases; the note says what is missing.
 - **stub**: accepted and answered with a fixed result; the note says which.
 
-193 calls: 112 full, 69 partial, 12 stubs.
+205 calls: 119 full, 74 partial, 12 stubs.
 
 | Call | x86_64 | ARM64 | Level | Note |
 |---|---|---|---|---|
@@ -22,6 +22,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `preadv` | 295 | 69 | full |  |
 | `pwrite64` | 18 | 68 | partial | with O_APPEND it writes at the offset given, where Linux appends |
 | `pwritev` | 296 | 70 | partial | as pwrite64 |
+| `sendfile` | 40 | 71 | partial | the file read from must have positions, as before Linux 5.12 |
 | `lseek` | 8 | 62 | partial | SEEK_DATA and SEEK_HOLE report no holes |
 | `close` | 3 | 57 | full |  |
 | `close_range` | 436 | 436 | partial | CLOSE_RANGE_UNSHARE is refused |
@@ -36,6 +37,10 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `signalfd` | 282 | n/a | full |  |
 | `signalfd4` | 289 | 74 | full |  |
 | `eventfd2` | 290 | 19 | full |  |
+| `inotify_init` | 253 | n/a | full |  |
+| `inotify_init1` | 294 | 26 | full |  |
+| `inotify_add_watch` | 254 | 27 | partial | on a volume; a watch in a folder of the host is made and tells nothing, and a directory is not told of writes to the files in it |
+| `inotify_rm_watch` | 255 | 28 | full |  |
 | `open` | 2 | n/a | partial | FIFOs, sockets and device nodes on disk cannot be opened; O_TMPFILE, O_PATH and O_DIRECT are not offered |
 | `openat` | 257 | 56 | partial | as open |
 | `creat` | 85 | n/a | full |  |
@@ -100,7 +105,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `timerfd_create` | 283 | 85 | partial | CLOCK_REALTIME and CLOCK_MONOTONIC (and their aliases) |
 | `timerfd_settime` | 286 | 86 | partial | TFD_TIMER_CANCEL_ON_SET has no effect: the wall clock is never stepped |
 | `timerfd_gettime` | 287 | 87 | full |  |
-| `socket` | 41 | 198 | partial | TCP and UDP over IPv4; an AF_INET6 socket takes the IPv4 addresses written as IPv6 (::, ::1, ::ffff:a.b.c.d) and no other; Unix sockets of the three kinds; no raw sockets, no netlink |
+| `socket` | 41 | 198 | partial | TCP and UDP over IPv4; an AF_INET6 socket takes the IPv4 addresses written as IPv6 (::, ::1, ::ffff:a.b.c.d) and no other; Unix sockets of the three kinds; route netlink, which answers what interfaces, addresses and routes the machine has and changes none; no raw sockets |
 | `socketpair` | 53 | 199 | partial | AF_UNIX |
 | `bind` | 49 | 200 | partial | one UDP socket per port; a TCP port somebody listens on is taken whatever SO_REUSEADDR says |
 | `listen` | 50 | 201 | full |  |
@@ -141,7 +146,9 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `clone` | 56 | 220 | partial | threads (CLONE_VM with CLONE_THREAD and CLONE_SIGHAND), and with the fork capability a copy of the process (none of the three); no vfork, no namespaces |
 | `fork` | 57 | n/a | partial | ENOSYS without the fork capability |
 | `wait4` | 61 | 260 | partial | children that ended; none is ever reported stopped or continued |
-| `waitid` | 247 | 95 | partial | P_ALL, P_PID and P_PGID with WEXITED; no pidfd |
+| `waitid` | 247 | 95 | partial | P_ALL, P_PID, P_PGID and P_PIDFD with WEXITED |
+| `pidfd_open` | 434 | 434 | partial | readable once the process ends, but an epoll on it is not woken by the end |
+| `pidfd_send_signal` | 424 | 424 | partial | no siginfo of the caller's |
 | `clone3` | 435 | 435 | stub | ENOSYS: C libraries fall back to clone |
 | `futex` | 202 | 98 | partial | WAIT, WAKE, REQUEUE, CMP_REQUEUE, WAIT_BITSET and WAKE_BITSET, in a process and across processes on shared memory; no priority inheritance, no WAKE_OP |
 | `set_tid_address` | 218 | 96 | full |  |
@@ -206,4 +213,9 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `setitimer` | 38 | 103 | partial | ITIMER_REAL only |
 | `getitimer` | 36 | 102 | partial | ITIMER_REAL only |
 | `alarm` | 37 | n/a | full |  |
+| `timer_create` | 222 | 107 | partial | SIGEV_SIGNAL, SIGEV_THREAD_ID and SIGEV_NONE; a CPU-time clock is looked at, never early and late by at most a look; not the CPU clocks of other processes |
+| `timer_settime` | 223 | 110 | full |  |
+| `timer_gettime` | 224 | 108 | full |  |
+| `timer_getoverrun` | 225 | 109 | full |  |
+| `timer_delete` | 226 | 111 | full |  |
 | `getrandom` | 318 | 278 | partial | never blocks: if the machine gives no entropy at boot the kernel says so and goes on |
