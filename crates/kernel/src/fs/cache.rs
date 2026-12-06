@@ -15,7 +15,7 @@
 //! file system's lock takes a cache; what such code needs of a file in
 //! use (its size, the time of its last write) is kept in atomics.
 
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -26,6 +26,7 @@ use jk_core::abi::errno::Errno;
 use jk_core::block::{IoError, SECTOR};
 use jk_core::burrow::format::BLOCK;
 use jk_core::burrow::{FILE_MAX, Fs, FsError, Run};
+use jk_core::runset::RunSet;
 use jk_hal::addr::{PAGE_SIZE, PhysAddr};
 use jk_hal::sync::{Once, SpinLock};
 
@@ -87,11 +88,22 @@ fn dirty_limit() -> usize {
     (frames::usage().0 / 8).clamp(256, 16384)
 }
 
-/// Whether the cache should give memory back: it holds more than half
-/// of it, or little is free.
+/// Whether the cache should give memory back: less than an eighth of
+/// memory is free. Until then the cache keeps what it has read, however
+/// much of memory that is: nobody else has asked for it, and a file
+/// larger than half of memory that is read all over would otherwise be
+/// read from the disk again and again. A program that then asks for
+/// more than is free gets it from here ([`reclaim`]).
 fn crowded() -> bool {
     let (total, used) = frames::usage();
-    PAGES.load(Ordering::Relaxed) > total / 2 || total.saturating_sub(used) < total / 16
+    PAGES.load(Ordering::Relaxed) != 0 && total.saturating_sub(used) < total / 8
+}
+
+/// Whether memory itself is short, whoever holds it: the moment to give
+/// pages back at once and not when the flusher next runs.
+fn short() -> bool {
+    let (total, used) = frames::usage();
+    total.saturating_sub(used) < total / 16
 }
 
 fn kick() {
@@ -168,7 +180,7 @@ struct Cache {
     runs: Vec<Run>,
     /// The pages that hold something the disk does not, by index: what
     /// a write-back takes, without looking at the others.
-    dirty: BTreeSet<u32>,
+    dirty: RunSet,
     /// The size or the time changed and the inode does not know.
     meta: bool,
     /// Why data that `write` accepted did not reach the disk: what the
@@ -195,7 +207,7 @@ impl Shared {
                 on_disk: 0,
                 pages: BTreeMap::new(),
                 runs: Vec::new(),
-                dirty: BTreeSet::new(),
+                dirty: RunSet::new(),
                 meta: false,
                 error: None,
             }),
@@ -365,7 +377,7 @@ impl Cache {
     /// blocks reserved for them.
     fn drop_from(&mut self, vol: &Volume, keep: u32) {
         let gone = self.pages.split_off(&keep);
-        let dirty = self.dirty.split_off(&keep).len();
+        let dirty = self.dirty.truncate_from(keep);
         DIRTY.fetch_sub(dirty, Ordering::Relaxed);
         PAGES.fetch_sub(gone.len(), Ordering::Relaxed);
         if self.runs.iter().any(|run| run.block + run.len > keep) {
@@ -396,9 +408,16 @@ impl Cache {
     }
 
     /// Makes room for `count` new pages if memory is short.
+    ///
+    /// The pages of this file are the last to go: it is the one in use.
+    /// While there is memory, the flusher is told and takes them from
+    /// the files used longest ago; only when there is none left to wait
+    /// with does this file give up its own.
     fn make_room(&mut self, spare: Range<u32>, count: usize) {
-        if crowded() {
+        if short() {
             self.evict(spare, count + 64);
+            kick();
+        } else if crowded() {
             kick();
         }
     }
@@ -624,16 +643,16 @@ impl Cache {
         // pages are found by their own list: a file of a million pages
         // with one to write costs one.
         let mut limit = u32::MAX;
-        if let Some(index) = self.dirty.iter().nth(BATCH) {
-            limit = *index;
+        if let Some(index) = self.dirty.nth(BATCH) {
+            limit = index;
             for run in &self.runs {
                 if run.block < limit && run.block + run.len > limit {
                     limit = run.block + run.len;
                 }
             }
         }
-        let indices: Vec<u32> = self.dirty.range(..limit).copied().collect();
-        let more = indices.len() < self.dirty.len();
+        let indices = self.dirty.take_below(limit);
+        let more = !self.dirty.is_empty();
         let time_only = data_only
             && !self.runs.iter().any(|run| run.block < limit)
             && self.size.min(if more {
@@ -656,7 +675,6 @@ impl Cache {
         }
         let mut pages = Vec::with_capacity(indices.len());
         for index in &indices {
-            self.dirty.remove(index);
             if let Some(page) = self.pages.get_mut(index) {
                 page.dirty = false;
                 page.writing = true;
@@ -728,7 +746,7 @@ impl Cache {
                 for run in &batch.runs {
                     for index in run.block..run.block + run.len {
                         gone += usize::from(self.pages.remove(&index).is_some());
-                        dirty += usize::from(self.dirty.remove(&index));
+                        dirty += usize::from(self.dirty.remove(index));
                     }
                 }
                 PAGES.fetch_sub(gone, Ordering::Relaxed);
@@ -1273,7 +1291,7 @@ pub fn write(
             for index in prepared.fresh.iter().filter(|index| **index >= cut) {
                 if cache.pages.remove(index).is_some() {
                     gone += 1;
-                    dirty += usize::from(cache.dirty.remove(index));
+                    dirty += usize::from(cache.dirty.remove(*index));
                 }
             }
             DIRTY.fetch_sub(dirty, Ordering::Relaxed);
@@ -1406,6 +1424,16 @@ pub fn discard(vol: &Volume, shared: &Shared) {
 /// threads that did would wait for each other. It gets its turn after,
 /// as does a file with more than one batch.
 pub fn flush_all(vol: &Volume, every: bool) {
+    flush_down_to(vol, every, 0);
+}
+
+/// [`flush_all`] that stops once no more than `enough` pages are dirty
+/// in all: what the flusher does when writers are ahead of it. Writing
+/// on until nothing is dirty would chase a program that is writing, a
+/// few pages a time, each a request to the device and a change to the
+/// file of its own; stopping lets the pages gather into whole batches
+/// again.
+fn flush_down_to(vol: &Volume, every: bool, enough: usize) {
     let mut group: Vec<(Arc<Shared>, Batch)> = Vec::new();
     let mut later: Vec<Arc<Shared>> = Vec::new();
     let mut pages = 0;
@@ -1457,7 +1485,15 @@ pub fn flush_all(vol: &Volume, every: bool) {
     for shared in later {
         // A batch at a time: whoever writes to the file gets in between
         // two of them.
-        while write_back(vol, &shared, false) {
+        loop {
+            if enough != 0 && DIRTY.load(Ordering::Relaxed) <= enough {
+                // Left with pages to write: it is looked at again.
+                shared.wants.store(true, Ordering::Release);
+                break;
+            }
+            if !write_back(vol, &shared, false) {
+                break;
+            }
             ROOM.wake_all();
         }
     }
@@ -1483,6 +1519,9 @@ fn throttle(vol: &Volume, shared: &Shared) {
     }
 }
 
+/// Pages [`trim`] takes from a file with its cache locked once.
+const TRIM_STEP: usize = 2048;
+
 /// Gives memory back while the cache is crowded: pages the disk has a
 /// copy of, from the files used longest ago. A file somebody is working
 /// on is skipped.
@@ -1493,12 +1532,19 @@ fn trim(vol: &Volume) {
     let mut files = vol.files();
     files.sort_unstable_by_key(|shared| shared.used.load(Ordering::Relaxed));
     for shared in files {
-        if !crowded() {
-            return;
-        }
-        if let Some(mut cache) = shared.cache.try_lock() {
-            let (total, _) = frames::usage();
-            cache.evict(0..0, total / 16);
+        // All this file can give before the next, which was used more
+        // recently, gives any: a piece at a time, so that whoever reads
+        // it is not kept out for long.
+        loop {
+            if !crowded() {
+                return;
+            }
+            let Some(mut cache) = shared.cache.try_lock() else {
+                break;
+            };
+            if cache.evict(0..0, TRIM_STEP) == 0 {
+                break;
+            }
         }
     }
 }
@@ -1599,8 +1645,10 @@ fn flusher() {
         }
         for vol in super::disk::volumes() {
             let read_only = vol.read_only;
-            if !read_only && (due || behind) {
+            if !read_only && due {
                 flush_all(&vol, false);
+            } else if !read_only && behind {
+                flush_down_to(&vol, false, dirty_limit() / 4);
             }
             vol.reap();
             trim(&vol);

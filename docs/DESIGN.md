@@ -193,20 +193,28 @@ its own metadata blocks.
   existing ones records nothing: the time of the change waits for the
   next write-back. It runs every five seconds before the commit, and at
   once when dirty pages pass half their limit. The limit is an eighth of
-  memory: a writer that finds more waits.
+  memory: a writer that finds more waits. Called for being behind, the
+  flusher stops at a quarter of the limit and not at nothing: on one
+  CPU, writing on until nothing is dirty chases the program that writes,
+  a few pages a request, and each request is an exit and a change to
+  the file. The dirty pages of a file are kept as runs
+  (`jk-core::runset`), so a file written in order costs one entry.
 - **What a crash leaves** is the file system's promise (`docs/BURROW.md`),
   because the order of the steps is the one its crash bench runs: place,
   write in place, map. A file grows on disk only over pages already
   written, and the page a file ended in is rewritten whole before the file
   grows past it.
-- **Memory.** The cache keeps at most half of memory and lets go of pages
-  the disk has a copy of when that is passed or less than a sixteenth is
-  free: the reader's own oldest pages first, then those of the files used
-  longest ago. A file's pages stay when its last descriptor closes.
+- **Memory.** The cache keeps what it has read for as long as an eighth
+  of memory is free, however much of memory that is. Below that the
+  flusher lets go of pages the disk has a copy of, all a file can give
+  before the next, from the file used longest ago. The file being read
+  or written gives up its own pages only when less than a sixteenth is
+  free, which is when the flusher did not come in time. A file's pages
+  stay when its last descriptor closes.
 - **Errors.** A write the disk refuses is recorded on the file and
   returned by its next `fsync`; the pages stay readable while in memory.
-- **Memory.** The cache keeps what nobody else asks for, up to half of
-  memory, and its thread trims it. An allocation for a program's page
+- **Memory for programs.** The cache keeps what nobody else asks for
+  and its thread trims it. An allocation for a program's page
   that fails does not wait for that thread: the fault evicts clean pages
   itself, writes dirty ones if there are no clean ones, and tries again
   for as long as that frees something. Pages of programs and of the

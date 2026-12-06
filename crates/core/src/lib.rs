@@ -23,5 +23,6 @@ pub mod layout;
 pub mod net;
 pub mod p9;
 pub mod pci;
+pub mod runset;
 pub mod vdso;
 pub mod virtq;

@@ -395,6 +395,20 @@ so another thread's append can land between two parts of it.
 Measured against the C
 kernel on one machine and one monitor only: ARM64 on QEMU with HVF.
 
+Since then, found with the profiler on a run with one CPU:
+
+- **The cache no longer evicts the file in use.** With more than half of
+  memory cached, every read and write evicted pages of its own file and
+  read them back: with one CPU, 4 KiB sequential writes ran at a sixth
+  of their speed and reads of a cached file at a third. The cache now
+  keeps what it has until an eighth of memory is left, and the coldest
+  file gives all it can first.
+- The flusher stops at a quarter of the dirty limit when it runs for
+  being behind, and does not chase a program that is writing.
+- Dirty pages are kept as runs: marking a page of a file written in
+  order no longer costs a tree insertion (11 % of a sequential write).
+- `profile=HZ` and `cargo xtask profile` (`docs/DEBUGGING.md`).
+
 ### B4. Network (in progress)
 
 Exit criterion: a TCP/IP stack with offloads and several queues, equal to

@@ -1288,6 +1288,28 @@ const TESTS: &[Test] = &[
         shares: &[],
         control: None,
     },
+    // A file read again and again while a larger one that nobody reads
+    // holds more than half of memory, on one CPU: no page leaves the
+    // cache, because both fit. The kernel's last line says how many did.
+    Test {
+        name: "cache-keeps-the-file-in-use",
+        program: "cached",
+        append: "",
+        args: &["/work", "150", "16"],
+        smp: 1,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: true,
+        exit: 0,
+        reject: &["KERNEL PANIC", "panicked"],
+        expect: &["cached: ok", " written, 0 given back"],
+        exit_or: &[],
+        fault: "",
+        net: Net::None,
+        control: None,
+        mounts: &[],
+        shares: &[],
+    },
     // Two volumes on paths the image does not have, the second inside
     // the first.
     Test {
