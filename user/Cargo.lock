@@ -83,6 +83,10 @@ name = "shares"
 version = "0.1.0"
 
 [[package]]
+name = "shmem"
+version = "0.1.0"
+
+[[package]]
 name = "signals"
 version = "0.1.0"
 

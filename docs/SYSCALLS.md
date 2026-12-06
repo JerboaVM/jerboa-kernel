@@ -10,7 +10,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 - **partial**: works for the common cases; the note says what is missing.
 - **stub**: accepted and answered with a fixed result; the note says which.
 
-176 calls: 107 full, 58 partial, 11 stubs.
+181 calls: 109 full, 61 partial, 11 stubs.
 
 | Call | x86_64 | ARM64 | Level | Note |
 |---|---|---|---|---|
@@ -116,8 +116,13 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `setsockopt` | 54 | 208 | partial | SO_REUSEADDR, SO_KEEPALIVE, SO_SNDBUF, SO_RCVBUF, SO_LINGER, SO_RCVTIMEO, TCP_NODELAY, TCP_CORK and the TCP_KEEP* options act; SO_SNDTIMEO, SO_BROADCAST and every IP, IPv6 and other TCP option are accepted without effect |
 | `getsockopt` | 55 | 209 | partial | the options setsockopt acts on, SO_ERROR, SO_TYPE, SO_DOMAIN, SO_PROTOCOL, SO_ACCEPTCONN and TCP_MAXSEG; TCP_INFO is refused; other IP and TCP options read as 0 |
 | `brk` | 12 | 214 | full |  |
-| `mmap` | 9 | 222 | partial | anonymous memory and files; of a file in a folder of the host, a private copy made at the call, and MAP_SHARED is ENODEV |
+| `mmap` | 9 | 222 | partial | anonymous memory, files and memory files (/dev/shm, memfd); shared anonymous memory is shared with the copies fork makes; of a file in a folder of the host, a private copy made at the call, and MAP_SHARED is ENODEV |
 | `munmap` | 11 | 215 | full |  |
+| `memfd_create` | 319 | 279 | partial | no seals |
+| `shmget` | 29 | 194 | partial | permissions are kept and not checked: every process is the same user |
+| `shmat` | 30 | 196 | full |  |
+| `shmdt` | 67 | 197 | full |  |
+| `shmctl` | 31 | 195 | partial | IPC_STAT, IPC_SET (the mode) and IPC_RMID |
 | `mprotect` | 10 | 226 | full |  |
 | `mremap` | 25 | 216 | partial | anonymous memory and files; MREMAP_DONTUNMAP is refused |
 | `madvise` | 28 | 233 | partial | MADV_DONTNEED and MADV_FREE release the pages; other advice is accepted without effect |
@@ -135,7 +140,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `wait4` | 61 | 260 | partial | children that ended; none is ever reported stopped or continued |
 | `waitid` | 247 | 95 | partial | P_ALL, P_PID and P_PGID with WEXITED; no pidfd |
 | `clone3` | 435 | 435 | stub | ENOSYS: C libraries fall back to clone |
-| `futex` | 202 | 98 | partial | WAIT, WAKE, REQUEUE, CMP_REQUEUE, WAIT_BITSET and WAKE_BITSET; no priority inheritance, no WAKE_OP |
+| `futex` | 202 | 98 | partial | WAIT, WAKE, REQUEUE, CMP_REQUEUE, WAIT_BITSET and WAKE_BITSET, in a process and across processes on shared memory; no priority inheritance, no WAKE_OP |
 | `set_tid_address` | 218 | 96 | full |  |
 | `set_robust_list` | 273 | 99 | partial | locks of a dying thread are released with FUTEX_OWNER_DIED; priority-inheriting locks are not woken |
 | `get_robust_list` | 274 | 100 | partial | the calling thread only |

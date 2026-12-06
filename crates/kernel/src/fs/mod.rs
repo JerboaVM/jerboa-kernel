@@ -90,6 +90,11 @@ pub trait File: Send + Sync {
         Err(Errno::ESPIPE)
     }
 
+    /// Sets the size, for a file that is not on a disk.
+    fn truncate(&self, _size: u64) -> Result<(), Errno> {
+        Err(Errno::EINVAL)
+    }
+
     /// Makes what was written durable. With `data_only`, what reading the
     /// data back needs and no more: `fdatasync`.
     fn sync(&self, _data_only: bool) -> Result<(), Errno> {

@@ -17,10 +17,20 @@ use crate::mm::AddressSpace;
 use crate::sched::{self, Thread};
 use crate::uaccess;
 
-/// What a futex is identified by: the address space and the address in it.
-/// (Futexes on memory shared between processes get a key of their frame
-/// when processes can share memory.)
-type Key = (u64, usize);
+/// What a futex is identified by: the address space and the address in
+/// it or, in memory that processes share, the memory and the place in it.
+type Key = (u64, u64);
+
+/// The key of the futex at `addr`. A caller that says the futex is of
+/// its process alone (`FUTEX_PRIVATE`) is taken at its word, and spared
+/// the look at what is mapped there.
+fn key_of(space: &AddressSpace, addr: usize, private: bool) -> Key {
+    if private {
+        (space.id(), addr as u64)
+    } else {
+        space.futex_key(addr)
+    }
+}
 
 struct Waiter {
     thread: Arc<Thread>,
@@ -35,7 +45,7 @@ static TABLE: [Bucket; BUCKETS] = [const { SpinLock::new(Vec::new()) }; BUCKETS]
 
 fn bucket_of(key: Key) -> usize {
     // Futex words are 4-byte aligned; mix in the address space.
-    let h = (key.1 as u64 >> 2).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    let h = (key.1 >> 2).wrapping_mul(0x9e37_79b9_7f4a_7c15)
         ^ key.0.wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
     (h >> 40) as usize % BUCKETS
 }
@@ -52,6 +62,7 @@ fn check(addr: usize) -> Result<(), Errno> {
 /// matches `bitset`, until `deadline`, or until a signal.
 pub fn wait(
     space: &AddressSpace,
+    private: bool,
     addr: usize,
     expected: u32,
     deadline: Option<u64>,
@@ -61,7 +72,7 @@ pub fn wait(
     if bitset == 0 {
         return Err(Errno::EINVAL);
     }
-    let key = (space.id(), addr);
+    let key = key_of(space, addr, private);
     let bucket = &TABLE[bucket_of(key)];
     let me = sched::current();
     let waiter = Arc::new(Waiter {
@@ -145,8 +156,8 @@ fn wake_all(woken: Vec<Arc<Waiter>>) -> usize {
 
 /// Wakes up to `max` threads waiting on `addr` whose bit set intersects
 /// `bitset`, in the order they went to sleep. Returns how many.
-pub fn wake(space: &AddressSpace, addr: usize, max: usize, bitset: u32) -> usize {
-    let key = (space.id(), addr);
+pub fn wake(space: &AddressSpace, private: bool, addr: usize, max: usize, bitset: u32) -> usize {
+    let key = key_of(space, addr, private);
     let mut woken = Vec::new();
     take_matching(
         &mut TABLE[bucket_of(key)].lock(),
@@ -164,6 +175,7 @@ pub fn wake(space: &AddressSpace, addr: usize, max: usize, bitset: u32) -> usize
 /// how many were woken and how many were moved.
 pub fn requeue(
     space: &AddressSpace,
+    private: bool,
     addr: usize,
     wake_max: usize,
     requeue_max: usize,
@@ -172,7 +184,7 @@ pub fn requeue(
 ) -> Result<(usize, usize), Errno> {
     check(addr)?;
     check(addr2)?;
-    let (from, to) = ((space.id(), addr), (space.id(), addr2));
+    let (from, to) = (key_of(space, addr, private), key_of(space, addr2, private));
     let (a, b) = (bucket_of(from), bucket_of(to));
     let mut woken = Vec::new();
     let mut moved = 0;
@@ -235,7 +247,7 @@ fn release_dead_owner(space: &AddressSpace, addr: usize, tid: u32, pending: bool
             // Released in user space, but perhaps before the wake-up that
             // goes with it: make sure a waiter gets one.
             if pending && word & FUTEX_TID_MASK == 0 {
-                wake(space, addr, 1, u32::MAX);
+                wake(space, false, addr, 1, u32::MAX);
             }
             return;
         }
@@ -247,7 +259,7 @@ fn release_dead_owner(space: &AddressSpace, addr: usize, tid: u32, pending: bool
         }
     }
     if word & FUTEX_WAITERS != 0 {
-        wake(space, addr, 1, u32::MAX);
+        wake(space, false, addr, 1, u32::MAX);
     }
 }
 

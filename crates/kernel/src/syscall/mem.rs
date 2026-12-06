@@ -7,7 +7,9 @@ use super::{Caller, SysResult};
 use jk_core::abi::stat::S_IFREG;
 
 use crate::fs::share::ShareFile;
+use crate::mm::shm::{self, MemFile};
 use crate::mm::{Backing, Perm, Place};
+use crate::process;
 use crate::uaccess;
 
 const MAP_SHARED: usize = 0x01;
@@ -26,6 +28,9 @@ pub fn mmap(c: &Caller, a: [usize; 6]) -> SysResult {
         if file.file.as_any().is::<ShareFile>() {
             return map_share_file(c, &file, a);
         }
+        if let Some(memory) = file.file.as_any().downcast_ref::<MemFile>() {
+            return map_memory(c, &file, memory.object.clone(), a);
+        }
         let node = file.file.node().ok_or(Errno::ENODEV)?.clone();
         if node.kind != S_IFREG {
             return Err(Errno::ENODEV);
@@ -42,8 +47,6 @@ pub fn mmap(c: &Caller, a: [usize; 6]) -> SysResult {
     } else {
         None
     };
-    // Shared anonymous memory is only different from private once there is
-    // a second process to share it with.
     if flags & (MAP_PRIVATE | MAP_SHARED) == 0 {
         return Err(Errno::EINVAL);
     }
@@ -64,7 +67,18 @@ pub fn mmap(c: &Caller, a: [usize; 6]) -> SysResult {
     };
     let perm = Perm(prot as u8 & 7);
     let Some((node, writable)) = file else {
-        return c.process.space.map(place, len, perm, Backing::Anonymous);
+        // Shared anonymous memory is only different from private once
+        // there can be a second process to share it with.
+        let backing = if flags & MAP_SHARED != 0 && process::fork_allowed() {
+            Backing::Memory {
+                object: shm::Object::new(len.next_multiple_of(PAGE_SIZE) as u64),
+                offset: 0,
+                shared: true,
+            }
+        } else {
+            Backing::Anonymous
+        };
+        return c.process.space.map(place, len, perm, backing);
     };
     let len = len.next_multiple_of(PAGE_SIZE);
     if (a[5] as u64).checked_add(len as u64).is_none() {
@@ -85,6 +99,174 @@ pub fn mmap(c: &Caller, a: [usize; 6]) -> SysResult {
             writable,
         },
     )
+}
+
+fn place_of(addr: usize, flags: usize) -> Place {
+    if flags & MAP_FIXED_NOREPLACE != 0 {
+        Place::FixedNoReplace(addr)
+    } else if flags & MAP_FIXED != 0 {
+        Place::Fixed(addr)
+    } else if addr != 0 {
+        Place::Hint(addr)
+    } else {
+        Place::Any
+    }
+}
+
+/// Maps memory that has a descriptor: a file of `/dev/shm`, or what
+/// `memfd_create` made.
+fn map_memory(
+    c: &Caller,
+    file: &crate::fs::OpenFile,
+    object: alloc::sync::Arc<shm::Object>,
+    a: [usize; 6],
+) -> SysResult {
+    let (addr, len, prot, flags) = (a[0], a[1], a[2], a[3]);
+    if flags & (MAP_PRIVATE | MAP_SHARED) == 0 || len == 0 {
+        return Err(Errno::EINVAL);
+    }
+    if len > USER_END {
+        return Err(Errno::ENOMEM);
+    }
+    let shared = flags & MAP_SHARED != 0;
+    if !file.readable() || (shared && prot & 2 != 0 && !file.writable()) {
+        return Err(Errno::EACCES);
+    }
+    if (a[5] as u64).checked_add(len as u64).is_none() {
+        return Err(Errno::EOVERFLOW);
+    }
+    c.process.space.map(
+        place_of(addr, flags),
+        len,
+        Perm(prot as u8 & 7),
+        Backing::Memory {
+            object,
+            offset: a[5] as u64,
+            shared,
+        },
+    )
+}
+
+/// `memfd_create`: a file of memory with no name.
+pub fn memfd_create(c: &Caller, name: usize, flags: usize) -> SysResult {
+    const MFD_CLOEXEC: usize = 1;
+    const MFD_ALLOW_SEALING: usize = 2;
+    if flags & !(MFD_CLOEXEC | MFD_ALLOW_SEALING) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    // The name is for `/proc`, which there is none of; it must be one.
+    uaccess::read_cstr(name, 250)?;
+    c.process.files.install(
+        crate::fs::OpenFile::new(shm::anonymous_file(), crate::fs::O_RDWR),
+        flags & MFD_CLOEXEC != 0,
+        0,
+    )
+}
+
+const SHM_RDONLY: usize = 0o10000;
+const SHM_RND: usize = 0o20000;
+const SHM_REMAP: usize = 0o40000;
+const SHM_EXEC: usize = 0o100000;
+
+pub fn shmget(c: &Caller, key: usize, size: usize, flags: usize) -> SysResult {
+    shm::segment_get(key as i32, size, flags, c.process.pid).map(|id| id as usize)
+}
+
+pub fn shmat(c: &Caller, id: usize, addr: usize, flags: usize) -> SysResult {
+    if flags & !(SHM_RDONLY | SHM_RND | SHM_REMAP | SHM_EXEC) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let id = u32::try_from(id).map_err(|_| Errno::EINVAL)?;
+    let addr = if flags & SHM_RND != 0 {
+        addr - addr % PAGE_SIZE
+    } else {
+        addr
+    };
+    let place = match addr {
+        0 if flags & SHM_REMAP != 0 => return Err(Errno::EINVAL),
+        0 => Place::Any,
+        addr if addr % PAGE_SIZE != 0 => return Err(Errno::EINVAL),
+        addr if flags & SHM_REMAP != 0 => Place::Fixed(addr),
+        addr => Place::FixedNoReplace(addr),
+    };
+    let mut perm = Perm::R.0;
+    if flags & SHM_RDONLY == 0 {
+        perm |= Perm::W.0;
+    }
+    if flags & SHM_EXEC != 0 {
+        perm |= Perm::X.0;
+    }
+    let object = shm::segment_attach(id, c.process.pid)?;
+    let len = object.size() as usize;
+    let backing = Backing::Memory {
+        object,
+        offset: 0,
+        shared: true,
+    };
+    // The table of attachments is held from before the mapping exists
+    // until it is written down: a `shmdt` of the address by another
+    // thread finds it or does not, never half.
+    let mut attached = c.process.attached.lock();
+    match c.process.space.map(place, len, Perm(perm), backing) {
+        Ok(at) => {
+            if let Some((old, _)) = attached.insert(at, (id, len)) {
+                // `SHM_REMAP` over another attachment.
+                shm::segment_detach(old, c.process.pid);
+            }
+            Ok(at)
+        }
+        Err(e) => {
+            drop(attached);
+            shm::segment_detach(id, c.process.pid);
+            // Something is mapped there: as Linux says it.
+            Err(if e == Errno::EEXIST { Errno::EINVAL } else { e })
+        }
+    }
+}
+
+pub fn shmdt(c: &Caller, addr: usize) -> SysResult {
+    let (id, len) = c
+        .process
+        .attached
+        .lock()
+        .remove(&addr)
+        .ok_or(Errno::EINVAL)?;
+    let _ = c.process.space.unmap(addr, len);
+    shm::segment_detach(id, c.process.pid);
+    Ok(0)
+}
+
+pub fn shmctl(c: &Caller, id: usize, cmd: usize, buf: usize) -> SysResult {
+    let id = u32::try_from(id).map_err(|_| Errno::EINVAL)?;
+    // Without the flag that asks for the 64-bit layout, which is the
+    // only one on these architectures.
+    match cmd & !0x100 {
+        shm::IPC_RMID => shm::segment_remove(id).map(|()| 0),
+        shm::IPC_SET => {
+            let raw = uaccess::read::<112>(buf)?;
+            shm::segment_set_mode(id, uaccess::get_u32(&raw, 20)).map(|()| 0)
+        }
+        shm::IPC_STAT => {
+            let info = shm::segment_info(id)?;
+            // `struct shmid64_ds`: the permissions (48 bytes: key, four
+            // owners, mode, sequence), size, three times, two pids, and
+            // the attachments.
+            let mut out = [0u8; 112];
+            uaccess::put_u32(&mut out, 0, info.key as u32);
+            uaccess::put_u32(&mut out, 20, info.mode);
+            uaccess::put_u64(&mut out, 48, info.size);
+            uaccess::put_u64(&mut out, 56, info.attach_time / 1_000_000_000);
+            uaccess::put_u64(&mut out, 64, info.detach_time / 1_000_000_000);
+            uaccess::put_u64(&mut out, 72, info.change_time / 1_000_000_000);
+            uaccess::put_u32(&mut out, 80, info.creator);
+            uaccess::put_u32(&mut out, 84, info.last);
+            uaccess::put_u64(&mut out, 88, info.attached);
+            uaccess::write(buf, &out)?;
+            let _ = c;
+            Ok(0)
+        }
+        _ => Err(Errno::EINVAL),
+    }
 }
 
 /// Maps a file of a folder of the host, which has no page cache to map:

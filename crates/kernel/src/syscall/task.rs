@@ -252,6 +252,7 @@ const FUTEX_CLOCK_REALTIME: usize = 256;
 pub fn futex(c: &Caller, a: [usize; 6]) -> SysResult {
     let (addr, op, val, timeout, addr2, val3) = (a[0], a[1], a[2] as u32, a[3], a[4], a[5] as u32);
     let space = &c.process.space;
+    let private = op & FUTEX_PRIVATE != 0;
     // Counts are C ints; a negative one means "all".
     let count = |v: usize| {
         if (v as i32) < 0 {
@@ -268,7 +269,7 @@ pub fn futex(c: &Caller, a: [usize; 6]) -> SysResult {
             } else {
                 Some(now_ns().saturating_add(uaccess::read_timespec(timeout)?))
             };
-            futex::wait(space, addr, val, deadline, u32::MAX).map(|()| 0)
+            futex::wait(space, private, addr, val, deadline, u32::MAX).map(|()| 0)
         }
         FUTEX_WAIT_BITSET => {
             // An absolute timeout, on the monotonic clock unless the flag
@@ -283,17 +284,31 @@ pub fn futex(c: &Caller, a: [usize; 6]) -> SysResult {
                     at
                 })
             };
-            futex::wait(space, addr, val, deadline, val3).map(|()| 0)
+            futex::wait(space, private, addr, val, deadline, val3).map(|()| 0)
         }
-        FUTEX_WAKE => Ok(futex::wake(space, addr, count(a[2]), u32::MAX)),
+        FUTEX_WAKE => Ok(futex::wake(space, private, addr, count(a[2]), u32::MAX)),
         FUTEX_WAKE_BITSET if val3 == 0 => Err(Errno::EINVAL),
-        FUTEX_WAKE_BITSET => Ok(futex::wake(space, addr, count(a[2]), val3)),
-        FUTEX_REQUEUE => futex::requeue(space, addr, count(a[2]), count(timeout), addr2, None)
-            .map(|(woken, _)| woken),
-        FUTEX_CMP_REQUEUE => {
-            futex::requeue(space, addr, count(a[2]), count(timeout), addr2, Some(val3))
-                .map(|(woken, moved)| woken + moved)
-        }
+        FUTEX_WAKE_BITSET => Ok(futex::wake(space, private, addr, count(a[2]), val3)),
+        FUTEX_REQUEUE => futex::requeue(
+            space,
+            private,
+            addr,
+            count(a[2]),
+            count(timeout),
+            addr2,
+            None,
+        )
+        .map(|(woken, _)| woken),
+        FUTEX_CMP_REQUEUE => futex::requeue(
+            space,
+            private,
+            addr,
+            count(a[2]),
+            count(timeout),
+            addr2,
+            Some(val3),
+        )
+        .map(|(woken, moved)| woken + moved),
         _ => Err(Errno::ENOSYS),
     }
 }

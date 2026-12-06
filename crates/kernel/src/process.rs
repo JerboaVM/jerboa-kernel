@@ -146,6 +146,9 @@ pub struct Process {
     pub sid: AtomicU32,
     /// CPU time of the children waited for.
     pub children_cpu_ns: AtomicU64,
+    /// The System V segments attached, by address: the segment and the
+    /// length of the mapping.
+    pub attached: SpinLock<BTreeMap<usize, (u32, usize)>>,
 }
 
 /// Every process there is, the ended ones nobody has waited for included.
@@ -236,6 +239,7 @@ impl Process {
             pgid: AtomicU32::new(pid),
             sid: AtomicU32::new(pid),
             children_cpu_ns: AtomicU64::new(0),
+            attached: SpinLock::new(BTreeMap::new()),
         });
         FIRST.store(pid, Ordering::Relaxed);
         TABLE.lock().insert(pid, process.clone());
@@ -276,19 +280,30 @@ impl Process {
             pgid: AtomicU32::new(self.pgid.load(Ordering::Relaxed)),
             sid: AtomicU32::new(self.sid.load(Ordering::Relaxed)),
             children_cpu_ns: AtomicU64::new(0),
+            attached: SpinLock::new(BTreeMap::new()),
         });
-        let _tree = TREE.lock();
-        if self.exiting() {
-            return Err(Errno::EAGAIN);
-        }
         {
+            let _tree = TREE.lock();
+            if self.exiting() {
+                return Err(Errno::EAGAIN);
+            }
             let mut table = TABLE.lock();
             if table.len() >= LIMIT.load(Ordering::Relaxed) as usize {
                 return Err(Errno::EAGAIN);
             }
             table.insert(pid, child.clone());
+            self.children.lock().push(child.clone());
         }
-        self.children.lock().push(child.clone());
+        // What the copy of the memory has attached, the copy has
+        // attached. A segment detached here since the memory was copied
+        // is mapped in the copy all the same, so it is counted from what
+        // is attached now and corrected for nobody: the count is for
+        // programs to read, and the memory lives by its references.
+        let attached = self.attached.lock().clone();
+        for (id, _) in attached.values() {
+            crate::mm::shm::segment_inherit(*id);
+        }
+        *child.attached.lock() = attached;
         Ok(child)
     }
 
@@ -296,12 +311,21 @@ impl Process {
     /// making it.
     pub fn abandon(self: &Arc<Self>) {
         self.files.close_all();
-        self.space.clear();
+        self.release_memory();
         let _tree = TREE.lock();
         if let Some(parent) = self.parent() {
             parent.children.lock().retain(|c| !Arc::ptr_eq(c, self));
         }
         TABLE.lock().remove(&self.pid);
+    }
+
+    /// Gives back the memory of a process that has no threads left.
+    fn release_memory(&self) {
+        let attached = core::mem::take(&mut *self.attached.lock());
+        for (id, _) in attached.values() {
+            crate::mm::shm::segment_detach(*id, self.pid);
+        }
+        self.space.clear();
     }
 
     /// The process that made this one, if it is still there.
@@ -415,7 +439,7 @@ impl Process {
     /// that is not the first: its memory goes now, its children pass to
     /// the first process, and its parent is told.
     fn end(self: &Arc<Self>) {
-        self.space.clear();
+        self.release_memory();
         let first = find(FIRST.load(Ordering::Relaxed));
         let (parent, orphans) = {
             let _tree = TREE.lock();
@@ -552,7 +576,7 @@ pub fn exit_current_thread() -> ! {
         // The thread's stack may already be unmapped; the address of the
         // identifier may be too. Neither is the kernel's problem.
         if uaccess::write_u32(clear_tid, 0).is_ok() {
-            futex::wake(&process.space, clear_tid, 1, u32::MAX);
+            futex::wake(&process.space, false, clear_tid, 1, u32::MAX);
         }
     }
     process

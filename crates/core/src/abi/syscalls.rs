@@ -153,8 +153,13 @@ syscalls! {
     Getsockopt, "getsockopt", Some(55), Some(209), Partial, "the options setsockopt acts on, SO_ERROR, SO_TYPE, SO_DOMAIN, SO_PROTOCOL, SO_ACCEPTCONN and TCP_MAXSEG; TCP_INFO is refused; other IP and TCP options read as 0";
     // Memory.
     Brk, "brk", Some(12), Some(214), Full, "";
-    Mmap, "mmap", Some(9), Some(222), Partial, "anonymous memory and files; of a file in a folder of the host, a private copy made at the call, and MAP_SHARED is ENODEV";
+    Mmap, "mmap", Some(9), Some(222), Partial, "anonymous memory, files and memory files (/dev/shm, memfd); shared anonymous memory is shared with the copies fork makes; of a file in a folder of the host, a private copy made at the call, and MAP_SHARED is ENODEV";
     Munmap, "munmap", Some(11), Some(215), Full, "";
+    MemfdCreate, "memfd_create", Some(319), Some(279), Partial, "no seals";
+    Shmget, "shmget", Some(29), Some(194), Partial, "permissions are kept and not checked: every process is the same user";
+    Shmat, "shmat", Some(30), Some(196), Full, "";
+    Shmdt, "shmdt", Some(67), Some(197), Full, "";
+    Shmctl, "shmctl", Some(31), Some(195), Partial, "IPC_STAT, IPC_SET (the mode) and IPC_RMID";
     Mprotect, "mprotect", Some(10), Some(226), Full, "";
     Mremap, "mremap", Some(25), Some(216), Partial, "anonymous memory and files; MREMAP_DONTUNMAP is refused";
     Madvise, "madvise", Some(28), Some(233), Partial, "MADV_DONTNEED and MADV_FREE release the pages; other advice is accepted without effect";
@@ -173,7 +178,7 @@ syscalls! {
     Wait4, "wait4", Some(61), Some(260), Partial, "children that ended; none is ever reported stopped or continued";
     Waitid, "waitid", Some(247), Some(95), Partial, "P_ALL, P_PID and P_PGID with WEXITED; no pidfd";
     Clone3, "clone3", Some(435), Some(435), Stub, "ENOSYS: C libraries fall back to clone";
-    Futex, "futex", Some(202), Some(98), Partial, "WAIT, WAKE, REQUEUE, CMP_REQUEUE, WAIT_BITSET and WAKE_BITSET; no priority inheritance, no WAKE_OP";
+    Futex, "futex", Some(202), Some(98), Partial, "WAIT, WAKE, REQUEUE, CMP_REQUEUE, WAIT_BITSET and WAKE_BITSET, in a process and across processes on shared memory; no priority inheritance, no WAKE_OP";
     SetTidAddress, "set_tid_address", Some(218), Some(96), Full, "";
     SetRobustList, "set_robust_list", Some(273), Some(99), Partial, "locks of a dying thread are released with FUTEX_OWNER_DIED; priority-inheriting locks are not woken";
     GetRobustList, "get_robust_list", Some(274), Some(100), Partial, "the calling thread only";

@@ -15,6 +15,7 @@ use crate::fs::share::{self, Pos, Share, ShareFile};
 use crate::fs::{
     self, File, O_ACCMODE, O_CLOEXEC, O_CREAT, O_EXCL, O_NONBLOCK, O_TRUNC, OpenFile, devices,
 };
+use crate::mm::shm;
 use crate::process::Cwd;
 use crate::uaccess::{self, UserIo};
 use crate::{arch, time};
@@ -41,6 +42,11 @@ fn read_path(addr: usize) -> Result<Vec<u8>, Errno> {
 
 /// The devices that exist whatever is on the disk.
 fn device(path: &[u8]) -> Option<Arc<dyn File>> {
+    if let Some(name) = shm::name_of(path)
+        && let Some(file) = shm::find_named(name)
+    {
+        return Some(file);
+    }
     match path {
         b"/dev/null" => Some(Arc::new(devices::Null)),
         b"/dev/zero" => Some(Arc::new(devices::Zero)),
@@ -178,6 +184,25 @@ pub fn open(c: &Caller, dirfd: usize, path: usize, flags: usize, mode: usize) ->
     let path = read_path(path)?;
     let flags = flags as u32;
     let status = flags & (O_ACCMODE | O_NONBLOCK | fs::O_APPEND);
+    if let Some(name) = shm::name_of(&path) {
+        // `shm_open`: memory with a name, whatever the disk has there.
+        if flags & fs::O_DIRECTORY != 0 {
+            return Err(Errno::ENOTDIR);
+        }
+        let perm =
+            mode as u32 & 0o7777 & !c.process.umask.load(core::sync::atomic::Ordering::Relaxed);
+        let file = shm::open_named(
+            name,
+            flags & O_CREAT != 0,
+            flags & O_EXCL != 0,
+            flags & O_TRUNC != 0 && flags & O_ACCMODE != 0,
+            perm,
+        )?;
+        return c
+            .process
+            .files
+            .install(OpenFile::new(file, status), flags & O_CLOEXEC != 0, 0);
+    }
     if let Some(file) = device(&path) {
         if flags & fs::O_DIRECTORY != 0 {
             return Err(Errno::ENOTDIR);
@@ -293,6 +318,13 @@ fn stat_at(c: &Caller, dirfd: usize, path: usize, flags: usize) -> Result<Stat, 
     }
     if let Some(file) = device(&path) {
         return Ok(file.stat());
+    }
+    if matches!(path.as_slice(), b"/dev/shm" | b"/dev/shm/") {
+        // Where `shm_open` keeps its names: there whatever the image has.
+        return Ok(Stat {
+            mode: S_IFDIR | 0o1777,
+            ..bare_directory()
+        });
     }
     if disk::root().is_none() {
         return match path.as_slice() {
@@ -476,6 +508,14 @@ pub fn unlink(c: &Caller, dirfd: usize, path: usize, flags: usize) -> SysResult 
     }
     let path = read_path(path)?;
     let directory = flags & AT_REMOVEDIR != 0;
+    if let Some(name) = shm::name_of(&path)
+        && shm::find_named(name).is_some()
+    {
+        if directory {
+            return Err(Errno::ENOTDIR);
+        }
+        return shm::unlink_named(name).map(|()| 0);
+    }
     // `rmdir(".")` is an error of its own; the root is merely busy.
     let nameless = || {
         if directory && path.ends_with(b".") {
@@ -851,13 +891,6 @@ pub fn truncate(c: &Caller, path: usize, len: usize) -> SysResult {
     Ok(0)
 }
 
-fn disk_file(file: &OpenFile) -> Result<&DiskFile, Errno> {
-    file.file
-        .as_any()
-        .downcast_ref::<DiskFile>()
-        .ok_or(Errno::EINVAL)
-}
-
 pub fn ftruncate(c: &Caller, fd: usize, len: usize) -> SysResult {
     let file = c.process.files.get(fd)?;
     if (len as isize) < 0 || !file.writable() {
@@ -867,7 +900,10 @@ pub fn ftruncate(c: &Caller, fd: usize, len: usize) -> SysResult {
         shared.truncate(len as u64)?;
         return Ok(0);
     }
-    disk_file(&file)?.truncate(len as u64)?;
+    match file.file.as_any().downcast_ref::<DiskFile>() {
+        Some(on_disk) => on_disk.truncate(len as u64)?,
+        None => file.file.truncate(len as u64)?,
+    }
     Ok(0)
 }
 
@@ -884,7 +920,8 @@ pub fn fallocate(c: &Caller, fd: usize, mode: usize, offset: usize, len: usize) 
         any.downcast_ref::<DiskFile>(),
         any.downcast_ref::<ShareFile>(),
     );
-    if disk.is_none() && shared.is_none() {
+    let memory = any.is::<shm::MemFile>();
+    if disk.is_none() && shared.is_none() && !memory {
         return Err(Errno::ENODEV);
     }
     if mode != 0 {
@@ -898,7 +935,8 @@ pub fn fallocate(c: &Caller, fd: usize, mode: usize, offset: usize, len: usize) 
         match (disk, shared) {
             (Some(disk), _) => disk.truncate(end as u64)?,
             (None, Some(shared)) => shared.truncate(end as u64)?,
-            (None, None) => {}
+            // Memory: longer, and the pages come when they are touched.
+            (None, None) => file.file.truncate(end as u64)?,
         }
     }
     Ok(0)

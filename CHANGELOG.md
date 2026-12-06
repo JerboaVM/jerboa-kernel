@@ -462,7 +462,12 @@ with the capability off. Not met yet.
   `getppid`, `setsid`, `setpgid`, `getpgid`, `getsid`,
   `PR_SET_PDEATHSIG`. A child whose parent ends passes to the first
   process.
-- The VM ends when the first process ends, whatever it made is running.
+- The VM ends when the first process ends, whatever else is running.
+- Memory the copies share: `mmap(MAP_SHARED | MAP_ANONYMOUS)`, the
+  files of `/dev/shm` (`shm_open`), `memfd_create` and System V
+  segments (`shmget`, `shmat`, `shmdt`, `shmctl`). A futex in shared
+  memory is one futex for every process that maps it, so semaphores and
+  locks that live there work across processes.
 - No `vfork`, no `exec`, no stopped processes.
 
 ### B5. Volumes and compatibility (in progress)

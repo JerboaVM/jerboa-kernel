@@ -17,6 +17,7 @@ use jk_hal::paging::{MapError, PageTable, Prot};
 use jk_hal::sync::SpinLock;
 
 use super::frames::{self, Frame};
+use super::shm::Object;
 use crate::fs::cache::{Mapped, Shared, Want};
 use crate::fs::disk::Node;
 
@@ -84,6 +85,15 @@ pub enum Backing {
         /// shared mapping may be written to, now or after `mprotect`.
         writable: bool,
     },
+    /// Memory that is nobody's in particular (`mm::shm`): its pages from
+    /// `offset`, a multiple of the page size. A shared mapping has the
+    /// object's own pages; a private one has copies of them, made when
+    /// it first touches each.
+    Memory {
+        object: Arc<Object>,
+        offset: u64,
+        shared: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -108,7 +118,10 @@ impl Backing {
     /// Whether the pages are somebody's besides the address space that
     /// maps them: a write goes to them, not to a copy.
     fn is_shared(&self) -> bool {
-        matches!(self, Backing::File { shared: true, .. })
+        matches!(
+            self,
+            Backing::File { shared: true, .. } | Backing::Memory { shared: true, .. }
+        )
     }
 
     /// What backs the memory `skip` bytes into a mapping backed by this.
@@ -135,6 +148,15 @@ impl Backing {
                 shared: *shared,
                 writable: *writable,
             },
+            Backing::Memory {
+                object,
+                offset,
+                shared,
+            } => Backing::Memory {
+                object: object.clone(),
+                offset: offset + skip as u64,
+                shared: *shared,
+            },
         }
     }
 
@@ -146,6 +168,7 @@ impl Backing {
     fn resized(&self, size: usize, new_size: usize) -> Option<Backing> {
         match self {
             Backing::Anonymous => Some(Backing::Anonymous),
+            Backing::Memory { .. } => Some(self.clone()),
             Backing::File {
                 node,
                 offset,
@@ -171,6 +194,22 @@ impl Backing {
     fn continues(&self, size: usize, next: &Backing) -> bool {
         match (self, next) {
             (Backing::Anonymous, Backing::Anonymous) => true,
+            (
+                Backing::Memory {
+                    object,
+                    offset,
+                    shared,
+                },
+                Backing::Memory {
+                    object: next_object,
+                    offset: next_offset,
+                    shared: next_shared,
+                },
+            ) => {
+                Arc::ptr_eq(object, next_object)
+                    && shared == next_shared
+                    && offset.checked_add(size as u64) == Some(*next_offset)
+            }
             (
                 Backing::File {
                     node,
@@ -272,6 +311,12 @@ pub struct AddressSpace {
 
 static NEXT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
+/// A number for an address space or for memory that several share: what
+/// a futex is told apart by.
+pub fn new_id() -> u64 {
+    NEXT_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+}
+
 impl AddressSpace {
     /// An empty address space.
     pub fn new(layout: Layout) -> Option<Arc<Self>> {
@@ -286,7 +331,7 @@ impl AddressSpace {
                 layout,
                 shared: false,
             }),
-            id: NEXT_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            id: new_id(),
         }))
     }
 
@@ -350,7 +395,7 @@ impl AddressSpace {
         drop(inner);
         let copy = Arc::new(Self {
             inner: SpinLock::new(copy),
-            id: NEXT_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            id: new_id(),
         });
         // A file that is mapped has to find the new address space too
         // when a page of it is written back or cut off.
@@ -629,6 +674,9 @@ impl AddressSpace {
             // the private copy.
             Some(prot) if !*shared => table.protect(addr, end, prot),
             Some(prot) => {
+                // Read-only first, also for memory shared on purpose:
+                // its next write makes the page writable again, with
+                // nothing copied.
                 table.protect(addr, end, prot.without(Prot::WRITE));
                 if perm.allows(Perm::W) && !of_file {
                     let mut va = addr;
@@ -713,6 +761,7 @@ impl AddressSpace {
                     Backing::Payload { .. } => "image",
                     Backing::Shared(_) => "shared with the kernel",
                     Backing::File { .. } => "file",
+                    Backing::Memory { .. } => "shared memory",
                 }
             );
         }
@@ -822,8 +871,11 @@ impl AddressSpace {
             }
             if write && !have.contains(Prot::WRITE) {
                 // A page shared with another address space, or made
-                // read-only to find this write.
-                if frames::refs(pa) == 1 {
+                // read-only to find this write. Memory that is shared
+                // on purpose is written where it is.
+                if frames::refs(pa) == 1
+                    || matches!(mapping.backing, Backing::Memory { shared: true, .. })
+                {
                     inner.table.protect(page, page + PAGE_SIZE, prot);
                 } else {
                     let copy = Frame::alloc().ok_or(FaultError::OutOfMemory)?;
@@ -909,6 +961,32 @@ impl AddressSpace {
                     // As on Linux: the mapping reaches further than
                     // the file, and there is nothing there to have.
                     Mapped::PastEnd => return Err(FaultError::Io),
+                }
+            }
+            None if let Backing::Memory {
+                object,
+                offset,
+                shared,
+            } = &mapping.backing =>
+            {
+                let index = (offset + (page - start) as u64) / PAGE_SIZE as u64;
+                let found = object
+                    .page(index, *shared)
+                    .map_err(|_| FaultError::OutOfMemory)?;
+                match found {
+                    Some(frame) if *shared => frame,
+                    // A private mapping starts from what the object has
+                    // now and goes its own way.
+                    Some(frame) => {
+                        let copy = Frame::alloc().ok_or(FaultError::OutOfMemory)?;
+                        jk_hal::frame::copy(copy.addr(), frame.addr());
+                        copy
+                    }
+                    None if index < object.size().div_ceil(PAGE_SIZE as u64) => {
+                        Frame::alloc().ok_or(FaultError::OutOfMemory)?
+                    }
+                    // Past the end of the object, as past the end of a file.
+                    None => return Err(FaultError::Io),
                 }
             }
             None if let Backing::Shared(pa) = mapping.backing
@@ -1027,6 +1105,47 @@ impl AddressSpace {
             for va in gone {
                 hidden.remove(&va);
             }
+        }
+    }
+
+    /// What tells the futex at `addr` from every other: this address
+    /// space and the address or, in memory that is shared, the memory
+    /// and the place in it, so that two processes that map it at
+    /// different addresses wait on and wake the same one.
+    pub fn futex_key(&self, addr: usize) -> (u64, u64) {
+        let inner = self.inner.lock();
+        match inner.find(addr) {
+            Some((
+                start,
+                Mapping {
+                    backing:
+                        Backing::Memory {
+                            object,
+                            offset,
+                            shared: true,
+                        },
+                    ..
+                },
+            )) => (object.id(), offset + (addr - start) as u64),
+            Some((
+                start,
+                Mapping {
+                    backing:
+                        Backing::File {
+                            node,
+                            offset,
+                            shared: true,
+                            ..
+                        },
+                    ..
+                },
+            )) => (
+                // The address of what the file's mappers share: a kernel
+                // address, which no counter reaches.
+                Arc::as_ptr(&node.shared) as u64,
+                offset + (addr - start) as u64,
+            ),
+            _ => (self.id, addr as u64),
         }
     }
 

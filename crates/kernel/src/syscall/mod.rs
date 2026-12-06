@@ -258,6 +258,11 @@ fn call(sys: Sys, a: [usize; 6], c: &Caller) -> SysResult {
         // Memory.
         Sys::Brk => Ok(c.process.space.brk(a[0])),
         Sys::Mmap => mem::mmap(c, a),
+        Sys::MemfdCreate => mem::memfd_create(c, a[0], a[1]),
+        Sys::Shmget => mem::shmget(c, a[0], a[1], a[2]),
+        Sys::Shmat => mem::shmat(c, a[0], a[1], a[2]),
+        Sys::Shmdt => mem::shmdt(c, a[0]),
+        Sys::Shmctl => mem::shmctl(c, a[0], a[1], a[2]),
         Sys::Munmap => c.process.space.unmap(a[0], a[1]).map(|()| 0),
         Sys::Mprotect => mem::mprotect(c, a[0], a[1], a[2]),
         Sys::Mremap => mem::mremap(c, a),
