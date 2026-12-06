@@ -228,6 +228,11 @@ impl<M: Mem> Queue<M> {
         if pending == 0 {
             return Ok(None);
         }
+        // The entry, and the buffers it names, were written before the
+        // index: without the barrier a weakly ordered CPU (ARM64) may read
+        // them first, see an entry of the previous lap, and take the
+        // device for broken.
+        fence(Ordering::Acquire);
         // No device returns more requests than it was given.
         if pending > self.size - self.free {
             return Err(Broken);

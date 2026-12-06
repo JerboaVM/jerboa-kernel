@@ -197,6 +197,12 @@ yet: what follows is the part that exists.
   was full of the page cache's own requests. `disk.queue=N` on the command
   line narrows the queue for tests.
 - An orderly stop prints how many reads, writes and flushes the disk got.
+- Fixed: on ARM64 a driver could read an entry of a queue's used ring
+  before the index that covers it, take an entry of the previous lap for
+  the device breaking the rules, and stop using the device. It showed on
+  Spark as "net: the device broke the send queue's rules" under four TCP
+  connections at once (1 of 2 runs of `cargo xtask nbench`, then a hang;
+  0 of 5 with the barrier the standard asks for).
 - `read` reads ahead only while a file is read in order: 32 pages, then
   twice as many each time up to 256 while the reads go on from where the
   last one ended. A read anywhere else brings what it asked for. Every
