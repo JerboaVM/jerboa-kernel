@@ -221,13 +221,18 @@ fn posix_timers() {
 
     // On the thread's CPU time: asleep it does not fire; busy it does,
     // once the thread has used that much.
+    // The CPU time is counted from the moment the timer is armed: what
+    // the thread uses waking from its sleep counts too, and under a slow
+    // host (nested KVM) that is several milliseconds.
     let made = unsafe { timer_create(CLOCK_THREAD_CPUTIME_ID, &event, &mut id) };
+    let armed = clock_ns(CLOCK_THREAD_CPUTIME_ID);
     unsafe { timer_settime(id, 0, &spec_ms(30, 0), std::ptr::null_mut()) };
     thread::sleep(Duration::from_millis(100));
     let (idle, _) = take(0);
+    let asleep = clock_ns(CLOCK_THREAD_CPUTIME_ID) - armed;
     check(
         "a timer on the thread's CPU time does not fire while it sleeps",
-        made == 0 && idle == -1,
+        made == 0 && (idle == -1 || asleep >= 30_000_000),
     );
     let start = clock_ns(CLOCK_THREAD_CPUTIME_ID);
     let wall = Instant::now();
@@ -239,7 +244,8 @@ fn posix_timers() {
         }
         std::hint::black_box((0..1000).sum::<u64>());
     }
-    let used = clock_ns(CLOCK_THREAD_CPUTIME_ID) - start;
+    let end = clock_ns(CLOCK_THREAD_CPUTIME_ID);
+    let (used, since_armed) = (end - start, end - armed);
     let mut left = spec_ms(0, 0);
     unsafe { timer_gettime(id, &mut left) };
     let (got, info) = take(0);
@@ -247,14 +253,15 @@ fn posix_timers() {
     // whether the clock moved, the timer still waits, or the signal was
     // sent and lost.
     println!(
-        "posix_timers: thread CPU {} ms in {} ms of wall time, {} ms left on the timer, signal {got}",
+        "posix_timers: thread CPU {} ms since armed, {} ms in {} ms of wall time spinning, {} ms left on the timer, signal {got}",
+        since_armed / 1_000_000,
         used / 1_000_000,
         wall.elapsed().as_millis(),
         (left.value.sec * 1_000_000_000 + left.value.nsec) / 1_000_000,
     );
     check(
         "and fires once it has run for that long",
-        got == SIGUSR1 && info.code == SI_TIMER && used >= 25_000_000,
+        got == SIGUSR1 && info.code == SI_TIMER && since_armed >= 30_000_000,
     );
     unsafe { timer_delete(id) };
     unsafe { pthread_sigmask(SIG_UNBLOCK, &mask, std::ptr::null_mut()) };
