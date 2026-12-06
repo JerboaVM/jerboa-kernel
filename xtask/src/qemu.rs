@@ -277,7 +277,7 @@ impl Vm<'_> {
                         r#"{{"mac":"{mac}","mtu":1500,"guest_ip":"{guest}","prefix":24,"gateway":"{gateway}","dns_ip":"{dns}","forwards":[{forwards}],"policy":{{"mode":"development"}}}}"#
                     );
                     let path = self.net_file();
-                    std::fs::write(&path, json).map_err(|e| format!("{}: {e}", path.display()))?;
+                    write_creating(&path, &json)?;
                     c.arg("--net-user").arg(&path);
                     c.args(["--ip", &format!("{guest}/24,{gateway},1500"), "--dns", dns]);
                 }
@@ -802,9 +802,32 @@ pub fn nbench_command(o: &Options) -> Result<u8, String> {
     Ok(0)
 }
 
+/// Writes `contents` at `path`, making its directory first: a tree copied
+/// without `target/` (into a test host, say) has none.
+fn write_creating(path: &Path, contents: &str) -> Result<(), String> {
+    let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(fail)?;
+    }
+    std::fs::write(path, contents).map_err(fail)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_is_written_where_its_directory_does_not_exist_yet() {
+        let dir = std::env::temp_dir().join(format!("xtask-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir
+            .join("target")
+            .join("xtask")
+            .join("1-x86_64-15-net.json");
+        write_creating(&path, "{}").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_payload_is_placed_inside_the_memory_of_the_vm() {
