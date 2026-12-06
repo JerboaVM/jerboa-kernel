@@ -37,6 +37,9 @@ pub enum Link {
     User { forward: Option<(u16, u16)> },
     /// A switch of the harness, on a socket.
     Switch(PathBuf),
+    /// A tap device of the host that somebody else made and set up, by
+    /// name: what the daemon gives a VM. QEMU only.
+    Tap(String),
 }
 
 /// How a VM's card is set up.
@@ -45,6 +48,7 @@ pub struct Card {
     pub link: Link,
     pub mac: [u8; 6],
     pub ip: [u8; 4],
+    pub prefix: u8,
     /// All zeros for a network that leads nowhere else.
     pub gateway: [u8; 4],
 }
@@ -55,6 +59,7 @@ impl Card {
             link: Link::User { forward },
             mac: GUEST_MAC,
             ip: GUEST_IP,
+            prefix: 24,
             gateway: GATEWAY,
         }
     }
@@ -65,8 +70,29 @@ impl Card {
             link: Link::Switch(socket.to_path_buf()),
             mac: [0x52, 0x54, 0x00, 0x00, 0x03, n],
             ip: [10, 0, 3, n],
+            prefix: 24,
             gateway: [0; 4],
         }
+    }
+
+    /// A card on a tap device, from `IFNAME,ADDR/PREFIX[,GATEWAY]`.
+    pub fn on_tap(spec: &str) -> Result<Card, String> {
+        let bad = || format!("--net-tap {spec:?}: IFNAME,ADDR/PREFIX[,GATEWAY]");
+        let ip = |s: &str| s.parse::<Ipv4Addr>().map(|a| a.octets()).map_err(|_| bad());
+        let mut parts = spec.split(',');
+        let name = parts.next().filter(|n| !n.is_empty()).ok_or_else(bad)?;
+        let (addr, prefix) = parts.next().and_then(|a| a.split_once('/')).ok_or_else(bad)?;
+        let addr = ip(addr)?;
+        let prefix = prefix.parse::<u8>().ok().filter(|p| *p <= 32).ok_or_else(bad)?;
+        let gateway = parts.next().map(ip).transpose()?.unwrap_or([0; 4]);
+        Ok(Card {
+            link: Link::Tap(name.to_string()),
+            // As the daemon derives it: from the address.
+            mac: [0x52, 0x54, addr[0], addr[1], addr[2], addr[3]],
+            ip: addr,
+            prefix,
+            gateway,
+        })
     }
 
     pub fn dns(&self) -> Option<&'static str> {

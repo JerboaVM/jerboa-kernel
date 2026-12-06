@@ -242,8 +242,9 @@ impl Vm<'_> {
                 }
                 Link::Switch(socket) => {
                     c.arg("--net-unix").arg(socket);
-                    c.args(["--ip", &format!("{guest}/24")]);
+                    c.args(["--ip", &format!("{guest}/{}", card.prefix)]);
                 }
+                Link::Tap(_) => return Err("Spark has no tap devices: --net-tap is for QEMU".into()),
             }
             c.args(["--mac", &mac]);
         }
@@ -385,6 +386,7 @@ impl Vm<'_> {
                     "stream,id=net0,server=off,addr.type=unix,addr.path={}",
                     socket.display()
                 ),
+                Link::Tap(name) => format!("tap,id=net0,ifname={name},script=no,downscript=no"),
             };
             let mac = card.mac.map(|b| format!("{b:02x}")).join(":");
             c.args([
@@ -578,7 +580,7 @@ pub fn run_command(o: &Options) -> Result<u8, String> {
         disks: &o.disks,
         log_writes: None,
         fault: "",
-        net: o.net.then(|| crate::netpeer::Card::user(None)),
+        net: o.card()?,
         smp: o.smp,
         mem_mib: o.mem_mib,
         append: &o.append,
@@ -616,6 +618,63 @@ pub fn run_command(o: &Options) -> Result<u8, String> {
             outcome.qemu_exit
         )),
     }
+}
+
+/// `cargo xtask nbench [SCALE]`: two VMs on a switch of the harness, one
+/// serving and one running the network benchmark against it.
+pub fn nbench_command(o: &Options) -> Result<u8, String> {
+    use crate::netpeer::{Card, Switch};
+    let &[arch] = o.archs.as_slice() else {
+        return Err("nbench takes one --arch".into());
+    };
+    let scale = o.rest.first().map_or("100", String::as_str).to_string();
+    let kernel = build_kernel(arch, o.release)?;
+    let payload = resolve_program(arch, "nbench")?;
+    let vmm = Vmm::choose(o.vmm, arch, false)?;
+    let socket = std::env::temp_dir().join(format!("jk-{}.sw", std::process::id()));
+    let _switch = Switch::start(&socket)?;
+    let serve: Vec<String> = ["nbench", "serve", "7000"].map(String::from).to_vec();
+    let call: Vec<String> = ["nbench", "client", "10.0.3.1", "7000", &scale, "quit"]
+        .map(String::from)
+        .to_vec();
+    let vm = |n: u8, args| Vm {
+        arch,
+        vmm: &vmm,
+        kernel: &kernel,
+        payload: Some(&payload),
+        disks: &[],
+        log_writes: None,
+        fault: "",
+        net: Some(Card::on_switch(&socket, n)),
+        smp: o.smp,
+        mem_mib: o.mem_mib,
+        append: &o.append,
+        args,
+        gdb: false,
+        control: None,
+    };
+    let (server, client) = (vm(1, &serve), vm(2, &call));
+    let timeout = Some(Duration::from_secs(if o.timeout_secs > 0 {
+        o.timeout_secs
+    } else {
+        600
+    }));
+    let (served, called) = std::thread::scope(|scope| {
+        let served = scope.spawn(|| server.boot(timeout, |_| {}));
+        let called = client.boot(timeout, |line| println!("{line}"));
+        (served.join().expect("the server's thread"), called)
+    });
+    let (served, called) = (served?, called?);
+    if called.guest_exit != Some(0) || served.guest_exit != Some(0) {
+        for line in &served.console {
+            println!("server: {line}");
+        }
+        return Err(format!(
+            "the client ended with {:?} and the server with {:?}",
+            called.guest_exit, served.guest_exit
+        ));
+    }
+    Ok(0)
 }
 
 #[cfg(test)]

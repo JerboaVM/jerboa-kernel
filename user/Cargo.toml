@@ -3,7 +3,7 @@
 # kernel does not.
 [workspace]
 resolver = "3"
-members = ["hello-raw", "raw-bss", "hello-std", "threads", "signals", "events", "conform", "bench", "files", "churn", "fbench", "powercut", "large", "pressure", "ctl", "net", "usock"]
+members = ["hello-raw", "raw-bss", "hello-std", "threads", "signals", "events", "conform", "bench", "files", "churn", "fbench", "powercut", "large", "pressure", "ctl", "net", "usock", "nbench"]
 
 [workspace.package]
 version = "0.1.0"

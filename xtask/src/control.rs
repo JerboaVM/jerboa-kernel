@@ -92,7 +92,7 @@ impl Session {
                 .iter()
                 .map(|card| jk_core::control::Net {
                     mac: card.mac,
-                    prefix: 24,
+                    prefix: card.prefix,
                     addr: card.ip,
                     gateway: card.gateway,
                     mtu: 1500,

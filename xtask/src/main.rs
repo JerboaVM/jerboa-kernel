@@ -96,6 +96,7 @@ pub const PROGRAMS: &[(&str, Kind)] = &[
     ("ctl", Kind::Musl),
     ("net", Kind::Musl),
     ("usock", Kind::Musl),
+    ("nbench", Kind::Musl),
     ("hello-glibc", Kind::Glibc),
     ("threads-glibc", Kind::Glibc),
     ("go-hello", Kind::Go),
@@ -116,9 +117,21 @@ pub struct Options {
     pub vmm: Option<qemu::VmmKind>,
     /// Disk images, the root disk first.
     pub disks: Vec<PathBuf>,
-    /// Give the VM a network card (`run` on QEMU).
+    /// Give the VM a network card on the VMM's user network (`run`).
     pub net: bool,
+    /// Give it one on a tap device instead: `IFNAME,ADDR/PREFIX[,GATEWAY]`.
+    pub net_tap: Option<String>,
     pub rest: Vec<String>,
+}
+
+impl Options {
+    /// The card `run` gives its VM, if any.
+    pub fn card(&self) -> Result<Option<netpeer::Card>, String> {
+        match &self.net_tap {
+            Some(spec) => netpeer::Card::on_tap(spec).map(Some),
+            None => Ok(self.net.then(|| netpeer::Card::user(None))),
+        }
+    }
 }
 
 pub fn root() -> PathBuf {
@@ -279,6 +292,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         vmm: None,
         disks: Vec::new(),
         net: false,
+        net_tap: None,
         rest: Vec::new(),
     };
     let mut it = args.iter();
@@ -295,6 +309,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--mem" => o.mem_mib = value("--mem")?.parse().map_err(|e| format!("--mem: {e}"))?,
             "--gdb" => o.gdb = true,
             "--net" => o.net = true,
+            "--net-tap" => o.net_tap = Some(value("--net-tap")?),
             "--append" => o.append = value("--append")?,
             "--filter" => o.filter = Some(value("--filter")?),
             "--timeout" => {
@@ -328,6 +343,10 @@ cargo xtask <command> [options]
   run        boot a program: run [options] PROGRAM [-- ARGUMENTS]
              PROGRAM is a test program's name or the path of a static ELF
   test       run the test suite under QEMU
+  nbench     boot two VMs on a switch, one serving and one running the
+             network benchmark against it: nbench [SCALE]
+  switch     be the switch of the network tests on a socket, for VMs
+             started by hand: switch SOCKET
   powercut   run a workload under QEMU with every write recorded, and check
              every disk a power cut could have left: powercut [STEPS [SEED]]
   syscalls   write docs/SYSCALLS.md from the kernel's table (--check: verify)
@@ -344,7 +363,9 @@ cargo xtask <command> [options]
                               is ../spark/target/{release,debug}/spark or $JK_SPARK
   --disk IMAGE                run: attach a disk image (repeatable; first is root)
   --gdb                       run: wait for a debugger on localhost:1234
-  --net                       run: give the VM a network card (QEMU's user network)
+  --net                       run: give the VM a network card on the VMM's user
+                              network (the guest is 10.0.2.15, the host 10.0.2.2)
+  --net-tap IF,ADDR/N[,GW]    run: give it one on a tap device that exists (QEMU)
   --timeout SECONDS           run: stop the VM after this long
   --filter TEXT               test: only the tests whose name contains TEXT";
 
@@ -375,6 +396,17 @@ fn main() -> ExitCode {
                 o.archs = Arch::ALL.to_vec();
             }
             suite::run(&o)
+        }
+        "nbench" => qemu::nbench_command(&o),
+        "switch" => {
+            // For VMs started by hand, such as another kernel's: the
+            // switch of the tests, until it is killed.
+            let path = o.rest.first().ok_or("switch needs the path of its socket")?;
+            let _switch = netpeer::Switch::start(Path::new(path))?;
+            eprintln!("xtask: a switch on {path}");
+            loop {
+                std::thread::park();
+            }
         }
         "powercut" => powercut::run(&o),
         "syscalls" => syscalls::run(o.check),
