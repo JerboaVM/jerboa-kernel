@@ -426,6 +426,15 @@ measurement on KVM is pending.
   `accept4`, `connect`, `send*`, `recv*`, `shutdown`, the options the
   standard libraries set, `poll` and `epoll` on them
   (`docs/SYSCALLS.md`).
+- TCP repairs a run of losses without waiting for its timer. In a
+  recovery each acknowledgment sends again the next hole the peer's
+  selective acknowledgments show, not one hole per round trip, and a
+  hole in what was sent during the recovery keeps it going instead of
+  leaving the timer to find it. Data held beyond a hole is bounded by the
+  receive buffer, a segment's worth each, no longer by 64 pieces. iperf3
+  between two VMs on Spark stood still for seconds at a time at about
+  1 Gbit/s; it now runs at 3.4 Gbit/s with no interval empty (host test
+  `a_full_queue_on_the_way_costs_no_timeout`).
 - `TCP_INFO` reports the connection's state, round-trip time, timeout,
   segment size, congestion window and retransmissions, the rest of
   `struct tcp_info` as 0. It used to be refused, and iperf3, which reads

@@ -619,7 +619,11 @@ fn keepalive_notices_a_dead_peer_and_not_a_quiet_one() {
 fn pieces_beyond_a_hole_are_bounded() {
     let mut n = Net::established();
     let base = n.b.tcb.rcv_nxt;
-    for i in 0..(OOO_MAX as u32 * 3) {
+    // As many as the buffer holds full segments: tiny pieces do not get
+    // more.
+    let bound = cfg().rcv_buf / usize::from(MSS);
+    assert!(bound > OOO_MIN);
+    for i in 0..(bound as u32 * 3) {
         let h = Tcp {
             src: 1,
             dst: 2,
@@ -633,7 +637,7 @@ fn pieces_beyond_a_hole_are_bounded() {
             panic!("nothing is in order")
         });
     }
-    assert_eq!(n.b.tcb.ooo.len(), OOO_MAX);
+    assert_eq!(n.b.tcb.ooo.len(), bound);
     // The answer names the ranges held.
     let mut acks = Vec::new();
     n.b.tcb.output(n.now, usize::MAX, &mut |o| acks.push(*o));
@@ -842,4 +846,60 @@ fn tcp_info_of_a_listener_and_its_states() {
         u32::MAX,
         "a time too long is clamped, not wrapped"
     );
+}
+
+// A queue on the way that holds so many packets and drops the rest, as a
+// virtual switch's does: a large window loses runs of segments at once,
+// and some of what is sent again during the recovery. The holes the peer
+// reports are each sent again as acknowledgments come, never waiting for
+// the timer: iperf3 between two VMs stood still for seconds at a time
+// when they did.
+#[test]
+fn a_full_queue_on_the_way_costs_no_timeout() {
+    for cap in [16usize, 64, 256] {
+        let mut big = cfg();
+        big.rcv_buf = 1 << 20;
+        big.gso = 65535;
+        let mut n = Net::new(big, big);
+        n.secs(1);
+        let clock = std::rc::Rc::new(core::cell::Cell::new(0u64));
+        let c = clock.clone();
+        let mut queued: Vec<u64> = Vec::new();
+        n.filter = Some(Box::new(move |from_a, _, d| {
+            if !from_a || d.is_empty() {
+                return true;
+            }
+            let now = c.get();
+            queued.retain(|&t| t > now);
+            let room = queued.len() < cap;
+            if room {
+                queued.push(now + MS / 2);
+            }
+            room
+        }));
+        let total = 8 << 20;
+        write(&mut n.a, &pattern(total, 7));
+        let (start, mut last, mut got, mut worst) = (n.now, n.now, 0, 0);
+        while got < total && n.now - start < 30_000 * MS {
+            clock.set(n.now);
+            let until = n.now + MS / 4;
+            n.run(until);
+            let r = read(&mut n.b).len();
+            if r > 0 {
+                worst = worst.max(n.now - last);
+                last = n.now;
+            }
+            got += r;
+        }
+        assert_eq!(got, total, "queue of {cap}");
+        assert!(
+            n.a.tcb.info().total_retrans > 0,
+            "the queue dropped nothing"
+        );
+        assert!(
+            worst < RTO_MIN,
+            "queue of {cap}: stood still {} ms",
+            worst / MS
+        );
+    }
 }

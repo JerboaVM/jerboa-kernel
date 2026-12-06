@@ -54,8 +54,10 @@ const DATA_RETRIES: u32 = 15;
 /// The shift this end asks the peer to apply to the windows it is sent:
 /// windows up to 8 MiB, in steps of 128 bytes.
 pub const WSCALE: u8 = 7;
-/// Segments of data kept beyond a hole.
-const OOO_MAX: usize = 64;
+/// Pieces of data kept beyond a hole, at the least: a larger receive
+/// buffer keeps as many as its full segments, so that a window that lost
+/// its first segment is not lost whole.
+const OOO_MIN: usize = 64;
 /// The segment size assumed of a peer that states none (RFC 9293, 3.7.1).
 const MSS_DEFAULT: u16 = 536;
 const CWND_MAX: usize = 1 << 30;
@@ -234,7 +236,12 @@ pub struct Tcb<P> {
     dupacks: u32,
     in_recovery: bool,
     recover: u32,
+    /// A segment to send again at `rexmit_seq`, once.
     rexmit_one: bool,
+    rexmit_seq: u32,
+    /// In a recovery, where the search for the next hole goes on: what
+    /// lies before was sent again already.
+    rexmit_next: u32,
     probe: bool,
 
     srtt: u64,
@@ -300,6 +307,8 @@ impl<P: Payload> Tcb<P> {
             in_recovery: false,
             recover: iss,
             rexmit_one: false,
+            rexmit_seq: iss,
+            rexmit_next: iss,
             probe: false,
             srtt: 0,
             rttvar: 0,
@@ -622,6 +631,7 @@ impl<P: Payload> Tcb<P> {
                 self.in_recovery = false;
                 self.dupacks = 0;
                 self.rexmit_one = false;
+                self.rexmit_next = self.snd_una;
             }
             // The window is shut, or too small to be worth a segment:
             // one byte asks. A peer that says "no room" is alive, so
@@ -737,12 +747,21 @@ impl<P: Payload> Tcb<P> {
         let mut sent = false;
         let end = self.data_end();
         if core::mem::take(&mut self.rexmit_one) {
-            // Fast retransmit: the first segment not acknowledged, once.
-            let len = (end.wrapping_sub(self.snd_una) as i32).max(0) as usize;
-            let len = len.min(self.mss).min(self.snd_wnd.max(1));
-            let fin = self.fin_queued && self.snd_una.wrapping_add(len as u32) == end;
+            // A segment the peer is missing, once: the first one not
+            // acknowledged, or a hole further on that it reported.
+            let seq = if lt(self.rexmit_seq, self.snd_una) {
+                self.snd_una
+            } else {
+                self.rexmit_seq
+            };
+            let len = (end.wrapping_sub(seq) as i32).max(0) as usize;
+            let len = len
+                .min(self.mss)
+                .min(self.snd_wnd.max(1))
+                .min(self.rexmit_next.wrapping_sub(seq).max(1) as usize);
+            let fin = self.fin_queued && seq.wrapping_add(len as u32) == end;
             if len > 0 || fin {
-                self.emit_data(self.snd_una, len, fin, emit);
+                self.emit_data(seq, len, fin, emit);
                 sent = true;
             }
         }
@@ -1083,7 +1102,7 @@ impl<P: Payload> Tcb<P> {
                 break;
             }
         }
-        if self.ooo.len() >= OOO_MAX {
+        if self.ooo.len() >= OOO_MIN.max(self.cfg.rcv_buf / self.mss.max(1)) {
             // The farthest piece goes: the nearest are the ones that
             // let the window move.
             if at == self.ooo.len() {
@@ -1173,6 +1192,51 @@ impl<P: Payload> Tcb<P> {
 
     /// The acknowledgment and the window of a segment. `None` when the
     /// segment is to be dropped.
+    /// Sends the segment at `seq` again.
+    fn resend(&mut self, seq: u32) {
+        self.rexmit_one = true;
+        self.rexmit_seq = seq;
+        self.rexmit_next = seq.wrapping_add(self.mss as u32);
+        self.total_retrans += 1;
+    }
+
+    /// In a recovery, sends again the first segment of the next hole the
+    /// selective acknowledgments of `h` show, past what was sent again
+    /// already (RFC 6675, simplified: the peer's latest blocks stand for
+    /// the scoreboard). Whether there was one.
+    fn next_hole(&mut self, h: &Tcp) -> bool {
+        if !self.sack_ok {
+            return false;
+        }
+        let n = usize::from(h.opts.sacks).min(h.opts.sack.len());
+        let mut blocks = h.opts.sack;
+        let blocks = &mut blocks[..n];
+        blocks.sort_unstable_by(|a, b| a.0.wrapping_sub(h.ack).cmp(&b.0.wrapping_sub(h.ack)));
+        let mut at = if lt(self.rexmit_next, h.ack) {
+            h.ack
+        } else {
+            self.rexmit_next
+        };
+        for &(left, right) in blocks.iter() {
+            // A block must lie in what was sent and not acknowledged.
+            if !(lt(h.ack, left) && lt(left, right) && le(right, self.snd_max)) {
+                continue;
+            }
+            if lt(at, left) {
+                self.resend(at);
+                // Not past the hole: the block after it arrived.
+                if lt(left, self.rexmit_next) {
+                    self.rexmit_next = left;
+                }
+                return true;
+            }
+            if lt(at, right) {
+                at = right;
+            }
+        }
+        false
+    }
+
     fn input_ack(&mut self, h: &Tcp, len: usize, now: u64) -> Option<usize> {
         if lt(self.snd_max, h.ack) {
             // It acknowledges what was never sent.
@@ -1207,10 +1271,11 @@ impl<P: Payload> Tcb<P> {
                     self.cwnd = self.ssthresh + 3 * self.mss;
                     self.in_recovery = true;
                     self.recover = self.snd_max;
-                    self.rexmit_one = true;
-                    self.total_retrans += 1;
+                    self.resend(self.snd_una);
                     self.rtt_sample = None;
-                } else if self.in_recovery {
+                } else if self.in_recovery && !self.next_hole(h) {
+                    // A segment left the network: one may go in its
+                    // place, a hole the peer reported first.
                     self.cwnd = (self.cwnd + self.mss).min(CWND_MAX);
                 }
             }
@@ -1241,13 +1306,24 @@ impl<P: Payload> Tcb<P> {
         self.queued -= data;
 
         if self.in_recovery {
-            if le(self.recover, h.ack) {
+            if le(self.recover, h.ack) && self.next_hole(h) {
+                // Everything lost before the recovery began is repaired,
+                // and the peer reports a hole in what was sent during
+                // it. With the window full no more duplicates may come to
+                // say so, and only the timer would: the recovery goes on.
+                self.recover = self.snd_max;
+                self.cwnd = self.ssthresh;
+            } else if le(self.recover, h.ack) {
                 self.cwnd = self.ssthresh;
                 self.in_recovery = false;
                 self.dupacks = 0;
             } else {
-                // A partial acknowledgment: the next hole.
-                self.rexmit_one = true;
+                // A partial acknowledgment: the next hole, the one at the
+                // acknowledgment if the peer reports none and it was not
+                // sent again yet.
+                if !self.next_hole(h) && le(self.rexmit_next, h.ack) {
+                    self.resend(h.ack);
+                }
                 self.cwnd = self.cwnd.saturating_sub(acked).max(self.mss) + self.mss;
             }
         } else {
