@@ -74,8 +74,13 @@ impl Bus {
         let mut config = Config([0xff; CONFIG_SIZE]);
         // Without a device the vendor reads as all ones: skip the rest.
         if self.read16(slot, 0) != 0xffff {
-            for (i, word) in config.0.chunks_exact_mut(4).enumerate() {
-                word.copy_from_slice(&self.read32(slot, i * 4).to_le_bytes());
+            for off in (0..CONFIG_SIZE).step_by(4) {
+                let word = if config.is_window(off) {
+                    0
+                } else {
+                    self.read32(slot, off)
+                };
+                config.0[off..off + 4].copy_from_slice(&word.to_le_bytes());
             }
         }
         config

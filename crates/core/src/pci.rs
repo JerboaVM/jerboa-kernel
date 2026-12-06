@@ -146,6 +146,17 @@ impl Config {
         wide
     }
 
+    /// Whether the 32 bits at `off` are the data window of a virtio
+    /// `VIRTIO_PCI_CAP_PCI_CFG` capability among those already read: an
+    /// access there reaches the device's registers, so a copy of the
+    /// configuration space leaves it alone. Firecracker answers a read of
+    /// that window it was not set up for with a warning on its console.
+    pub fn is_window(&self, off: usize) -> bool {
+        self.capabilities().any(|(kind, at)| {
+            kind == CAP_VENDOR && at + 20 <= CONFIG_SIZE && self.u8(at + 3) == 5 && at + 16 == off
+        })
+    }
+
     /// The capabilities: each one's kind and where it starts.
     pub fn capabilities(&self) -> impl Iterator<Item = (u8, usize)> + '_ {
         // Bit 4 of the status register says there is a list.
@@ -379,6 +390,29 @@ mod tests {
                 msix_entries: 2,
             })
         );
+    }
+
+    // Read in order, one dword at a time, as the kernel copies it: the
+    // window is known before it is reached, and nothing else is skipped.
+    #[test]
+    fn the_pci_cfg_window_is_not_read() {
+        let mut full = contract_device();
+        full.0[0x85] = 0x90;
+        vendor_cap(&mut full, 0x90, 0, 5, 0, 0, 0);
+        full.0[0x92] = 20;
+        let mut copy = Config([0xff; CONFIG_SIZE]);
+        let mut skipped = alloc::vec::Vec::new();
+        for off in (0..CONFIG_SIZE).step_by(4) {
+            if copy.is_window(off) {
+                skipped.push(off);
+                copy.0[off..off + 4].fill(0);
+            } else {
+                copy.0[off..off + 4].copy_from_slice(&full.0[off..off + 4]);
+            }
+        }
+        assert_eq!(skipped, [0xa0]);
+        assert_eq!(virtio_layout(&copy), virtio_layout(&full));
+        assert!(!contract_device().is_window(0x50 + 16));
     }
 
     #[test]

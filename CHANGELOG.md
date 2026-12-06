@@ -685,7 +685,16 @@ Across phases:
   message-signalled interrupts through an ITS and has a 16550 for a
   console, none of which the kernel has.
   Checked on ARM64 that nothing else changed (Spark 70/0/8, QEMU
-  74/0/4). Not yet run on Firecracker.
+  74/0/4). First run on Firecracker 1.17 with KVM at `72d3019`: 34
+  passed, 32 failed, 12 skipped. Every failure was one cause: the
+  driver told the device ACKNOWLEDGE and DRIVER in one write, which
+  Firecracker refuses, and the device stayed in reset with no disk and
+  no control channel. The status now goes one bit at a time and is read
+  back after each step, and a device that does not take one is given
+  up. Copying a device's configuration space no longer reads the data
+  window of its `VIRTIO_PCI_CAP_PCI_CFG` capability, which reaches the
+  device's registers and made Firecracker warn. Not yet run again on
+  Firecracker.
 - Free page reporting. With a virtio-balloon that offers it (slot 4 of
   the contract; Spark with `memory_reclaim`, QEMU with
   `free-page-reporting=on`), the kernel tells the host about free blocks

@@ -66,6 +66,8 @@ pub enum Error {
     Registers,
     /// The device never finished resetting.
     Reset,
+    /// The device did not take a step of its initialization.
+    Status,
     /// The device lacks a feature the driver cannot work without, or
     /// refused the set the driver chose.
     Features,
@@ -146,12 +148,24 @@ impl Device {
             }
             core::hint::spin_loop();
         }
-        device
-            .common
-            .write8(DEVICE_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
+        // One bit at a time, as the standard orders them: Firecracker
+        // refuses a step that skips one and leaves the device in reset.
+        device.advance(STATUS_ACKNOWLEDGE)?;
+        device.advance(STATUS_ACKNOWLEDGE | STATUS_DRIVER)?;
         // Changes of the device's configuration are not listened to.
         device.common.write16(CONFIG_VECTOR, NO_VECTOR);
         Ok(device)
+    }
+
+    /// Moves the device to `status` and reads it back: a device that did
+    /// not take the step is not driven further.
+    fn advance(&self, status: u8) -> Result<(), Error> {
+        self.common.write8(DEVICE_STATUS, status);
+        if self.common.read8(DEVICE_STATUS) == status {
+            Ok(())
+        } else {
+            Err(Error::Status)
+        }
     }
 
     /// The features the device offers.
@@ -177,8 +191,7 @@ impl Device {
             self.common.write32(DRIVER_FEATURE, word);
         }
         let status = STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK;
-        self.common.write8(DEVICE_STATUS, status);
-        if self.common.read8(DEVICE_STATUS) & STATUS_FEATURES_OK == 0 {
+        if self.advance(status).is_err() {
             self.fail();
             return Err(Error::Features);
         }

@@ -32,6 +32,9 @@ fuzz_target!(|data: &[u8]| {
         seen += 1;
         assert!(seen <= CONFIG_SIZE, "the capability list does not end");
     }
+    for off in (0..CONFIG_SIZE).step_by(4) {
+        core::hint::black_box(config.is_window(off));
+    }
     if let Ok(layout) = pci::virtio_layout(&config) {
         core::hint::black_box(&layout);
     }
