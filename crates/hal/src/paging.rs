@@ -351,6 +351,10 @@ impl PageTable {
 
     /// Unmaps every page in `start..end`, calling `unmapped(va, frame)` for
     /// each one that was mapped, after the TLBs no longer hold it.
+    ///
+    /// A last-level table left with no entries goes too: kept, it would
+    /// hold a frame in every 2 MiB of memory a program once mapped, and
+    /// no block that large would be free to give back to the host.
     pub fn unmap(&mut self, start: usize, end: usize, mut unmapped: impl FnMut(usize, PhysAddr)) {
         self.walk(
             start,
@@ -362,6 +366,25 @@ impl PageTable {
             },
             &mut unmapped,
         );
+        self.prune(start, end);
+    }
+
+    /// Frees the last-level tables of `start..end` that map nothing.
+    fn prune(&mut self, start: usize, end: usize) {
+        let (start, end) = (
+            align_down(start, PAGE_SIZE),
+            align_up(end.min(USER_END), PAGE_SIZE),
+        );
+        if start >= end {
+            return;
+        }
+        let mut empty = Tables {
+            pa: [0; PRUNE_BATCH],
+            len: 0,
+        };
+        // SAFETY: `&mut self` gives exclusive access to these tables.
+        unsafe { prune_level(self.root, 3, start, end, &mut empty) };
+        empty.free();
     }
 
     /// Changes the permissions of every mapped page in `start..end`.
@@ -478,6 +501,63 @@ unsafe fn walk_level(
             } else if !arch::pte_is_leaf(*e, level) {
                 // SAFETY: as above, one level down.
                 unsafe { walk_level(arch::pte_addr(*e), level - 1, va, next, f) };
+            }
+        }
+        va = next;
+    }
+}
+
+/// Tables taken out of the tree, to free once no CPU can walk them.
+const PRUNE_BATCH: usize = 64;
+
+struct Tables {
+    pa: [u64; PRUNE_BATCH],
+    len: usize,
+}
+
+impl Tables {
+    fn push(&mut self, pa: u64) {
+        if self.len == PRUNE_BATCH {
+            self.free();
+        }
+        self.pa[self.len] = pa;
+        self.len += 1;
+    }
+
+    /// Frees the tables once every CPU has forgotten them: a CPU caches
+    /// the tables of a walk as it caches its result.
+    fn free(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        arch::tlb_flush_all();
+        for &pa in &self.pa[..self.len] {
+            upcall::jk_frame_free(PhysAddr(pa), 0);
+        }
+        self.len = 0;
+    }
+}
+
+/// Takes the empty last-level tables of `start..end` under `table_pa` out
+/// of the tree and into `empty`.
+///
+/// # Safety
+/// The caller must have exclusive access to the tables under `table_pa`.
+unsafe fn prune_level(table_pa: u64, level: usize, start: usize, end: usize, empty: &mut Tables) {
+    let mut va = start;
+    while va < end {
+        let next = (align_down(va, span(level)) + span(level)).min(end);
+        // SAFETY: exclusivity is the caller's; `table_pa` is a table of it.
+        let e = unsafe { &mut table(table_pa)[index(va, level)] };
+        if arch::pte_present(*e) && !arch::pte_is_leaf(*e, level) {
+            let below = arch::pte_addr(*e);
+            if level > 1 {
+                // SAFETY: as above, one level down.
+                unsafe { prune_level(below, level - 1, va, next, empty) };
+            } else if unsafe { table(below) }.iter().all(|&x| x == 0) {
+                // SAFETY (the condition): as above; the table is only read.
+                *e = 0;
+                empty.push(below);
             }
         }
         va = next;

@@ -55,6 +55,31 @@ struct Test {
 
 const TESTS: &[Test] = &[
     Test {
+        name: "mem-reporting",
+        program: "reclaim",
+        append: "",
+        args: &["160"],
+        smp: 2,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: false,
+        exit: 0,
+        reject: &["memory balloon:"],
+        expect: &[
+            "ok: memory in use is not taken while the kernel reports what is free",
+            "ok: memory freed and taken again reads as zeros",
+            "ok: and holds what is written to it",
+            "reclaim: ok",
+            "memory: ",
+        ],
+        exit_or: &[],
+        fault: "",
+        net: Net::None,
+        mounts: &[],
+        shares: &[],
+        control: None,
+    },
+    Test {
         name: "raw-hello",
         program: "hello-raw",
         append: "",
@@ -2410,6 +2435,30 @@ fn check_image(image: &Path, program: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// For `reclaim`, which frees the megabytes its argument says: whether
+/// the kernel reported fewer than those to the host. What was free from
+/// the start is reported too, but the program holds the megabytes then,
+/// and the VM has fewer than twice as many.
+fn unreported(t: &Test, console: &[String]) -> Option<String> {
+    if t.program != "reclaim" {
+        return None;
+    }
+    let freed: u64 = t.args.first()?.parse().ok()?;
+    let said = console.iter().find_map(|l| {
+        let rest = &l[l.find("memory: ")? + "memory: ".len()..];
+        rest.strip_suffix(" MiB reported free to the host")?
+            .parse::<u64>()
+            .ok()
+    });
+    match said {
+        Some(mib) if mib >= freed => None,
+        Some(mib) => Some(format!(
+            "the kernel reported {mib} MiB free to the host; the program freed {freed}"
+        )),
+        None => Some("the kernel did not say what it reported to the host".into()),
+    }
+}
+
 /// Whether `expect` appears in `console` in order, each on a line of its own
 /// or inside one (kernel lines carry a time stamp).
 fn missing<'a>(console: &[String], expect: &[&'a str]) -> Option<&'a str> {
@@ -2708,6 +2757,7 @@ pub fn run(o: &Options) -> Result<u8, String> {
                         })
                     }))
                     .or(left.map(|e| format!("the disk afterwards: {e}")))
+                    .or(unreported(t, &out.console))
                     .or((matches!(t.net, Net::Serve(_))
                         && !served.load(std::sync::atomic::Ordering::Acquire))
                     .then(|| "the host did not get back what it sent the guest".to_string()))

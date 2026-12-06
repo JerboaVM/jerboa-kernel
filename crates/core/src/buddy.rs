@@ -4,6 +4,16 @@
 //! free in a table of [`Meta`] the caller provides (a static array in the
 //! kernel, a `Vec` in the tests). Free blocks of each order are doubly linked
 //! through that table, so allocation and release are O(orders) with no heap.
+//!
+//! A free block is fresh or reported. Reported means the host was told it
+//! is free and may have dropped the memory behind it (free page
+//! reporting): it reads as zeros, or as anything, and costs the host
+//! nothing until it is touched again. The allocator hands out fresh blocks
+//! first, so reported memory stays with the host for as long as there is
+//! other memory, and [`Buddy::take_unreported`] finds what to report next
+//! without walking what was reported already. Being wrong about a block
+//! costs only memory: a reported block taken for fresh is reported again,
+//! never the other way around.
 
 /// Largest block is `2^MAX_ORDER` frames: 4 MiB of 4 KiB frames, enough to
 /// report free memory to the host in 2 MiB units.
@@ -15,8 +25,10 @@ const NIL: u32 = u32::MAX;
 enum State {
     /// Not managed: a hole, firmware data, or memory not handed over yet.
     Reserved,
-    /// First frame of a free block of `order`.
+    /// First frame of a free block of `order` the host was not told of.
     Free,
+    /// First frame of a free block of `order` the host was told of.
+    Reported,
     /// First frame of an allocated block of `order`.
     Allocated,
     /// Any frame of a block other than its first.
@@ -56,8 +68,14 @@ pub enum BuddyError {
 /// The allocator. `S` is the table: `&mut [Meta]`, `Vec<Meta>`, ...
 pub struct Buddy<S> {
     meta: S,
+    /// Fresh free blocks of each order.
     heads: [u32; ORDERS],
+    /// Reported free blocks of each order.
+    reported_heads: [u32; ORDERS],
+    /// Free blocks of each order, fresh and reported.
     free: [usize; ORDERS],
+    /// Reported free blocks of each order.
+    reported: [usize; ORDERS],
 }
 
 impl<S: AsRef<[Meta]> + AsMut<[Meta]>> Buddy<S> {
@@ -69,7 +87,9 @@ impl<S: AsRef<[Meta]> + AsMut<[Meta]>> Buddy<S> {
         Self {
             meta,
             heads: [NIL; ORDERS],
+            reported_heads: [NIL; ORDERS],
             free: [0; ORDERS],
+            reported: [0; ORDERS],
         }
     }
 
@@ -97,6 +117,22 @@ impl<S: AsRef<[Meta]> + AsMut<[Meta]>> Buddy<S> {
         self.free
     }
 
+    /// Free frames the host was told of, in frames.
+    pub fn reported_frames(&self) -> usize {
+        self.reported
+            .iter()
+            .enumerate()
+            .map(|(order, n)| n << order)
+            .sum()
+    }
+
+    /// Free blocks of `min_order` or larger that the host was not told of.
+    pub fn unreported_blocks(&self, min_order: usize) -> usize {
+        (min_order.min(ORDERS)..ORDERS)
+            .map(|o| self.free[o] - self.reported[o])
+            .sum()
+    }
+
     /// Hands the reserved frames `start..end` to the allocator.
     pub fn add_range(&mut self, start: usize, end: usize) -> Result<(), BuddyError> {
         let meta = self.meta.as_mut();
@@ -119,20 +155,32 @@ impl<S: AsRef<[Meta]> + AsMut<[Meta]>> Buddy<S> {
             for m in &mut self.meta.as_mut()[at..at + (1 << order)] {
                 m.state = State::Tail;
             }
-            self.insert_merging(at, order);
+            self.insert_merging(at, order, false);
             at += 1 << order;
         }
         Ok(())
     }
 
     /// Allocates `2^order` contiguous frames and returns the index of the first.
+    /// Fresh memory goes first, of any size: a reported block is taken
+    /// only when no fresh one is large enough.
     pub fn alloc(&mut self, order: usize) -> Option<usize> {
-        let from = (order..ORDERS).find(|&o| self.heads[o] != NIL)?;
-        let idx = self.heads[from] as usize;
+        let (from, reported) = match (order..ORDERS).find(|&o| self.heads[o] != NIL) {
+            Some(o) => (o, false),
+            None => (
+                (order..ORDERS).find(|&o| self.reported_heads[o] != NIL)?,
+                true,
+            ),
+        };
+        let idx = if reported {
+            self.reported_heads[from]
+        } else {
+            self.heads[from]
+        } as usize;
         self.unlink(idx, from);
-        // Split down, giving the upper halves back.
+        // Split down, giving the upper halves back as what they were.
         for o in (order..from).rev() {
-            self.link(idx + (1 << o), o);
+            self.link(idx + (1 << o), o, reported);
         }
         let m = &mut self.meta.as_mut()[idx];
         m.state = State::Allocated;
@@ -153,58 +201,118 @@ impl<S: AsRef<[Meta]> + AsMut<[Meta]>> Buddy<S> {
         if m.order as usize != order {
             return Err(BuddyError::WrongOrder);
         }
-        self.insert_merging(idx, order);
+        self.insert_merging(idx, order, false);
         Ok(())
     }
 
-    /// Frees the block at `idx`, merging it with its buddy while that is free.
-    fn insert_merging(&mut self, mut idx: usize, mut order: usize) {
+    /// Takes the largest fresh free block of `min_order` or larger, to
+    /// tell the host of it: `(first frame, order)`. The block is the
+    /// caller's until [`Buddy::put_reported`] gives it back, and nobody
+    /// is handed it meanwhile.
+    pub fn take_unreported(&mut self, min_order: usize) -> Option<(usize, usize)> {
+        let order = (min_order..ORDERS).rev().find(|&o| self.heads[o] != NIL)?;
+        let idx = self.heads[order] as usize;
+        self.unlink(idx, order);
+        let m = &mut self.meta.as_mut()[idx];
+        m.state = State::Allocated;
+        m.order = order as u8;
+        Some((idx, order))
+    }
+
+    /// Gives back a block from [`Buddy::take_unreported`] the host was
+    /// told of. Merged with a fresh buddy freed meanwhile, the larger
+    /// block is fresh: it is reported again, whole.
+    pub fn put_reported(&mut self, idx: usize, order: usize) -> Result<(), BuddyError> {
+        let m = self
+            .meta
+            .as_ref()
+            .get(idx)
+            .ok_or(BuddyError::NotAllocated)?;
+        if m.state != State::Allocated {
+            return Err(BuddyError::NotAllocated);
+        }
+        if m.order as usize != order {
+            return Err(BuddyError::WrongOrder);
+        }
+        self.insert_merging(idx, order, true);
+        Ok(())
+    }
+
+    /// Frees the block at `idx`, merging it with its buddy while that is
+    /// free. The result is reported only if every part of it was.
+    fn insert_merging(&mut self, mut idx: usize, mut order: usize, mut reported: bool) {
         while order < MAX_ORDER {
             let buddy = idx ^ (1 << order);
             let Some(b) = self.meta.as_ref().get(buddy) else {
                 break;
             };
-            if b.state != State::Free || b.order as usize != order {
+            if !matches!(b.state, State::Free | State::Reported) || b.order as usize != order {
                 break;
             }
+            reported &= b.state == State::Reported;
             self.unlink(buddy, order);
             let (low, high) = (idx.min(buddy), idx.max(buddy));
             self.meta.as_mut()[high].state = State::Tail;
             idx = low;
             order += 1;
         }
-        self.link(idx, order);
+        self.link(idx, order, reported);
     }
 
-    fn link(&mut self, idx: usize, order: usize) {
-        let head = self.heads[order];
+    fn link(&mut self, idx: usize, order: usize, reported: bool) {
+        let heads = if reported {
+            &mut self.reported_heads
+        } else {
+            &mut self.heads
+        };
+        let head = heads[order];
+        heads[order] = idx as u32;
         let meta = self.meta.as_mut();
         meta[idx] = Meta {
             next: head,
             prev: NIL,
             order: order as u8,
-            state: State::Free,
+            state: if reported {
+                State::Reported
+            } else {
+                State::Free
+            },
         };
         if head != NIL {
             meta[head as usize].prev = idx as u32;
         }
-        self.heads[order] = idx as u32;
         self.free[order] += 1;
+        if reported {
+            self.reported[order] += 1;
+        }
     }
 
     fn unlink(&mut self, idx: usize, order: usize) {
         let meta = self.meta.as_mut();
-        let Meta { next, prev, .. } = meta[idx];
-        if prev == NIL {
-            self.heads[order] = next;
-        } else {
+        let Meta {
+            next, prev, state, ..
+        } = meta[idx];
+        let reported = state == State::Reported;
+        debug_assert!(reported || state == State::Free);
+        if prev != NIL {
             meta[prev as usize].next = next;
         }
         if next != NIL {
             meta[next as usize].prev = prev;
         }
         meta[idx].state = State::Tail;
+        let heads = if reported {
+            &mut self.reported_heads
+        } else {
+            &mut self.heads
+        };
+        if prev == NIL {
+            heads[order] = next;
+        }
         self.free[order] -= 1;
+        if reported {
+            self.reported[order] -= 1;
+        }
     }
 }
 
@@ -267,6 +375,91 @@ mod tests {
         assert!(b.alloc(7).is_none());
     }
 
+    /// The host is told of each free block once; what was reported is
+    /// handed out last; a block freed beside a reported one makes a fresh
+    /// one with it, to be reported again whole.
+    #[test]
+    fn reports_each_free_block_once() {
+        let mut b = new(4 << MAX_ORDER);
+        b.add_range(0, 4 << MAX_ORDER).unwrap();
+        assert_eq!(b.unreported_blocks(9), 4);
+        let mut told = Vec::new();
+        while let Some((idx, order)) = b.take_unreported(9) {
+            assert_eq!(order, MAX_ORDER);
+            told.push(idx);
+        }
+        assert_eq!(told.len(), 4);
+        assert_eq!(
+            b.free_frames(),
+            0,
+            "nobody is handed a block being reported"
+        );
+        assert!(b.alloc(0).is_none());
+        for &idx in &told {
+            b.put_reported(idx, MAX_ORDER).unwrap();
+        }
+        assert_eq!(b.reported_frames(), 4 << MAX_ORDER);
+        assert_eq!(b.unreported_blocks(9), 0);
+        assert!(b.take_unreported(9).is_none(), "nothing is reported twice");
+
+        // A reported block is split for want of fresh ones; its halves stay
+        // reported, and the one handed out is not counted.
+        let a = b.alloc(MAX_ORDER - 1).unwrap();
+        assert_eq!(
+            b.reported_frames(),
+            (4 << MAX_ORDER) - (1 << (MAX_ORDER - 1))
+        );
+        assert!(b.take_unreported(9).is_none());
+        // Freed, it is fresh, and its buddy, reported, joins it: the
+        // whole block is reported again.
+        b.free(a, MAX_ORDER - 1).unwrap();
+        assert_eq!(b.unreported_blocks(9), 1);
+        assert_eq!(b.reported_frames(), 3 << MAX_ORDER);
+        let (idx, order) = b.take_unreported(9).unwrap();
+        assert_eq!((idx % (1 << MAX_ORDER), order), (0, MAX_ORDER));
+        b.put_reported(idx, order).unwrap();
+        assert_eq!(b.reported_frames(), 4 << MAX_ORDER);
+    }
+
+    #[test]
+    fn fresh_memory_is_handed_out_before_reported_memory() {
+        let mut b = new(2 << MAX_ORDER);
+        b.add_range(0, 2 << MAX_ORDER).unwrap();
+        let (idx, order) = b.take_unreported(9).unwrap();
+        b.put_reported(idx, order).unwrap();
+        for _ in 0..(1 << MAX_ORDER) {
+            let f = b.alloc(0).unwrap();
+            assert!(
+                !(idx..idx + (1 << MAX_ORDER)).contains(&f),
+                "reported frame {f} handed out while fresh ones are free"
+            );
+        }
+        let f = b.alloc(0).unwrap();
+        assert!((idx..idx + (1 << MAX_ORDER)).contains(&f));
+    }
+
+    /// A block out for reporting is not merged with a buddy freed
+    /// meanwhile; given back, the two merge, and the result is fresh.
+    #[test]
+    fn a_buddy_freed_while_reporting_merges_after() {
+        let mut b = new(1 << MAX_ORDER);
+        b.add_range(0, 1 << MAX_ORDER).unwrap();
+        let low = b.alloc(MAX_ORDER - 1).unwrap();
+        let (high, order) = b.take_unreported(MAX_ORDER - 1).unwrap();
+        assert_eq!(order, MAX_ORDER - 1);
+        b.free(low, MAX_ORDER - 1).unwrap();
+        assert_eq!(b.free_blocks()[MAX_ORDER - 1], 1);
+        assert_eq!(b.put_reported(high, MAX_ORDER), Err(BuddyError::WrongOrder));
+        assert_eq!(
+            b.put_reported(high + 1, order),
+            Err(BuddyError::NotAllocated)
+        );
+        b.put_reported(high, order).unwrap();
+        assert_eq!(b.free_blocks()[MAX_ORDER], 1);
+        assert_eq!(b.reported_frames(), 0);
+        assert_eq!(b.put_reported(high, order), Err(BuddyError::NotAllocated));
+    }
+
     /// Random allocation and release against a model: no overlap, nothing
     /// lost, and everything merges back when all blocks are returned.
     #[test]
@@ -277,6 +470,8 @@ mod tests {
         let total = b.free_frames();
         let mut owned = vec![false; frames];
         let mut live: Vec<(usize, usize)> = Vec::new();
+        // Blocks out for reporting.
+        let mut out: Vec<(usize, usize)> = Vec::new();
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let mut rand = move || {
             seed ^= seed << 13;
@@ -284,24 +479,46 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        for _ in 0..20_000 {
-            if rand() % 3 != 0 || live.is_empty() {
-                let order = (rand() % 6) as usize;
-                if let Some(idx) = b.alloc(order) {
-                    assert_eq!(idx % (1 << order), 0);
-                    for f in &mut owned[idx..idx + (1 << order)] {
-                        assert!(!*f, "frame allocated twice");
-                        *f = true;
-                    }
-                    live.push((idx, order));
-                }
-            } else {
-                let (idx, order) = live.swap_remove(rand() as usize % live.len());
-                b.free(idx, order).unwrap();
-                owned[idx..idx + (1 << order)].fill(false);
+        let take = |owned: &mut [bool], idx: usize, order: usize| {
+            assert_eq!(idx % (1 << order), 0);
+            for f in &mut owned[idx..idx + (1 << order)] {
+                assert!(!*f, "frame handed out twice");
+                *f = true;
             }
-            let used: usize = live.iter().map(|&(_, o)| 1usize << o).sum();
+        };
+        for _ in 0..40_000 {
+            match rand() % 8 {
+                0..=4 if !live.is_empty() || rand() % 2 == 0 => {
+                    let order = (rand() % 6) as usize;
+                    if let Some(idx) = b.alloc(order) {
+                        take(&mut owned, idx, order);
+                        live.push((idx, order));
+                    }
+                }
+                6 => {
+                    if let Some((idx, order)) = b.take_unreported((rand() % 8) as usize + 3) {
+                        take(&mut owned, idx, order);
+                        out.push((idx, order));
+                    }
+                }
+                7 if !out.is_empty() => {
+                    let (idx, order) = out.swap_remove(rand() as usize % out.len());
+                    b.put_reported(idx, order).unwrap();
+                    owned[idx..idx + (1 << order)].fill(false);
+                }
+                _ if !live.is_empty() => {
+                    let (idx, order) = live.swap_remove(rand() as usize % live.len());
+                    b.free(idx, order).unwrap();
+                    owned[idx..idx + (1 << order)].fill(false);
+                }
+                _ => {}
+            }
+            let used: usize = live.iter().chain(&out).map(|&(_, o)| 1usize << o).sum();
             assert_eq!(b.free_frames() + used, total);
+            assert!(b.reported_frames() <= b.free_frames());
+        }
+        for (idx, order) in out.drain(..) {
+            b.put_reported(idx, order).unwrap();
         }
         for (idx, order) in live.drain(..) {
             b.free(idx, order).unwrap();

@@ -18,6 +18,7 @@ pub const TYPE_NET: u16 = 1;
 pub const TYPE_BLOCK: u16 = 2;
 pub const TYPE_CONSOLE: u16 = 3;
 pub const TYPE_ENTROPY: u16 = 4;
+pub const TYPE_BALLOON: u16 = 5;
 pub const TYPE_9P: u16 = 9;
 
 /// Buffers may be described in a table of their own.

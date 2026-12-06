@@ -658,6 +658,21 @@ Across phases:
   traefik the xattr calls, `mknodat` and a few more. A dynamically
   linked program's calls are in its C library and are not read. Fuzz
   target `uses`.
+- Free page reporting. With a virtio-balloon that offers it (slot 4 of
+  the contract; Spark with `memory_reclaim`, QEMU with
+  `free-page-reporting=on`), the kernel tells the host about free blocks
+  of 2 MiB and more two seconds after they are freed, and the host drops
+  the memory behind them. The buddy allocator keeps reported blocks apart
+  and hands them out last (`take_unreported`, `put_reported`, tests and
+  the model test in `buddy.rs`); a request takes at most half of the free
+  memory. An unmap now frees the page tables it empties: before, they
+  kept a frame in every 2 MiB of memory a program had freed, and nothing
+  was large enough to report. The shutdown says `memory: N MiB reported
+  free to the host`. Test `mem-reporting` (program `reclaim`): memory in
+  use keeps its contents while the kernel reports, memory freed and taken
+  again reads as zeros, and the kernel reports at least what the program
+  freed; on ARM64 under QEMU and Spark. `xtask` gives every VM the
+  balloon, so the whole suite runs with the reporter on.
 - What that found in the official images, now in the kernel: the
   `sched_*` family (`sched_setscheduler`, `sched_getscheduler`,
   `sched_setparam`, `sched_getparam`, `sched_get_priority_max` and

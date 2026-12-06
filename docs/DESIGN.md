@@ -99,6 +99,22 @@ shootdown is needed when a thread ends.
   the map without bound.
 - The kernel heap takes whole frames from the same allocator, with size
   classes up to 2 KiB.
+- Free memory goes back to the host (free page reporting, virtio-balloon in
+  slot 4, `dev/balloon.rs`). A free block of the allocator is fresh or
+  reported; a thread wakes every two seconds, takes the fresh blocks of
+  2 MiB and more out of the allocator, hands them to the device, and puts
+  them back reported once the device has dropped what was behind them. The
+  allocator hands out fresh memory first, so what was reported stays with
+  the host while there is other memory, and a block freed next to a
+  reported one makes a fresh one, reported again whole. One request takes
+  at most half of what is free, and never the last of it: reporting is not
+  a reason for an allocation to fail. A device that keeps a request past
+  five seconds may still drop that memory, so those blocks are set aside
+  for good and reporting stops. The balloon itself (memory the host asks
+  for) is not driven.
+- An unmap frees the last-level page tables it leaves empty. Kept, each
+  held a frame in every 2 MiB a program had mapped, and memory a program
+  freed was never a block large enough to report.
 
 ## Scheduling
 

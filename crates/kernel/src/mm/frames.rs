@@ -93,6 +93,49 @@ pub fn usage() -> (usize, usize) {
     (table().total, ALLOCATED.load(Ordering::Relaxed))
 }
 
+/// A free block for the host to take back: `(address, order)`, the
+/// largest the host was not told of, of `min_order` or more. Nobody is
+/// handed it until [`put_reported`] gives it back. `None` when there is
+/// none, or when taking one would leave less free memory than the kernel
+/// keeps for itself twice over: reporting must never be why an
+/// allocation fails.
+pub fn take_unreported(min_order: usize) -> Option<(PhysAddr, usize)> {
+    let t = table();
+    let mut buddy = t.buddy.lock();
+    let largest = (min_order..=MAX_ORDER)
+        .rev()
+        .find(|&o| buddy.unreported_blocks(o) > 0)?;
+    let free = buddy.free_frames();
+    if free < (1 << largest) + 2 * reserve(t.total) {
+        return None;
+    }
+    let (idx, order) = buddy.take_unreported(min_order)?;
+    ALLOCATED.fetch_add(1 << order, Ordering::Relaxed);
+    Some((PhysAddr::from_pfn(t.base + idx), order))
+}
+
+/// Gives back a block from [`take_unreported`] the host was told of.
+pub fn put_reported(pa: PhysAddr, order: usize) {
+    let t = table();
+    if let Err(e) = t.buddy.lock().put_reported(pa.pfn() - t.base, order) {
+        panic!(
+            "bad return of reported frames {:#x} order {order}: {e:?}",
+            pa.0
+        );
+    }
+    ALLOCATED.fetch_sub(1 << order, Ordering::Relaxed);
+}
+
+/// Gives back a block from [`take_unreported`] the host was not told of.
+pub fn put_unreported(pa: PhysAddr, order: usize) {
+    free(pa, order);
+}
+
+/// Free blocks of `min_order` or larger the host was not told of.
+pub fn unreported_blocks(min_order: usize) -> usize {
+    table().buddy.lock().unreported_blocks(min_order)
+}
+
 /// The frames no page of a program or of the page cache may take.
 fn reserve(total: usize) -> usize {
     (total / 64).clamp(64, 1024)

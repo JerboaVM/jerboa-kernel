@@ -251,6 +251,9 @@ impl Vm<'_> {
         if let Some(log) = self.log_writes {
             c.arg("--disk-log").arg(log);
         }
+        // Free memory goes back to the host, as on a machine the daemon
+        // starts.
+        c.arg("--balloon");
         if !self.fault.is_empty() {
             c.arg("--fault").arg(self.fault);
         }
@@ -412,6 +415,12 @@ impl Vm<'_> {
                 ),
             ]);
         }
+        // Free page reporting, in the contract's slot. A message for each
+        // of the four queues and the configuration's.
+        c.args([
+            "-device",
+            "virtio-balloon-pci,addr=4,disable-legacy=on,free-page-reporting=on,vectors=5",
+        ]);
         // The control channel in slot 1, as the contract puts it, on a
         // socket the harness answers.
         if self.control().is_some() {

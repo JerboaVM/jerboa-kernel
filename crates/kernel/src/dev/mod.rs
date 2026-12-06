@@ -12,6 +12,7 @@ use jk_hal::sync::{Once, SpinLock};
 
 use crate::klog;
 
+pub mod balloon;
 pub mod blk;
 pub mod net;
 pub mod p9;
@@ -122,6 +123,11 @@ pub fn init(boot: &BootInfo) {
                     }
                     Err(e) => klog!("virtio-9p in slot {slot}: {e:?}"),
                 },
+                virtio::TYPE_BALLOON => {
+                    if let Err(e) = balloon::start(bus, function) {
+                        klog!("virtio-balloon in slot {slot}: {e:?}");
+                    }
+                }
                 // Drivers of later phases.
                 _ => {}
             }
