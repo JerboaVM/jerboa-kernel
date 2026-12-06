@@ -14,7 +14,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use jk_core::abi::errno::Errno;
 use jk_core::abi::stat::{S_IFDIR, S_IFLNK, S_IFREG, Stat};
@@ -77,6 +77,11 @@ pub struct Volume {
     patched: bool,
     /// What `stat` reports as the device.
     pub dev: u64,
+    /// Nothing is written to the disk.
+    pub read_only: bool,
+    /// The directory of another volume this one is mounted on. The root
+    /// volume has none.
+    on: Once<(Arc<Volume>, u32)>,
 }
 
 struct Entry {
@@ -109,6 +114,19 @@ impl Drop for Node {
             self.vol.forget(&self.shared, true);
         }
     }
+}
+
+/// Where a walk ended.
+pub enum Walked {
+    /// In this volume.
+    Found(Found),
+    /// At the edge of the volume: the walk goes on in `vol`, from its
+    /// directory `start`, with `rest` of the path, which is relative.
+    Cross {
+        vol: Arc<Volume>,
+        start: u32,
+        rest: Vec<u8>,
+    },
 }
 
 /// What a path leads to.
@@ -160,12 +178,20 @@ impl Volume {
         let fs = Fs::mount(disk.clone())?;
         Ok(Arc::new(Volume {
             patched: fs.has_patched(),
+            read_only: fs.is_read_only(),
+            on: Once::new(),
             fs: Mutex::new(fs),
             disk,
             nodes: SpinLock::new(BTreeMap::new()),
             doomed: SpinLock::new(Vec::new()),
             dev: id,
         }))
+    }
+
+    /// The volume and directory this one is mounted on; `None` for the
+    /// root volume.
+    pub fn mounted_on(&self) -> Option<(Arc<Volume>, u32)> {
+        self.on.get().cloned()
     }
 
     pub fn lock(self: &Arc<Self>) -> Locked<'_> {
@@ -313,9 +339,16 @@ impl Locked<'_> {
         self.vol.dev
     }
 
-    /// Follows `path` from directory `start`. `follow` says whether a
-    /// symbolic link in the last position is followed.
-    pub fn walk(&mut self, start: u32, path: &[u8], follow: bool) -> Result<Found, Errno> {
+    /// The volume that is locked.
+    pub fn volume(&self) -> &Arc<Volume> {
+        self.vol
+    }
+
+    /// Follows `path` from directory `start`, as far as this volume goes.
+    /// `follow` says whether a symbolic link in the last position is
+    /// followed. A path that starts with `/` starts at the root of this
+    /// volume: whoever calls gives such a path to the root volume.
+    pub fn walk(&mut self, start: u32, path: &[u8], follow: bool) -> Result<Walked, Errno> {
         if path.is_empty() {
             return Err(Errno::ENOENT);
         }
@@ -347,6 +380,18 @@ impl Locked<'_> {
                 continue;
             }
             if name == b".." {
+                if dir == ROOT {
+                    if let Some((vol, covered)) = self.vol.on.get() {
+                        // Out of this volume: `..` of the directory it
+                        // is mounted on.
+                        pending.push_front(name);
+                        return Ok(Walked::Cross {
+                            vol: vol.clone(),
+                            start: *covered,
+                            rest: rest_of(&pending, must_be_dir),
+                        });
+                    }
+                }
                 dir = self.fs.parent(dir).map_err(errno)?;
                 let parent = self.fs.parent(dir).map_err(errno)?;
                 found = Found {
@@ -359,11 +404,11 @@ impl Locked<'_> {
             let Some((ino, dtype)) = self.fs.lookup(dir, &name).map_err(errno)? else {
                 // Only the last name may be missing.
                 return if last {
-                    Ok(Found {
+                    Ok(Walked::Found(Found {
                         parent: dir,
                         name,
                         entry: None,
-                    })
+                    }))
                 } else {
                     Err(Errno::ENOENT)
                 };
@@ -378,6 +423,19 @@ impl Locked<'_> {
                 if target.is_empty() {
                     return Err(Errno::ENOENT);
                 }
+                must_be_dir |= last && target.ends_with(b"/");
+                if target[0] == b'/' && self.vol.on.get().is_some() {
+                    // The root a link names is the root of everything,
+                    // not of the volume the link is in.
+                    for part in target.rsplit(|b| *b == b'/').filter(|c| !c.is_empty()) {
+                        pending.push_front(part.to_vec());
+                    }
+                    return Ok(Walked::Cross {
+                        vol: root().ok_or(Errno::ENOENT)?.clone(),
+                        start: ROOT,
+                        rest: rest_of(&pending, must_be_dir),
+                    });
+                }
                 if target[0] == b'/' {
                     dir = ROOT;
                     found = Found {
@@ -386,7 +444,6 @@ impl Locked<'_> {
                         entry: Some((ROOT, S_IFDIR)),
                     };
                 }
-                must_be_dir |= last && target.ends_with(b"/");
                 for part in target.rsplit(|b| *b == b'/').filter(|c| !c.is_empty()) {
                     pending.push_front(part.to_vec());
                 }
@@ -394,6 +451,17 @@ impl Locked<'_> {
             }
             if !last && kind != S_IFDIR {
                 return Err(Errno::ENOTDIR);
+            }
+            if kind == S_IFDIR {
+                if let Some(vol) = mounted_on(self.vol.dev, ino) {
+                    // Another volume covers this directory: what the
+                    // name leads to is that volume's root.
+                    return Ok(Walked::Cross {
+                        vol,
+                        start: ROOT,
+                        rest: rest_of(&pending, must_be_dir),
+                    });
+                }
             }
             found = Found {
                 parent: dir,
@@ -407,7 +475,15 @@ impl Locked<'_> {
         if must_be_dir && found.entry.is_some_and(|(_, kind)| kind != S_IFDIR) {
             return Err(Errno::ENOTDIR);
         }
-        Ok(found)
+        Ok(Walked::Found(found))
+    }
+
+    /// [`Locked::walk`] for a path that must stay in this volume.
+    pub fn walk_here(&mut self, start: u32, path: &[u8], follow: bool) -> Result<Found, Errno> {
+        match self.walk(start, path, follow)? {
+            Walked::Found(found) => Ok(found),
+            Walked::Cross { .. } => Err(Errno::EXDEV),
+        }
     }
 
     /// Changes attributes of an inode.
@@ -441,6 +517,79 @@ impl Locked<'_> {
         }
         Ok(stat)
     }
+}
+
+/// What is left of a walk, as a relative path.
+fn rest_of(pending: &VecDeque<Vec<u8>>, must_be_dir: bool) -> Vec<u8> {
+    let mut rest = Vec::new();
+    for name in pending {
+        rest.extend_from_slice(name);
+        rest.push(b'/');
+    }
+    if rest.is_empty() {
+        rest.push(b'.');
+    } else if !must_be_dir {
+        rest.pop();
+    }
+    rest
+}
+
+/// The most volumes a path passes through: a link in one volume that
+/// names a link in another could otherwise send a walk round for ever.
+const CROSSINGS_MAX: usize = 40;
+
+/// Follows `path` from directory `start` of `vol` through every volume it
+/// leads into, and hands the volume it ends in, locked, and what was
+/// found there to `f`.
+pub fn resolve<T>(
+    vol: &Arc<Volume>,
+    start: u32,
+    path: &[u8],
+    follow: bool,
+    f: impl FnOnce(&mut Locked, Found) -> Result<T, Errno>,
+) -> Result<T, Errno> {
+    let mut vol = vol.clone();
+    let mut start = start;
+    let mut path = path.to_vec();
+    for _ in 0..CROSSINGS_MAX {
+        let next = {
+            let mut locked = vol.lock();
+            match locked.walk(start, &path, follow)? {
+                Walked::Found(found) => return f(&mut locked, found),
+                Walked::Cross { vol, start, rest } => (vol, start, rest),
+            }
+        };
+        (vol, start, path) = next;
+    }
+    Err(Errno::ELOOP)
+}
+
+/// The volume `path` ends in, and the path from a directory of it that
+/// leads to the same place without leaving it. For a call that names two
+/// paths and needs both in one volume, locked once.
+pub fn locate(
+    vol: &Arc<Volume>,
+    start: u32,
+    path: &[u8],
+    follow: bool,
+) -> Result<(Arc<Volume>, u32, Vec<u8>), Errno> {
+    let mut vol = vol.clone();
+    let mut start = start;
+    let mut path = path.to_vec();
+    for _ in 0..CROSSINGS_MAX {
+        let next = {
+            let mut locked = vol.lock();
+            match locked.walk(start, &path, follow)? {
+                Walked::Found(_) => None,
+                Walked::Cross { vol, start, rest } => Some((vol, start, rest)),
+            }
+        };
+        match next {
+            None => return Ok((vol, start, path)),
+            Some(next) => (vol, start, path) = next,
+        }
+    }
+    Err(Errno::ELOOP)
 }
 
 fn stat_of(dev: u64, ino: u32, inode: &Inode) -> Stat {
@@ -601,9 +750,33 @@ impl File for DiskFile {
 
 /// The volume mounted at `/`.
 static ROOT_VOLUME: Once<Arc<Volume>> = Once::new();
+/// Every mounted volume, the root first.
+static VOLUMES: SpinLock<Vec<Arc<Volume>>> = SpinLock::new(Vec::new());
+/// The directories that have a volume mounted on them, by device and
+/// inode, and the volume.
+static COVERED: SpinLock<Vec<(u64, u32, Arc<Volume>)>> = SpinLock::new(Vec::new());
+/// Whether `COVERED` holds anything: a walk asks at every directory.
+static ANY_COVERED: AtomicBool = AtomicBool::new(false);
 
 pub fn root() -> Option<&'static Arc<Volume>> {
     ROOT_VOLUME.get()
+}
+
+/// Every mounted volume, the root first.
+pub fn volumes() -> Vec<Arc<Volume>> {
+    VOLUMES.lock().clone()
+}
+
+/// The volume mounted on directory `ino` of the volume `dev`, if any.
+fn mounted_on(dev: u64, ino: u32) -> Option<Arc<Volume>> {
+    if !ANY_COVERED.load(Ordering::Acquire) {
+        return None;
+    }
+    COVERED
+        .lock()
+        .iter()
+        .find(|(d, i, _)| *d == dev && *i == ino)
+        .map(|(_, _, vol)| vol.clone())
 }
 
 /// The root directory's node, if there is a root volume.
@@ -632,16 +805,114 @@ pub fn mount_root() {
                 stats.blocks >> 8,
                 stats.free_blocks >> 8
             );
-            cache::start(ROOT_VOLUME.call_once(|| vol), read_only);
+            VOLUMES.lock().push(ROOT_VOLUME.call_once(|| vol).clone());
+            cache::start();
         }
         Err(e) => klog!("disk 0 cannot be mounted: {e:?}"),
     }
 }
 
+/// Why a volume the host asked for is not mounted.
+#[derive(Debug)]
+pub enum MountError {
+    /// No disk in that slot, or none whose file system has that label.
+    NoDisk,
+    /// The disk holds no file system this kernel reads.
+    NoFileSystem,
+    /// The disk is the root's, or mounted already.
+    InUse,
+    /// The file system would not mount.
+    Fs(FsError),
+    /// The place to mount it on cannot be reached or made.
+    Path(Errno),
+}
+
+/// The directory `path` names, made with every directory above it that
+/// is missing, as Docker does for the target of a volume: an image need
+/// not know where its volumes will go. What is made is made in the
+/// volume the path passes through, which for a VM is its own copy of the
+/// root.
+fn directory(path: &str) -> Result<(Arc<Volume>, u32), Errno> {
+    let root = root().ok_or(Errno::ENOENT)?;
+    if !path.starts_with('/') {
+        return Err(Errno::EINVAL);
+    }
+    let mut at = (root.clone(), ROOT);
+    for name in path.split('/').filter(|name| !name.is_empty()) {
+        let (vol, dir) = at;
+        at = resolve(
+            &vol,
+            dir,
+            name.as_bytes(),
+            true,
+            |locked, found| match found.entry {
+                Some((ino, S_IFDIR)) => Ok((locked.vol.clone(), ino)),
+                Some(_) => Err(Errno::ENOTDIR),
+                None => {
+                    let ino = locked
+                        .fs
+                        .create(
+                            found.parent,
+                            &found.name,
+                            (S_IFDIR | 0o755) as u16,
+                            0,
+                            0,
+                            0,
+                            time::realtime_ns(),
+                        )
+                        .map_err(errno)?;
+                    Ok((locked.vol.clone(), ino))
+                }
+            },
+        )?;
+    }
+    Ok(at)
+}
+
+/// Mounts the volume on `disk` at `path`, which is made if it is not
+/// there. `index` tells its files from those of other volumes in `stat`.
+pub fn mount_at(disk: &Arc<Disk>, index: usize, path: &str) -> Result<(), MountError> {
+    if VOLUMES
+        .lock()
+        .iter()
+        .any(|vol| Arc::ptr_eq(&vol.disk, disk))
+    {
+        return Err(MountError::InUse);
+    }
+    if !Fs::probe(&**disk) {
+        return Err(MountError::NoFileSystem);
+    }
+    let vol = Volume::mount(disk.clone(), 0x800 + 16 * index as u64).map_err(MountError::Fs)?;
+    let (parent, ino) = directory(path).map_err(MountError::Path)?;
+    if ino == ROOT && parent.on.get().is_none() {
+        // `/` is the root disk's.
+        return Err(MountError::Path(Errno::EBUSY));
+    }
+    vol.on.call_once(|| (parent.clone(), ino));
+    let stats = vol.fs.lock().stats();
+    klog!(
+        "{path} is disk {index}{}: {} MiB, {} MiB free",
+        if vol.read_only { " (read-only)" } else { "" },
+        stats.blocks >> 8,
+        stats.free_blocks >> 8
+    );
+    VOLUMES.lock().push(vol.clone());
+    COVERED.lock().push((parent.dev, ino, vol));
+    ANY_COVERED.store(true, Ordering::Release);
+    Ok(())
+}
+
+/// The label of the file system on `disk`, if it holds one.
+pub fn label(disk: &Arc<Disk>) -> Option<alloc::string::String> {
+    let label = Fs::label(&**disk)?;
+    let end = label.iter().position(|b| *b == 0).unwrap_or(label.len());
+    core::str::from_utf8(&label[..end]).ok().map(Into::into)
+}
+
 /// The last thing before the machine stops: everything written is made
 /// durable.
 pub fn settle() {
-    if let Some(vol) = root() {
+    for vol in volumes() {
         vol.settle();
     }
 }

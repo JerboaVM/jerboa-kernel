@@ -24,6 +24,7 @@ pub mod devices;
 pub mod disk;
 pub mod epoll;
 pub mod eventfd;
+pub mod mount;
 pub mod pipe;
 pub mod timerfd;
 

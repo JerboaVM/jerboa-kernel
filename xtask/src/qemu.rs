@@ -146,7 +146,13 @@ pub struct Vm<'a> {
     pub fault: &'a str,
     /// The network card, for a VM that has one.
     pub net: Option<crate::netpeer::Card>,
+    /// Volumes to mount: the label of the file system and the path in
+    /// the guest. The first is on the disk after the root disk, and so on.
+    pub mounts: &'a [(String, String)],
 }
+
+/// The PCI slot of the root disk on QEMU; the other disks follow.
+const DISK_SLOT: u8 = 8;
 
 /// What a VM did.
 pub struct Outcome {
@@ -210,6 +216,10 @@ impl Vm<'_> {
         for disk in self.disks {
             c.arg("--disk").arg(disk);
         }
+        for (i, (label, path)) in self.mounts.iter().enumerate() {
+            c.arg("--mount")
+                .arg(format!("volume:{}:{label}:{path}", i + 1));
+        }
         if let Some(log) = self.log_writes {
             c.arg("--disk-log").arg(log);
         }
@@ -244,7 +254,9 @@ impl Vm<'_> {
                     c.arg("--net-unix").arg(socket);
                     c.args(["--ip", &format!("{guest}/{}", card.prefix)]);
                 }
-                Link::Tap(_) => return Err("Spark has no tap devices: --net-tap is for QEMU".into()),
+                Link::Tap(_) => {
+                    return Err("Spark has no tap devices: --net-tap is for QEMU".into());
+                }
             }
             c.args(["--mac", &mac]);
         }
@@ -352,7 +364,7 @@ impl Vm<'_> {
                 "-device",
                 &format!(
                     "virtio-blk-pci,drive=disk{i},disable-legacy=on,addr={}",
-                    8 + i
+                    usize::from(DISK_SLOT) + i
                 ),
             ]);
         }
@@ -411,7 +423,28 @@ impl Vm<'_> {
     /// for a VM that only needs its card configured.
     fn control(&self) -> Option<&Host> {
         self.control
-            .or(self.net.as_ref().map(|_| &crate::control::PLAIN))
+            .or((self.net.is_some() || !self.mounts.is_empty()).then_some(&crate::control::PLAIN))
+    }
+
+    /// The mounts as the harness's host tells them on QEMU: the first
+    /// volume by the slot of its disk, the next by its label alone, and
+    /// so on in turn, so that both ways of naming a disk are used.
+    fn mount_messages(&self) -> Vec<jk_core::control::Mount> {
+        self.mounts
+            .iter()
+            .enumerate()
+            .map(|(i, (label, path))| jk_core::control::Mount {
+                class: jk_core::control::MOUNT_VOLUME,
+                read_only: false,
+                slot: if i % 2 == 0 {
+                    DISK_SLOT + 1 + i as u8
+                } else {
+                    0
+                },
+                label: label.clone(),
+                path: path.clone(),
+            })
+            .collect()
     }
 
     /// Where the control channel's socket is: short, because a socket's
@@ -455,6 +488,7 @@ impl Vm<'_> {
                 &self.control_socket(),
                 host,
                 self.net.as_ref(),
+                self.mount_messages(),
             )?),
             _ => None,
         };
@@ -587,6 +621,7 @@ pub fn run_command(o: &Options) -> Result<u8, String> {
         args: &argv,
         gdb: o.gdb,
         control: None,
+        mounts: &o.mounts,
     };
     if o.gdb {
         eprintln!("xtask: the VM waits for a debugger. In another terminal:");
@@ -652,6 +687,7 @@ pub fn nbench_command(o: &Options) -> Result<u8, String> {
         args,
         gdb: false,
         control: None,
+        mounts: &[],
     };
     let (server, client) = (vm(1, &serve), vm(2, &call));
     let timeout = Some(Duration::from_secs(if o.timeout_secs > 0 {

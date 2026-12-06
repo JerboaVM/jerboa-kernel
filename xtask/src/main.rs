@@ -97,6 +97,7 @@ pub const PROGRAMS: &[(&str, Kind)] = &[
     ("net", Kind::Musl),
     ("usock", Kind::Musl),
     ("nbench", Kind::Musl),
+    ("mounts", Kind::Musl),
     ("hello-glibc", Kind::Glibc),
     ("threads-glibc", Kind::Glibc),
     ("go-hello", Kind::Go),
@@ -117,6 +118,9 @@ pub struct Options {
     pub vmm: Option<qemu::VmmKind>,
     /// Disk images, the root disk first.
     pub disks: Vec<PathBuf>,
+    /// Volumes to mount, as `(label, path in the guest)`: the first is
+    /// the disk after the root disk, and so on (`run`).
+    pub mounts: Vec<(String, String)>,
     /// Give the VM a network card on the VMM's user network (`run`).
     pub net: bool,
     /// Give it one on a tap device instead: `IFNAME,ADDR/PREFIX[,GATEWAY]`.
@@ -291,6 +295,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         timeout_secs: 0,
         vmm: None,
         disks: Vec::new(),
+        mounts: Vec::new(),
         net: false,
         net_tap: None,
         rest: Vec::new(),
@@ -326,6 +331,14 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 })
             }
             "--disk" => o.disks.push(PathBuf::from(value("--disk")?)),
+            "--mount" => {
+                let spec = value("--mount")?;
+                let (label, path) = spec
+                    .split_once(':')
+                    .filter(|(_, path)| path.starts_with('/'))
+                    .ok_or("--mount: expected LABEL:/PATH")?;
+                o.mounts.push((label.to_string(), path.to_string()));
+            }
             "--" => {
                 o.rest.extend(it.by_ref().cloned());
             }
@@ -362,6 +375,9 @@ cargo xtask <command> [options]
                               no message-signalled interrupts under HVF). Spark
                               is ../spark/target/{release,debug}/spark or $JK_SPARK
   --disk IMAGE                run: attach a disk image (repeatable; first is root)
+  --mount LABEL:/PATH         run: mount a volume there (repeatable; the first is
+                              the disk after the root disk, and LABEL the label
+                              of its file system)
   --gdb                       run: wait for a debugger on localhost:1234
   --net                       run: give the VM a network card on the VMM's user
                               network (the guest is 10.0.2.15, the host 10.0.2.2)
@@ -401,7 +417,10 @@ fn main() -> ExitCode {
         "switch" => {
             // For VMs started by hand, such as another kernel's: the
             // switch of the tests, until it is killed.
-            let path = o.rest.first().ok_or("switch needs the path of its socket")?;
+            let path = o
+                .rest
+                .first()
+                .ok_or("switch needs the path of its socket")?;
             let _switch = netpeer::Switch::start(Path::new(path))?;
             eprintln!("xtask: a switch on {path}");
             loop {

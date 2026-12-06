@@ -10,7 +10,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 - **partial**: works for the common cases; the note says what is missing.
 - **stub**: accepted and answered with a fixed result; the note says which.
 
-172 calls: 101 full, 59 partial, 12 stubs.
+172 calls: 102 full, 58 partial, 12 stubs.
 
 | Call | x86_64 | ARM64 | Level | Note |
 |---|---|---|---|---|
@@ -78,8 +78,8 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `sync` | 162 | 81 | full |  |
 | `syncfs` | 306 | 267 | full |  |
 | `getdents64` | 217 | 61 | full |  |
-| `statfs` | 137 | 43 | partial | describes the root disk whatever the path |
-| `fstatfs` | 138 | 44 | partial | describes the root disk whatever the descriptor |
+| `statfs` | 137 | 43 | full |  |
+| `fstatfs` | 138 | 44 | partial | only for a file of a disk |
 | `flock` | 73 | 32 | stub | succeeds: one process has nobody to exclude |
 | `fadvise64` | 221 | 223 | stub | succeeds and changes nothing |
 | `readahead` | 187 | 213 | stub | succeeds and changes nothing |

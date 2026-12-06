@@ -199,12 +199,6 @@ fn start_program(payload: Option<loader::Image>) {
             env.retain(|pair| pair.split_once('=').map_or(pair.as_str(), |(k, _)| k) != key);
             env.push(alloc::format!("{key}={value}"));
         }
-        if !config.mounts.is_empty() {
-            klog!(
-                "control: {} mounts asked for and not set up: this kernel has no mounts yet",
-                config.mounts.len()
-            );
-        }
     }
     match &config {
         Some(config) => net::init(&config.nets, &config.dns),
@@ -212,6 +206,9 @@ fn start_program(payload: Option<loader::Image>) {
         None => net::init(&[], &[]),
     }
     fs::disk::mount_root();
+    if let Some(config) = &config {
+        fs::mount::set_up(&config.mounts);
+    }
     // The program is the one the boot loader put in memory, or else the
     // file the first argument names.
     let mut args = options.args.clone();

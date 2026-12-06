@@ -112,8 +112,8 @@ syscalls! {
     Sync, "sync", Some(162), Some(81), Full, "";
     Syncfs, "syncfs", Some(306), Some(267), Full, "";
     Getdents64, "getdents64", Some(217), Some(61), Full, "";
-    Statfs, "statfs", Some(137), Some(43), Partial, "describes the root disk whatever the path";
-    Fstatfs, "fstatfs", Some(138), Some(44), Partial, "describes the root disk whatever the descriptor";
+    Statfs, "statfs", Some(137), Some(43), Full, "";
+    Fstatfs, "fstatfs", Some(138), Some(44), Partial, "only for a file of a disk";
     Flock, "flock", Some(73), Some(32), Stub, "succeeds: one process has nobody to exclude";
     Fadvise64, "fadvise64", Some(221), Some(223), Stub, "succeeds and changes nothing";
     Readahead, "readahead", Some(187), Some(213), Stub, "succeeds and changes nothing";

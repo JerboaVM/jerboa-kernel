@@ -1532,17 +1532,19 @@ const RECLAIM: usize = 1024;
 /// May sleep, and takes the locks a write-back takes: for callers that
 /// hold nothing.
 pub fn reclaim() -> bool {
-    let Some(vol) = super::disk::root() else {
-        return false;
-    };
-    if shed(vol, RECLAIM) > 0 {
+    let volumes = super::disk::volumes();
+    if volumes.iter().any(|vol| shed(vol, RECLAIM) > 0) {
         return true;
     }
     if DIRTY.load(Ordering::Relaxed) == 0 || !FLUSHER.load(Ordering::Acquire) {
         return false;
     }
-    flush_all(vol, false);
-    shed(vol, RECLAIM) > 0
+    volumes.iter().any(|vol| {
+        if !vol.read_only {
+            flush_all(vol, false);
+        }
+        shed(vol, RECLAIM) > 0
+    })
 }
 
 /// Drops what the volume remembers of files nobody uses and nothing is
@@ -1564,7 +1566,7 @@ fn tidy(vol: &Volume) {
 
 /// Starts the thread that writes dirty pages back, commits what nobody
 /// synced, and keeps the cache within its share of memory.
-pub fn start(vol: &'static Arc<Volume>, read_only: bool) {
+pub fn start() {
     ZERO.call_once(|| Frame::alloc().expect("no memory for the page of zeros"));
     let started = sched::spawn(
         sched::Spawn {
@@ -1573,7 +1575,7 @@ pub fn start(vol: &'static Arc<Volume>, read_only: bool) {
             tls: None,
             inherit: false,
         },
-        move || flusher(vol, read_only),
+        flusher,
     );
     if started.is_some() {
         FLUSHER.store(true, Ordering::Release);
@@ -1582,7 +1584,7 @@ pub fn start(vol: &'static Arc<Volume>, read_only: bool) {
     }
 }
 
-fn flusher(vol: &Arc<Volume>, read_only: bool) {
+fn flusher() {
     let mut committed = jk_hal::time::now_ns();
     loop {
         let now = jk_hal::time::now_ns();
@@ -1591,14 +1593,21 @@ fn flusher(vol: &Arc<Volume>, read_only: bool) {
         });
         let now = jk_hal::time::now_ns();
         let due = now >= committed + COMMIT_INTERVAL_NS;
-        if !read_only && (due || DIRTY.load(Ordering::Relaxed) > dirty_limit() / 2) {
-            flush_all(vol, false);
-        }
-        vol.reap();
-        trim(vol);
+        let behind = DIRTY.load(Ordering::Relaxed) > dirty_limit() / 2;
         if due {
             committed = now;
-            tidy(vol);
+        }
+        for vol in super::disk::volumes() {
+            let read_only = vol.read_only;
+            if !read_only && (due || behind) {
+                flush_all(&vol, false);
+            }
+            vol.reap();
+            trim(&vol);
+            if !due {
+                continue;
+            }
+            tidy(&vol);
             if read_only {
                 continue;
             }

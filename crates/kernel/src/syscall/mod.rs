@@ -181,8 +181,8 @@ fn call(sys: Sys, a: [usize; 6], c: &Caller) -> SysResult {
         Sys::Sync => path::sync(),
         Sys::Syncfs => c.process.files.get(a[0]).and_then(|_| path::sync()),
         Sys::Getdents64 => path::getdents(c, a[0], a[1], a[2]),
-        Sys::Statfs => path::statfs(a[1]),
-        Sys::Fstatfs => c.process.files.get(a[0]).and_then(|_| path::statfs(a[1])),
+        Sys::Statfs => path::statfs(c, a[0], a[1]),
+        Sys::Fstatfs => path::fstatfs(c, a[0], a[1]),
         Sys::Flock | Sys::Fadvise64 | Sys::Readahead => c.process.files.get(a[0]).map(|_| 0),
         Sys::Umask => Ok(c.process.umask.swap(a[0] as u32 & 0o777, Ordering::Relaxed) as usize),
         // Sockets.

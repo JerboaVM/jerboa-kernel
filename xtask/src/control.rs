@@ -69,6 +69,7 @@ impl Session {
         path: &Path,
         host: &Host,
         card: Option<&crate::netpeer::Card>,
+        mounts: Vec<jk_core::control::Mount>,
     ) -> Result<Session, String> {
         let _ = std::fs::remove_file(path);
         let listener = UnixListener::bind(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -102,6 +103,7 @@ impl Session {
                 .and_then(|card| card.dns())
                 .map(|dns| vec![dns.to_string()])
                 .unwrap_or_default(),
+            mounts,
             ..Config::default()
         })
         .encode();

@@ -168,6 +168,11 @@ impl Disk {
         self.sectors
     }
 
+    /// The PCI slot of the device.
+    pub fn slot(&self) -> u8 {
+        self.slot
+    }
+
     pub fn is_read_only(&self) -> bool {
         self.read_only
     }

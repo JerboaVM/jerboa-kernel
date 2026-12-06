@@ -81,9 +81,16 @@ impl Card {
         let ip = |s: &str| s.parse::<Ipv4Addr>().map(|a| a.octets()).map_err(|_| bad());
         let mut parts = spec.split(',');
         let name = parts.next().filter(|n| !n.is_empty()).ok_or_else(bad)?;
-        let (addr, prefix) = parts.next().and_then(|a| a.split_once('/')).ok_or_else(bad)?;
+        let (addr, prefix) = parts
+            .next()
+            .and_then(|a| a.split_once('/'))
+            .ok_or_else(bad)?;
         let addr = ip(addr)?;
-        let prefix = prefix.parse::<u8>().ok().filter(|p| *p <= 32).ok_or_else(bad)?;
+        let prefix = prefix
+            .parse::<u8>()
+            .ok()
+            .filter(|p| *p <= 32)
+            .ok_or_else(bad)?;
         let gateway = parts.next().map(ip).transpose()?.unwrap_or([0; 4]);
         Ok(Card {
             link: Link::Tap(name.to_string()),

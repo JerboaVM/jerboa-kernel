@@ -58,21 +58,24 @@ fn device(path: &[u8]) -> Option<Arc<dyn File>> {
 }
 
 /// The volume a path is looked up in and the directory it starts from.
-fn origin(c: &Caller, dirfd: usize, path: &[u8]) -> Result<(&'static Arc<Volume>, u32), Errno> {
-    let vol = disk::root().ok_or(Errno::ENOENT)?;
+fn origin(c: &Caller, dirfd: usize, path: &[u8]) -> Result<(Arc<Volume>, u32), Errno> {
+    let root = disk::root().ok_or(Errno::ENOENT)?;
     if path.first() == Some(&b'/') {
-        return Ok((vol, ROOT));
+        return Ok((root.clone(), ROOT));
     }
     if dirfd == AT_FDCWD {
-        let cwd = c.process.cwd.lock().as_ref().map(|node| node.ino);
-        return Ok((vol, cwd.unwrap_or(ROOT)));
+        let cwd = c.process.cwd.lock();
+        return Ok(match cwd.as_ref() {
+            Some(node) => (node.vol.clone(), node.ino),
+            None => (root.clone(), ROOT),
+        });
     }
     let file = c.process.files.get(dirfd)?;
     let node = file.file.node().ok_or(Errno::ENOTDIR)?;
     if node.kind != S_IFDIR {
         return Err(Errno::ENOTDIR);
     }
-    Ok((vol, node.ino))
+    Ok((node.vol.clone(), node.ino))
 }
 
 /// Looks `path` up and hands the locked volume and what was found to `f`.
@@ -84,9 +87,31 @@ fn with_path<T>(
     f: impl FnOnce(&mut Locked, Found) -> Result<T, Errno>,
 ) -> Result<T, Errno> {
     let (vol, start) = origin(c, dirfd, path)?;
-    let mut locked = vol.lock();
-    let found = locked.walk(start, path, follow)?;
-    f(&mut locked, found)
+    disk::resolve(&vol, start, path, follow, f)
+}
+
+/// The volume two paths of one call are both in, and each as a path
+/// inside it. `EXDEV` when they are in two.
+#[allow(clippy::type_complexity)]
+fn same_volume(
+    c: &Caller,
+    (olddirfd, old, follow_old): (usize, &[u8], bool),
+    (newdirfd, new): (usize, &[u8]),
+) -> Result<(Arc<Volume>, (u32, Vec<u8>), (u32, Vec<u8>)), Errno> {
+    let (vol, start) = origin(c, olddirfd, old)?;
+    let (old_vol, old_start, old) = disk::locate(&vol, start, old, follow_old)?;
+    let (vol, start) = origin(c, newdirfd, new)?;
+    let (new_vol, new_start, new) = disk::locate(&vol, start, new, false)?;
+    if !Arc::ptr_eq(&old_vol, &new_vol) {
+        // What names the root of a volume names a mount point, which is
+        // in use whatever is asked of it.
+        let at_root = old_vol
+            .lock()
+            .walk_here(old_start, &old, follow_old)
+            .is_ok_and(|found| found.name.is_empty());
+        return Err(if at_root { Errno::EBUSY } else { Errno::EXDEV });
+    }
+    Ok((old_vol, (old_start, old), (new_start, new)))
 }
 
 /// The last name of a path that must name something new or something to
@@ -245,8 +270,9 @@ pub fn access(c: &Caller, dirfd: usize, path: usize, mode: usize) -> SysResult {
         return Err(Errno::EACCES);
     }
     if mode & W_OK != 0
-        && disk::root().is_some_and(|vol| vol.lock().fs.is_read_only())
-        && stat.dev != 0
+        && disk::volumes()
+            .iter()
+            .any(|vol| vol.dev == stat.dev && vol.read_only)
     {
         return Err(Errno::EROFS);
     }
@@ -387,12 +413,12 @@ pub fn rename(
         return Err(Errno::EINVAL);
     }
     let (old, new) = (read_path(old)?, read_path(new)?);
-    let (vol, old_start) = origin(c, olddirfd, &old)?;
-    let (_, new_start) = origin(c, newdirfd, &new)?;
+    let (vol, (old_start, old_in), (new_start, new_in)) =
+        same_volume(c, (olddirfd, &old, false), (newdirfd, &new))?;
     let mut vol = vol.lock();
-    let from = vol.walk(old_start, &old, false)?;
+    let from = vol.walk_here(old_start, &old_in, false)?;
     let (source, kind) = from.entry.ok_or(Errno::ENOENT)?;
-    let to = vol.walk(new_start, &new, false)?;
+    let to = vol.walk_here(new_start, &new_in, false)?;
     if from.name.is_empty() || to.name.is_empty() {
         return Err(Errno::EBUSY);
     }
@@ -444,17 +470,18 @@ pub fn link(
         return Err(Errno::EINVAL);
     }
     let (old, new) = (read_path(old)?, read_path(new)?);
-    let (vol, old_start) = origin(c, olddirfd, &old)?;
-    let (_, new_start) = origin(c, newdirfd, &new)?;
+    let follow = flags & AT_SYMLINK_FOLLOW != 0;
+    let (vol, (old_start, old_in), (new_start, new_in)) =
+        same_volume(c, (olddirfd, &old, follow), (newdirfd, &new))?;
     let mut vol = vol.lock();
     let (ino, kind) = vol
-        .walk(old_start, &old, flags & AT_SYMLINK_FOLLOW != 0)?
+        .walk_here(old_start, &old_in, follow)?
         .entry
         .ok_or(Errno::ENOENT)?;
     if kind == S_IFDIR {
         return Err(Errno::EPERM);
     }
-    let to = vol.walk(new_start, &new, false)?;
+    let to = vol.walk_here(new_start, &new_in, false)?;
     if to.entry.is_some() || to.name.is_empty() {
         return Err(Errno::EEXIST);
     }
@@ -654,10 +681,14 @@ pub fn fsync(c: &Caller, fd: usize, data_only: bool) -> SysResult {
 }
 
 pub fn sync() -> SysResult {
-    match disk::root() {
-        Some(vol) if !vol.lock().fs.is_read_only() => vol.sync().map(|()| 0),
-        _ => Ok(0),
+    let mut result = Ok(0);
+    for vol in disk::volumes() {
+        if !vol.read_only {
+            // Every volume is synced, whatever one of them answers.
+            result = result.and(vol.sync().map(|()| 0));
+        }
     }
+    result
 }
 
 pub fn lseek(c: &Caller, fd: usize, offset: usize, whence: usize) -> SysResult {
@@ -772,8 +803,29 @@ pub fn getdents(c: &Caller, fd: usize, buf: usize, len: usize) -> SysResult {
 }
 
 /// `statfs` and `fstatfs`: there is one file system to describe.
-pub fn statfs(buf: usize) -> SysResult {
-    let vol = disk::root().ok_or(Errno::ENOSYS)?;
+/// `statfs`: the volume `path` is in.
+pub fn statfs(c: &Caller, path: usize, buf: usize) -> SysResult {
+    let path = read_path(path)?;
+    if device(&path).is_some() || disk::root().is_none() {
+        return Err(Errno::ENOSYS);
+    }
+    let vol = with_path(c, AT_FDCWD, &path, true, |vol, found| {
+        found.entry.ok_or(Errno::ENOENT)?;
+        Ok(vol.volume().clone())
+    })?;
+    write_statfs(&vol, buf)
+}
+
+/// `fstatfs`: the volume the file of `fd` is in.
+pub fn fstatfs(c: &Caller, fd: usize, buf: usize) -> SysResult {
+    let file = c.process.files.get(fd)?;
+    match file.file.node() {
+        Some(node) => write_statfs(&node.vol, buf),
+        None => Err(Errno::ENOSYS),
+    }
+}
+
+fn write_statfs(vol: &Arc<Volume>, buf: usize) -> SysResult {
     let stats = vol.lock().fs.stats();
     let mut out = [0u8; 120];
     let fields = [
@@ -830,11 +882,18 @@ pub fn fchdir(c: &Caller, fd: usize) -> SysResult {
 pub fn getcwd(c: &Caller, buf: usize, len: usize) -> SysResult {
     let cwd = c.process.cwd.lock().clone();
     let mut names: Vec<Vec<u8>> = Vec::new();
-    if let Some(node) = &cwd {
-        let mut vol = node.vol.lock();
-        let mut at = node.ino;
-        while at != ROOT {
-            let parent = vol.fs.parent(at).map_err(errno)?;
+    // The volume the climb is in and the directory it stands on.
+    let mut at = cwd.as_ref().map(|node| (node.vol.clone(), node.ino));
+    while let Some((volume, dir)) = at.take() {
+        if dir == ROOT {
+            // Out of a mounted volume, into the directory it covers.
+            at = volume.mounted_on();
+            continue;
+        }
+        let mut vol = volume.lock();
+        let mut at_ino = dir;
+        while at_ino != ROOT {
+            let parent = vol.fs.parent(at_ino).map_err(errno)?;
             let mut cookie = 0;
             let name = 'search: loop {
                 let entries = vol.fs.readdir(parent, cookie, 64).map_err(errno)?;
@@ -843,13 +902,15 @@ pub fn getcwd(c: &Caller, buf: usize, len: usize) -> SysResult {
                     return Err(Errno::ENOENT);
                 };
                 cookie = last.next;
-                if let Some(e) = entries.iter().find(|e| e.ino == at) {
+                if let Some(e) = entries.iter().find(|e| e.ino == at_ino) {
                     break 'search e.name.clone();
                 }
             };
             names.push(name);
-            at = parent;
+            at_ino = parent;
         }
+        drop(vol);
+        at = volume.mounted_on();
     }
     let mut path = Vec::new();
     for name in names.iter().rev() {

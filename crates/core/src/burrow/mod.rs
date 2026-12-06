@@ -370,6 +370,11 @@ impl Fs {
         Self::read_super(dev).is_ok()
     }
 
+    /// The label of the file system on `dev`, without mounting it.
+    pub fn label(dev: &dyn BlockDevice) -> Option<[u8; 32]> {
+        Self::read_super(dev).ok().map(|sb| sb.label)
+    }
+
     fn read_super(dev: &dyn BlockDevice) -> Result<Superblock, FsError> {
         let device_blocks = dev.sectors() / BLOCK_SECTORS;
         let mut sector = [0u8; 512];

@@ -43,6 +43,10 @@ struct Test {
     fault: &'static str,
     /// What the test asks of the network.
     net: Net,
+    /// Volumes to mount, as `(label, path in the guest)`: each a disk
+    /// of its own with `seed.txt` in it, which holds the label. The
+    /// images are checked from the host afterwards.
+    mounts: &'static [(&'static str, &'static str)],
 }
 
 const TESTS: &[Test] = &[
@@ -67,6 +71,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     Test {
@@ -84,6 +89,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     Test {
@@ -110,6 +116,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     Test {
@@ -134,6 +141,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     Test {
@@ -151,6 +159,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     Test {
@@ -175,6 +184,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     Test {
@@ -192,6 +202,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     // A signal nobody handles ends the program with 128 + its number.
@@ -210,6 +221,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     Test {
@@ -227,6 +239,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     Test {
@@ -251,6 +264,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     Test {
@@ -268,6 +282,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     // Every system call at its edges: wrong arguments, bad addresses,
@@ -290,6 +305,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     Test {
@@ -310,6 +326,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     // The clock is read through the vDSO: with every system call echoed
@@ -329,6 +346,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     Test {
@@ -346,6 +364,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     Test {
@@ -369,6 +388,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     Test {
@@ -392,6 +412,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     Test {
@@ -409,6 +430,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     // The Go runtime is the test: threads, futexes, preemption by signal
@@ -435,6 +457,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     Test {
@@ -452,6 +475,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     // The disk driver against a real device: interrupts, several CPUs at
@@ -474,6 +498,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     Test {
@@ -491,6 +516,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     // Booting from a disk, and everything a program does with files. The
@@ -515,6 +541,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     Test {
@@ -557,6 +584,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     Test {
@@ -574,6 +602,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     // The control channel, with the harness as the host. What the VMM
@@ -600,6 +629,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: Some(&Host {
             answers: true,
             hostname: "burrow-7",
@@ -630,6 +660,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: Some(&Host {
             answers: true,
             hostname: "",
@@ -665,6 +696,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: Some(&Host {
             answers: true,
             hostname: "",
@@ -696,6 +728,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: Some(&Host {
             answers: true,
             hostname: "",
@@ -722,6 +755,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: Some(&Host {
             answers: false,
             hostname: "",
@@ -752,6 +786,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: Some(&Host {
             answers: true,
             hostname: "",
@@ -782,6 +817,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: Some(&Host {
             answers: true,
             hostname: "",
@@ -811,6 +847,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     // A program of 70 MiB in a VM of 64, the least Spark gives: it runs
@@ -836,6 +873,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     // A file of 40 MiB in the cache of a VM of 64, and then 40 MiB of
@@ -867,6 +905,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     // The page cache: files changed at random against a copy of what
@@ -899,6 +938,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     Test {
@@ -916,6 +956,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     // A queue of eight entries holds two requests, so every transfer
@@ -937,6 +978,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     Test {
@@ -957,6 +999,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     // A program that faults must end as it would on Linux, 128 + SIGSEGV,
@@ -976,6 +1019,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     // A kernel panic must say where it happened, dump the kernel's state
@@ -1000,6 +1044,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     // Sockets. Over the loopback first: the whole of TCP and UDP with no
@@ -1031,6 +1076,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     Test {
@@ -1048,6 +1094,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     Test {
@@ -1065,6 +1112,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     // Then over the card, to a service on the host that sends back what
@@ -1091,6 +1139,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::Echo,
+        mounts: &[],
         control: None,
     },
     // And the other way: the host connects to a port of the guest.
@@ -1113,6 +1162,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::Serve(7000),
+        mounts: &[],
         control: None,
     },
     // Unix sockets: first without a disk, with names that are no files,
@@ -1142,6 +1192,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     Test {
@@ -1159,6 +1210,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     Test {
@@ -1180,7 +1232,63 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::None,
+        mounts: &[],
         control: None,
+    },
+    // Two volumes on paths the image does not have, the second inside
+    // the first.
+    Test {
+        name: "mount-volumes",
+        program: "mounts",
+        append: "",
+        args: &["/srv/data", "/srv/data/nested/inner"],
+        smp: 2,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: true,
+        exit: 0,
+        reject: &["KERNEL PANIC", "panicked"],
+        expect: &[
+            "/srv/data is disk 1",
+            "/srv/data/nested/inner is disk 2",
+            "ok: each volume is a directory with a device of its own",
+            "ok: what the host put in each volume is there",
+            "ok: `..` leaves a volume by the directory it is mounted on",
+            "ok: files are written, renamed, read and removed in each volume",
+            "ok: a rename or a link from one volume to another is refused",
+            "ok: a mount point is not removed or renamed",
+            "ok: the working directory can be in a volume, and relative paths leave it",
+            "ok: links lead from a volume to the root and from the root into a volume",
+            "mounts: ok",
+        ],
+        exit_or: &[],
+        fault: "",
+        net: Net::None,
+        control: None,
+        mounts: &[("outer", "/srv/data"), ("inner", "/srv/data/nested/inner")],
+    },
+    // A mount that cannot be made, on a path that is a file: it is said
+    // and the program runs without it.
+    Test {
+        name: "mount-on-a-file",
+        program: "hello-std",
+        append: "",
+        args: &["one"],
+        smp: 2,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: true,
+        exit: 1,
+        reject: &["KERNEL PANIC", "is disk 1"],
+        expect: &[
+            "mount /fixture/hello.txt: a name on the way there is not a directory",
+            "std: ok",
+        ],
+        exit_or: &[],
+        fault: "",
+        net: Net::None,
+        control: None,
+        mounts: &[("spare", "/fixture/hello.txt")],
     },
     // Two machines on a switch: one echoes, the other is the client the
     // host test has, and tells the first to end.
@@ -1204,6 +1312,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "",
         net: Net::Peer(&["echo", "7000"]),
+        mounts: &[],
         control: None,
     },
     // A device that does wrong, against the real driver. Spark is asked
@@ -1226,6 +1335,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "control:drop@1/1",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     // It never gives back the second, which says the program is about
@@ -1246,6 +1356,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "control:drop@2/1",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     // The disk answers one request with an error, well into the program's
@@ -1269,6 +1380,7 @@ const TESTS: &[Test] = &[
         exit_or: &[],
         fault: "disk0:ioerr@400",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
     // The disk completes a request the driver never made: the driver
@@ -1291,6 +1403,7 @@ const TESTS: &[Test] = &[
         exit_or: &[134],
         fault: "disk0:head@400",
         net: Net::None,
+        mounts: &[],
         control: None,
     },
 ];
@@ -1350,6 +1463,55 @@ fn root_image(image: &Path, name: &str, program: &Path) -> Result<(), String> {
     );
     let _ = std::fs::remove_dir_all(&staging);
     built.map(|_| ())
+}
+
+/// Builds a volume for a test to mount: `seed.txt` holds the label.
+fn volume_image(image: &Path, label: &str) -> Result<(), String> {
+    let staging = image.with_extension("vol");
+    let io = |e: std::io::Error| format!("{}: {e}", staging.display());
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging).map_err(io)?;
+    std::fs::write(staging.join("seed.txt"), format!("{label}\n")).map_err(io)?;
+    let built = burrow::build(
+        image,
+        &burrow::Build {
+            size: Some(64 << 20),
+            from: Some(staging.clone()),
+            label: label.into(),
+            time: Some(1_750_000_000),
+            ..burrow::Build::default()
+        },
+    );
+    let _ = std::fs::remove_dir_all(&staging);
+    built.map(|_| ())
+}
+
+/// Checks a volume a guest had mounted: every structure consistent,
+/// nothing left in the journal, and the file the `mounts` program leaves
+/// in it.
+fn check_volume(image: &Path, label: &str, program: &str) -> Result<(), String> {
+    let mut fs = burrow::open(image)?;
+    fs.check()
+        .map_err(|e| format!("the check of {label} fails: {e:?}"))?;
+    let (used, _) = fs.journal_usage();
+    if used != 0 {
+        return Err(format!(
+            "{label}: {used} journal blocks were left to replay after an orderly shutdown"
+        ));
+    }
+    if program != "mounts" {
+        return Ok(());
+    }
+    let mut left = Vec::new();
+    burrow::cat(&mut fs, "/left.txt", &mut left)?;
+    let expect = format!("the guest was in {label}\n");
+    if left != expect.as_bytes() {
+        return Err(format!(
+            "{label}: /left.txt holds {:?}",
+            String::from_utf8_lossy(&left)
+        ));
+    }
+    Ok(())
 }
 
 /// Fills with ones what follows a program's data in its file, up to the
@@ -1588,6 +1750,18 @@ pub fn run(o: &Options) -> Result<u8, String> {
                 root_image(&image, t.program, program)?;
                 disks.push(image);
             }
+            // The volumes, after the root disk.
+            let mut mounts = Vec::new();
+            for (label, path) in t.mounts {
+                let image = root().join("target").join("xtask").join(format!(
+                    "{}-{}-{label}.img",
+                    arch.name(),
+                    t.name
+                ));
+                volume_image(&image, label)?;
+                disks.push(image);
+                mounts.push((label.to_string(), path.to_string()));
+            }
             let on_qemu = matches!(vmm, Vmm::Qemu);
             let served = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let socket = std::env::temp_dir().join(format!("jk-{}.sw", std::process::id()));
@@ -1629,6 +1803,7 @@ pub fn run(o: &Options) -> Result<u8, String> {
                 args: &peer_args,
                 gdb: false,
                 control: None,
+                mounts: &[],
             });
             let vm = Vm {
                 arch,
@@ -1645,6 +1820,7 @@ pub fn run(o: &Options) -> Result<u8, String> {
                 args: &argv,
                 gdb: false,
                 control: t.control,
+                mounts: &mounts,
             };
             let (out, peer_out) = std::thread::scope(|scope| {
                 let peer = peer
@@ -1661,7 +1837,16 @@ pub fn run(o: &Options) -> Result<u8, String> {
                 (Ok(out), true) if !out.timed_out && !t.fault.is_empty() => burrow::open(&disks[0])
                     .and_then(|mut fs| fs.check().map_err(|e| format!("the check fails: {e:?}")))
                     .err(),
-                (Ok(out), true) if !out.timed_out => check_image(&disks[0], t.program).err(),
+                (Ok(out), true) if !out.timed_out => {
+                    check_image(&disks[0], t.program)
+                        .and_then(|()| {
+                            let first = disks.len() - t.mounts.len();
+                            t.mounts.iter().zip(&disks[first..]).try_for_each(
+                                |((label, _), image)| check_volume(image, label, t.program),
+                            )
+                        })
+                        .err()
+                }
                 _ => None,
             };
             for disk in &disks {

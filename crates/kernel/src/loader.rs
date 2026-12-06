@@ -30,26 +30,24 @@ pub enum Image {
 }
 
 impl Image {
-    /// The program at `path` of the root volume.
+    /// The program at `path`.
     pub fn open(path: &str) -> Result<Image, Errno> {
-        let vol = disk::root().ok_or(Errno::ENOENT)?;
-        let mut vol = vol.lock();
-        let (ino, kind) = vol
-            .walk(disk::ROOT, path.as_bytes(), true)?
-            .entry
-            .ok_or(Errno::ENOENT)?;
-        if kind != S_IFREG {
-            return Err(Errno::EACCES);
-        }
-        // The size as the cache has it: the file may have just been
-        // written.
-        let stat = vol.stat(ino)?;
-        if stat.mode & 0o111 == 0 {
-            return Err(Errno::EACCES);
-        }
-        Ok(Image::File {
-            node: vol.node(ino, kind),
-            len: stat.size as usize,
+        let root = disk::root().ok_or(Errno::ENOENT)?;
+        disk::resolve(root, disk::ROOT, path.as_bytes(), true, |vol, found| {
+            let (ino, kind) = found.entry.ok_or(Errno::ENOENT)?;
+            if kind != S_IFREG {
+                return Err(Errno::EACCES);
+            }
+            // The size as the cache has it: the file may have just been
+            // written.
+            let stat = vol.stat(ino)?;
+            if stat.mode & 0o111 == 0 {
+                return Err(Errno::EACCES);
+            }
+            Ok(Image::File {
+                node: vol.node(ino, kind),
+                len: stat.size as usize,
+            })
         })
     }
 

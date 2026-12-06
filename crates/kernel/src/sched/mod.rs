@@ -611,7 +611,9 @@ pub fn idle_loop() -> ! {
         cpu::wait_for_interrupt();
         cpu::irq_enable();
         let slept = time::now_ns() - halted;
-        CPUS[cpu::id()].halted_ns.fetch_add(slept, Ordering::Relaxed);
+        CPUS[cpu::id()]
+            .halted_ns
+            .fetch_add(slept, Ordering::Relaxed);
         let most = POLL_MAX_NS.load(Ordering::Relaxed);
         if slept > SHORT_HALT_NS {
             window /= 2;
