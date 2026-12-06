@@ -100,6 +100,7 @@ pub const PROGRAMS: &[(&str, Kind)] = &[
     ("mounts", Kind::Musl),
     ("shares", Kind::Musl),
     ("cached", Kind::Musl),
+    ("history", Kind::Musl),
     ("hello-glibc", Kind::Glibc),
     ("threads-glibc", Kind::Glibc),
     ("go-hello", Kind::Go),

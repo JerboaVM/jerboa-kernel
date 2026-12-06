@@ -414,23 +414,46 @@ manifest written as a Nanos tuple (`program`, `arguments`, `environment`,
 
 ### TFS volumes
 
-A volume outlives images and kernels, and during the transition the same
-volume may be attached to a VM of either kernel. The TFS code is therefore a
-library in safe Rust (`jk-core`, written from the on-disk format, tested on
-the host against volumes produced by the current `mkfs`) with two users:
+A volume outlives images and kernels. The kernel does not mount TFS: it
+has one file system, and a volume of the C kernel is converted on the
+host before a VM of this kernel uses it.
 
-- the kernel, which mounts an existing TFS volume as it is, so that nothing
-  has to be migrated on the day the kernel changes and a volume can go back
-  to an image that still runs the C kernel;
-- the host tools, which convert a volume to the new file system when the
-  user asks for it (`dump` and the converter of B5), keeping the original
-  until the copy is verified.
+- The reader is safe Rust in `jk-core` (`tfs.rs`), written from the
+  on-disk format. It only reads: the log, the tuples it builds, the
+  extents of each file, the partition table of an image. Its one user is
+  the host tool; the kernel does not link it.
+- `burrow convert TFS IMAGE` copies an image's root (or its boot
+  partition) or a volume into a new Burrow image and then reads both
+  again and compares them: names, kinds, sizes, every byte, holes, which
+  names are one file, times. The source is opened for reading only and
+  is never changed. If anything fails no image is left. `burrow tfs info`
+  and `burrow tfs ls` show what a TFS file system holds, with the
+  manifest of an image.
+- Kept: directories, files and their bytes, holes (a run of zeros the C
+  kernel wrote out comes back as a hole), symbolic links, hard links,
+  modification and access times, the read-only mark of a file (as mode
+  `0555`), the label and the UUID, so what names the volume by either
+  still finds it.
+- Not kept, and said by the tool: the names of unix sockets (they mean
+  nothing without the process that bound them) and extended attributes,
+  which Burrow does not have; with attributes the conversion stops unless
+  `--drop-attributes` is given. TFS has no owners and no modes: files
+  come out as `0:0`, `0755`.
 
-New volumes are created in the new format. What TFS cannot do well (its
-extent limit, the cost of random writes) is not fixed in the TFS code: the
-answer is to convert. Whether the kernel's TFS mount stays read-write or
-becomes read-only is decided in B5 with measurements, and stated in the
-release notes either way.
+Why not a mount in the kernel. It would be a second file system in the
+kernel, with a write path (a log of tuples that grows with every change)
+that has none of what B3 measured and proved for Burrow, read from disks
+somebody else wrote, for the one day a volume changes kernels. A copy
+that is verified costs the user one command, or nothing when the daemon
+does it (B8).
+
+What this breaks: a volume cannot be attached as it is to a VM of the new
+kernel, and a converted volume cannot be attached to a VM of the C
+kernel. The way across is the conversion, once, when the image that uses
+the volume moves to the new kernel (the daemon does it then, B8, and
+keeps the TFS file until the user removes it). The way back is the TFS
+file that was kept: what the application wrote after the conversion is
+not in it.
 
 ### Run-time configuration
 

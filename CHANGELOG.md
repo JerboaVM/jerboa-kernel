@@ -448,8 +448,8 @@ implemented; Spark offers one); a tap; IPv6.
 ### B5. Volumes and compatibility (in progress)
 
 Exit criterion: existing TFS volumes readable or migrated without loss,
-and `run -v` working on a path the image does not have. Not met yet: the
-TFS reader and converter are not written.
+and `run -v` working on a path the image does not have. Not closed yet:
+the tests on x86_64 with KVM are asked for and not back.
 
 - Volumes: the host names a disk by slot or by the label of its file
   system and the path it goes on. Several at once, one inside another.
@@ -466,8 +466,23 @@ TFS reader and converter are not written.
   Unix socket is bound in one; nothing is mounted inside one.
 - `cargo xtask run --mount LABEL:/PATH` and `--share HOSTDIR:/PATH[,ro]`;
   `JK_CONSOLE=1` prints the console of the tests that pass.
+- `burrow convert TFS IMAGE` copies an image or a volume of the C kernel
+  into a Burrow image and verifies the copy against the source, which is
+  only read: files and their bytes, holes, symbolic and hard links,
+  times, the read-only mark, the label and the UUID. `burrow tfs info`
+  and `burrow tfs ls` show what a TFS file system holds. Tested against
+  a volume the C `mkfs` made and a file system the C kernel wrote.
 
 Compatibility with the C kernel:
+
+- **A TFS volume is not mounted by this kernel: it is converted first**
+  (`burrow convert`), and a converted volume is not read by the C
+  kernel. Why: one file system in the kernel, the one B3 measured and
+  proved against power cuts. To migrate: convert once, when the image
+  that uses the volume moves to this kernel; the TFS file is left as it
+  was and is the way back. Not carried, and said by the tool: names of
+  unix sockets, and extended attributes (the conversion stops for these
+  unless `--drop-attributes`).
 
 - A program that maps a file of a host folder shared (`MAP_SHARED`) gets
   `ENODEV` where the C kernel mapped it. Why: a shared mapping needs

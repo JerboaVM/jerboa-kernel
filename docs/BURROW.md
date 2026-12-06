@@ -4,8 +4,9 @@ Burrow is the file system of images and volumes for the Jerboa kernel. The
 code is `crates/core/src/burrow`; it is safe Rust without hardware, so the
 kernel, the host tools and the tests run the same implementation.
 
-It replaces TFS, the file system of the C kernel. Existing TFS volumes are
-read or converted (phase B5); nothing here reads or writes TFS.
+It replaces TFS, the file system of the C kernel. An existing TFS image or
+volume is converted on the host with `burrow convert` (see "From TFS"
+below); the kernel does not read TFS.
 
 ## What it promises
 
@@ -211,6 +212,30 @@ starts at the next block; so does the tail when a checkpoint moves it.
 The hash is not a CRC on purpose: an inode ends in its own CRC-32C, which
 makes a CRC-32C over a block of inodes independent of what they contain. A
 block of inodes torn by a crash would have gone unnoticed.
+
+## From TFS
+
+```
+burrow tfs info OLD.img          # label, UUID, what it holds, the manifest
+burrow tfs ls OLD.img            # every name
+burrow convert OLD.img NEW.img   # copy and verify; OLD.img is only read
+```
+
+`OLD.img` is a volume or an image of the C kernel (its root; `--boot` for
+the boot partition). The new image has the size of the source unless
+`--size` says otherwise, and its label and UUID. After the copy both are
+read again and compared byte by byte, and the new image is checked; a
+difference, a damaged source or an image too small leave no `NEW.img`.
+
+What is not carried is printed: the names of unix sockets, and extended
+attributes, for which the conversion stops unless `--drop-attributes` is
+given. `docs/DESIGN.md` ("TFS volumes") has the rest: what is kept, and
+that a converted volume does not go back to the C kernel.
+
+The reader (`crates/core/src/tfs.rs`) is tested against
+`tools/burrow/tests/fixtures`: a volume the C kernel's `mkfs` made and a
+file system the C kernel itself wrote, with the list of sums the program
+that wrote it left. `fuzz/fuzz_targets/tfs.rs` fuzzes it.
 
 ## Limits of version 1
 

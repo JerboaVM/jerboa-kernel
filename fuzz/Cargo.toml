@@ -79,3 +79,10 @@ path = "fuzz_targets/p9.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "tfs"
+path = "fuzz_targets/tfs.rs"
+test = false
+doc = false
+bench = false

@@ -14,6 +14,8 @@ use jk_core::block::{BlockDevice, IoError, SECTOR, check_range};
 use jk_core::burrow::format::{BLOCK, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 use jk_core::burrow::{FormatOptions, Fs, FsError};
 
+pub mod tfs;
+
 /// The root directory's inode.
 pub const ROOT: u32 = 2;
 /// The smallest image worth making: room for the journal and a little.

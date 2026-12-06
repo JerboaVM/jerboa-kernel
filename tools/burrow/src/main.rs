@@ -20,6 +20,14 @@ burrow <command> ...
   info IMAGE               label, size and usage
   ls IMAGE [PATH]          list a directory
   cat IMAGE PATH           print a file
+  convert TFS IMAGE [options]
+                           copy a TFS image or volume of the C kernel into
+                           a new Burrow image, and verify the copy; the
+                           source is only read
+      --size SIZE          default: the size of the source, or what fits
+      --boot               the boot partition of an image, not its root
+      --drop-attributes    leave extended attributes behind (Burrow has none)
+  tfs info|ls TFS [--boot] what a TFS image or volume holds
 
 With --uuid and --time the image is a function of its inputs: the same tree
 gives the same bytes.";
@@ -141,6 +149,62 @@ fn run(args: &[String]) -> Result<(), String> {
             stdout,
         ),
         Some("cat") => cat(&mut open(image(1)?)?, args.get(2).ok_or(USAGE)?, stdout),
+        Some("convert") => {
+            let mut how = burrow::tfs::Convert::default();
+            let mut paths = Vec::new();
+            let mut it = args[1..].iter();
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--size" => {
+                        how.size = Some(size(it.next().ok_or("--size needs a value")?)?);
+                    }
+                    "--boot" => how.which = burrow::tfs::Which::Boot,
+                    "--drop-attributes" => how.drop_attributes = true,
+                    s if s.starts_with("--") => return Err(format!("unknown option {s}")),
+                    _ => paths.push(Path::new(a)),
+                }
+            }
+            let [source, image] = paths[..] else {
+                return Err(USAGE.into());
+            };
+            let done = burrow::tfs::convert(source, image, &how)?;
+            println!(
+                "{}: {} MiB, {} files, {} directories, {} symlinks, {} more names of files, {} bytes of data; verified against {}",
+                image.display(),
+                done.size >> 20,
+                done.files,
+                done.directories,
+                done.symlinks,
+                done.links,
+                done.bytes,
+                source.display()
+            );
+            for path in &done.sockets {
+                eprintln!("burrow: left out, the name of a socket: {path}");
+            }
+            for path in &done.attributes {
+                eprintln!("burrow: left out, the extended attributes of {path}");
+            }
+            Ok(())
+        }
+        Some("tfs") => {
+            let which = if args.iter().any(|a| a == "--boot") {
+                burrow::tfs::Which::Boot
+            } else {
+                burrow::tfs::Which::Root
+            };
+            let source = args
+                .iter()
+                .skip(2)
+                .find(|a| !a.starts_with("--"))
+                .map(Path::new)
+                .ok_or(USAGE)?;
+            match args.get(1).map(String::as_str) {
+                Some("info") => burrow::tfs::info(source, which, stdout),
+                Some("ls") => burrow::tfs::list(source, which, stdout),
+                _ => Err(USAGE.into()),
+            }
+        }
         Some("help" | "--help" | "-h") => {
             println!("{USAGE}");
             Ok(())
