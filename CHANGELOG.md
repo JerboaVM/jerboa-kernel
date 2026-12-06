@@ -738,7 +738,12 @@ Across phases:
   driver now reads `seg_max` when the device offers it and sends one
   piece otherwise, as Linux does; Spark (254) and QEMU are unchanged.
   The `disk` test no longer expects the contract's slot 8, which
-  Firecracker numbers 1. Not yet run again on Firecracker.
+  Firecracker numbers 1. Run again by the Spark project at `307ddef` on
+  an EC2 m7i-flex.large (x86_64, KVM, Firecracker 1.17.0): Firecracker
+  70 passed, 0 failed, 8 skipped (the harness's networks, 9p, the
+  balloon and a dynamic program without its loader), QEMU 72/0/6, Spark
+  69/0/9; the daemon runs, stops and restarts a program with a volume on
+  both monitors (`contract/results/fc-x86_64-kvm-307ddef/`).
 - Free page reporting. With a virtio-balloon that offers it (slot 4 of
   the contract; Spark with `memory_reclaim`, QEMU with
   `free-page-reporting=on`), the kernel tells the host about free blocks
