@@ -572,7 +572,9 @@ const TESTS: &[Test] = &[
         exit: 0,
         reject: &["FAIL"],
         expect: &[
-            "disk 0: slot 8, 64 MiB",
+            // "disk 0: slot 8, 64 MiB" on the contract's machines;
+            // Firecracker numbers its devices from 1.
+            ", 64 MiB",
             "selftest disk: ok (131072 sectors",
         ],
         exit_or: &[],

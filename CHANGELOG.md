@@ -706,8 +706,14 @@ Across phases:
   back after each step, and a device that does not take one is given
   up. Copying a device's configuration space no longer reads the data
   window of its `VIRTIO_PCI_CAP_PCI_CFG` capability, which reaches the
-  device's registers and made Firecracker warn. Not yet run again on
-  Firecracker.
+  device's registers and made Firecracker warn. Again at `193f84d`: 57
+  passed, 13 failed, 8 skipped. Firecracker takes one piece of data per
+  disk request and does not say so (no `VIRTIO_BLK_F_SEG_MAX`): a
+  request of several pages was refused and the program got EIO. The
+  driver now reads `seg_max` when the device offers it and sends one
+  piece otherwise, as Linux does; Spark (254) and QEMU are unchanged.
+  The `disk` test no longer expects the contract's slot 8, which
+  Firecracker numbers 1. Not yet run again on Firecracker.
 - Free page reporting. With a virtio-balloon that offers it (slot 4 of
   the contract; Spark with `memory_reclaim`, QEMU with
   `free-page-reporting=on`), the kernel tells the host about free blocks

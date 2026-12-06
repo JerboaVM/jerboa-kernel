@@ -21,6 +21,8 @@ use super::virtio::{self, Device, Error, Notifier, Vq};
 use crate::klog;
 use crate::sched::wait::WaitQueue;
 
+/// The device says how many pieces a request may have.
+const F_SEG_MAX: u64 = 1 << 2;
 const F_RO: u64 = 1 << 5;
 const F_FLUSH: u64 = 1 << 9;
 const F_DISCARD: u64 = 1 << 13;
@@ -37,6 +39,7 @@ const S_BROKEN: u8 = 0xff;
 
 // The device's configuration.
 const CONFIG_CAPACITY: usize = 0;
+const CONFIG_SEG_MAX: usize = 12;
 const CONFIG_MAX_DISCARD_SECTORS: usize = 36;
 
 /// Per request, in memory shared with the device: the header (16 bytes),
@@ -123,7 +126,18 @@ impl Disk {
     /// Starts the driver of the block device `function`.
     pub fn start(bus: &'static Bus, function: Function) -> Result<Arc<Disk>, Error> {
         let mut dev = Device::open(bus, &function)?;
-        let features = dev.negotiate(virtio::F_EVENT_IDX | F_RO | F_FLUSH | F_DISCARD, 0)?;
+        let features = dev.negotiate(
+            virtio::F_EVENT_IDX | F_SEG_MAX | F_RO | F_FLUSH | F_DISCARD,
+            0,
+        )?;
+        // A device that does not say takes one piece of data a request,
+        // as Linux assumes: Firecracker reads the descriptor after the
+        // first piece as the status and refuses the request.
+        let seg_max = if features & F_SEG_MAX != 0 {
+            dev.config32(CONFIG_SEG_MAX).unwrap_or(1).max(1) as usize
+        } else {
+            1
+        };
         let sectors = dev.config64(CONFIG_CAPACITY).ok_or(Error::Config)?;
         let discard_max = if features & F_DISCARD != 0 {
             dev.config32(CONFIG_MAX_DISCARD_SECTORS).unwrap_or(0)
@@ -154,7 +168,7 @@ impl Disk {
             read_only: features & F_RO != 0,
             flush: features & F_FLUSH != 0,
             discard_max,
-            pieces: PIECES_MAX.min(size.saturating_sub(2)).max(1),
+            pieces: PIECES_MAX.min(seg_max).min(size.saturating_sub(2)).max(1),
             slot: dev.slot(),
             counts: [const { AtomicU64::new(0) }; 3],
         });
