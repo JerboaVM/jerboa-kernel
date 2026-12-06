@@ -72,6 +72,10 @@ pub enum Kind {
     /// C on glibc, statically linked, from `user/c/NAME.c`. Built only
     /// when the cross compiler is installed.
     Glibc,
+    /// C on glibc, linked against the shared library, from
+    /// `user/c/NAME.c`: it needs the dynamic loader and the libraries in
+    /// its image ([`dynamic_libraries`]).
+    GlibcShared,
     /// Go, statically linked without cgo, from `user/go/NAME`. Built only
     /// when the Go toolchain is installed.
     Go,
@@ -105,6 +109,7 @@ pub const PROGRAMS: &[(&str, Kind)] = &[
     ("shmem", Kind::Musl),
     ("hello-glibc", Kind::Glibc),
     ("threads-glibc", Kind::Glibc),
+    ("dynamic", Kind::GlibcShared),
     ("go-hello", Kind::Go),
 ];
 
@@ -228,6 +233,53 @@ fn glibc_cc(arch: Arch) -> Option<String> {
         .map(|_| cc)
 }
 
+/// Whether `name` is a program that needs the shared C library in its
+/// image.
+pub fn is_dynamic(name: &str) -> bool {
+    PROGRAMS
+        .iter()
+        .any(|(n, k)| *n == name && *k == Kind::GlibcShared)
+}
+
+/// The dynamic loader and the libraries a program linked against the
+/// shared C library needs, as `(path in the image, file on the host)`:
+/// the cross compiler's own.
+pub fn dynamic_libraries(arch: Arch) -> Result<Vec<(String, PathBuf)>, String> {
+    let cc = glibc_cc(arch).ok_or("no cross compiler")?;
+    let out = Command::new(&cc)
+        .arg("-print-sysroot")
+        .output()
+        .map_err(|e| format!("{cc}: {e}"))?;
+    let sysroot = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    let loader = match arch {
+        Arch::Aarch64 => "lib/ld-linux-aarch64.so.1",
+        Arch::X86_64 => "lib64/ld-linux-x86-64.so.2",
+    };
+    let mut found = Vec::new();
+    for name in [
+        loader,
+        "lib/libc.so.6",
+        "lib/libm.so.6",
+        "lib/libdl.so.2",
+        "lib/libpthread.so.0",
+    ] {
+        // Links in the sysroot; the files themselves in the image.
+        let Some(host) = [name.to_string(), name.replacen("lib/", "lib64/", 1)]
+            .iter()
+            .map(|n| sysroot.join(n))
+            .find(|p| p.exists())
+        else {
+            // Newer C libraries have these inside libc.
+            if name == loader || name == "lib/libc.so.6" {
+                return Err(format!("{}: no {name}", sysroot.display()));
+            }
+            continue;
+        };
+        found.push((name.to_string(), host));
+    }
+    Ok(found)
+}
+
 /// Builds a test program and returns its path, or `None` when the tool it
 /// needs is not installed.
 pub fn build_program(arch: Arch, name: &str) -> Result<Option<PathBuf>, String> {
@@ -243,7 +295,7 @@ pub fn build_program(arch: Arch, name: &str) -> Result<Option<PathBuf>, String> 
     let target = match kind {
         Kind::Raw => arch.kernel_target().to_string(),
         Kind::Musl => format!("{}-unknown-linux-musl", arch.name()),
-        Kind::Glibc => {
+        Kind::Glibc | Kind::GlibcShared => {
             let Some(cc) = glibc_cc(arch) else {
                 return Ok(None);
             };
@@ -252,10 +304,17 @@ pub fn build_program(arch: Arch, name: &str) -> Result<Option<PathBuf>, String> 
                 .join(format!("{}-linux-gnu", arch.name()));
             std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             let out = dir.join(name);
-            run(Command::new(cc)
-                .args(["-static", "-O1", "-Wall", "-Werror", "-pthread", "-o"])
+            let mut cc = Command::new(cc);
+            if kind == Kind::Glibc {
+                cc.arg("-static");
+            }
+            cc.args(["-O1", "-Wall", "-Werror", "-pthread", "-o"])
                 .arg(&out)
-                .arg(user.join("c").join(format!("{name}.c"))))?;
+                .arg(user.join("c").join(format!("{name}.c")));
+            if kind == Kind::GlibcShared {
+                cc.arg("-ldl");
+            }
+            run(&mut cc)?;
             return Ok(Some(out));
         }
         Kind::Go => {

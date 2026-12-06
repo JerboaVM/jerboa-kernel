@@ -96,6 +96,8 @@ pub enum LoadError {
     Elf(ElfError),
     /// The program needs a dynamic loader, which needs a file system.
     NeedsInterpreter,
+    /// The dynamic loader the program names cannot be opened.
+    Interpreter(Errno),
     /// Mapping the program failed.
     Map(Errno),
     /// Arguments and environment do not fit the stack.
@@ -115,6 +117,7 @@ const AT_PHDR: usize = 3;
 const AT_PHENT: usize = 4;
 const AT_PHNUM: usize = 5;
 const AT_PAGESZ: usize = 6;
+const AT_BASE: usize = 7;
 const AT_ENTRY: usize = 9;
 const AT_UID: usize = 11;
 const AT_EUID: usize = 12;
@@ -133,17 +136,29 @@ const COPY_CHUNK: usize = 256 * 1024;
 /// Most bytes arguments and environment may take.
 const MAX_ARG_BYTES: usize = 128 * 1024;
 
-/// Maps `image` into `space` and builds the initial stack with `args` and
-/// `env`. `random` fills the 16 bytes the C library seeds itself from.
-pub fn load(
-    space: &AddressSpace,
-    image: Image,
-    args: &[String],
-    env: &[String],
-    random: [u8; 16],
-) -> Result<Start, LoadError> {
+/// An image mapped into an address space.
+struct Mapped {
+    entry: usize,
+    /// Where its program headers are in memory.
+    phdr: usize,
+    phnum: usize,
+    /// The end of its last segment.
+    end: usize,
+    /// What was added to its addresses.
+    bias: usize,
+    /// The dynamic loader it asks for, if it is not complete by itself.
+    interpreter: Option<String>,
+}
+
+/// Most a path of a dynamic loader may be.
+const MAX_INTERPRETER: usize = 4096;
+
+/// Maps the segments of `image`. A position-independent one goes where
+/// the layout puts programs or, as somebody's dynamic loader
+/// (`anywhere`), where there is room.
+fn map_image(space: &AddressSpace, image: &Image, anywhere: bool) -> Result<Mapped, LoadError> {
     // Its pages are about to be the program's memory.
-    if let Image::File { node, .. } = &image {
+    if let Image::File { node, .. } = image {
         node.set_text();
     }
     let mut header = [0u8; Elf::HEADER_SIZE];
@@ -155,18 +170,54 @@ pub fn load(
         .segments(&table, image.len() as u64)
         .map_err(LoadError::Elf)?
         .collect();
-    if segments.iter().any(|s| s.kind == elf::PT_INTERP) {
-        return Err(LoadError::NeedsInterpreter);
+    let mut interpreter = None;
+    if let Some(s) = segments.iter().find(|s| s.kind == elf::PT_INTERP) {
+        if s.file_size == 0 || s.file_size as usize > MAX_INTERPRETER {
+            return Err(LoadError::Elf(ElfError::BadSegment));
+        }
+        let mut path = vec![0u8; s.file_size as usize];
+        image.read(s.offset as usize, &mut path)?;
+        // A C string in the file.
+        let len = path.iter().position(|b| *b == 0).unwrap_or(path.len());
+        path.truncate(len);
+        interpreter =
+            Some(String::from_utf8(path).map_err(|_| LoadError::Elf(ElfError::BadSegment))?);
     }
+    let loads = || {
+        segments
+            .iter()
+            .filter(|s| s.kind == elf::PT_LOAD && s.mem_size > 0)
+    };
 
     let layout = space.layout();
-    let bias = if elf.pie { layout.pie_base } else { 0 };
+    let bias = if anywhere {
+        // Where all of it fits, found by asking for that much and giving
+        // it back: nothing else maps in between, the program has no
+        // thread yet.
+        if !elf.pie {
+            return Err(LoadError::Elf(ElfError::BadSegment));
+        }
+        let low = loads()
+            .map(|s| align_down(s.vaddr as usize, PAGE_SIZE))
+            .min()
+            .ok_or(LoadError::Elf(ElfError::BadSegment))?;
+        let high = loads()
+            .map(|s| align_up((s.vaddr + s.mem_size) as usize, PAGE_SIZE))
+            .max()
+            .unwrap_or(low);
+        let at = space
+            .map(Place::Any, high - low, Perm::NONE, Backing::Anonymous)
+            .map_err(LoadError::Map)?;
+        space.unmap(at, high - low).map_err(LoadError::Map)?;
+        at - low
+    } else if elf.pie {
+        layout.pie_base
+    } else {
+        0
+    };
     let mut image_end = 0;
     let mut phdr_addr = 0;
-    for s in segments
-        .iter()
-        .filter(|s| s.kind == elf::PT_LOAD && s.mem_size > 0)
-    {
+    for s in loads() {
         let vaddr = bias + s.vaddr as usize;
         let start = align_down(vaddr, PAGE_SIZE);
         let end = align_up(vaddr + s.mem_size as usize, PAGE_SIZE);
@@ -184,7 +235,7 @@ pub fn load(
         // it starts that many bytes earlier in the file too. Past the
         // segment's file bytes the pages are zero: that is the .bss.
         let lead = vaddr - start;
-        match &image {
+        match image {
             Image::Memory { addr, .. } => {
                 let backing = Backing::Payload {
                     addr: PhysAddr(addr.0 + s.offset - lead as u64),
@@ -246,6 +297,45 @@ pub fn load(
     if image_end == 0 {
         return Err(LoadError::Elf(ElfError::BadSegment));
     }
+    Ok(Mapped {
+        entry: bias + elf.entry as usize,
+        phdr: phdr_addr,
+        phnum: elf.phnum,
+        end: image_end,
+        bias,
+        interpreter,
+    })
+}
+
+/// Maps `image` into `space`, with the dynamic loader it names if it
+/// names one, and builds the initial stack with `args` and `env`.
+/// `random` fills the 16 bytes the C library seeds itself from.
+pub fn load(
+    space: &AddressSpace,
+    image: Image,
+    args: &[String],
+    env: &[String],
+    random: [u8; 16],
+) -> Result<Start, LoadError> {
+    let program = map_image(space, &image, false)?;
+    let image_end = program.end;
+    // A program that is not complete by itself starts in its loader,
+    // which finds the program through the auxiliary vector.
+    let interpreter = match &program.interpreter {
+        None => None,
+        Some(path) => {
+            if disk::root().is_none() {
+                return Err(LoadError::NeedsInterpreter);
+            }
+            let file = Image::open(path).map_err(LoadError::Interpreter)?;
+            let mapped = map_image(space, &file, true)?;
+            if mapped.interpreter.is_some() {
+                return Err(LoadError::Elf(ElfError::BadSegment));
+            }
+            Some(mapped)
+        }
+    };
+    let layout = space.layout();
     space.set_brk_start(image_end);
 
     space
@@ -259,17 +349,19 @@ pub fn load(
     // The clock functions, and the code signal handlers return through
     // when the program supplies none of its own (ARM64 C libraries never do).
     let vdso = crate::vdso::map(space).map_err(LoadError::Map)?;
-    let entry = bias + elf.entry as usize;
+    let entry = interpreter.as_ref().map_or(program.entry, |i| i.entry);
+    let (uid, gid) = crate::process::starts_as();
     let aux = [
-        (AT_PHDR, phdr_addr),
+        (AT_PHDR, program.phdr),
         (AT_PHENT, 56),
-        (AT_PHNUM, elf.phnum),
+        (AT_PHNUM, program.phnum),
         (AT_PAGESZ, PAGE_SIZE),
-        (AT_ENTRY, entry),
-        (AT_UID, 0),
-        (AT_EUID, 0),
-        (AT_GID, 0),
-        (AT_EGID, 0),
+        (AT_BASE, interpreter.as_ref().map_or(0, |i| i.bias)),
+        (AT_ENTRY, program.entry),
+        (AT_UID, uid as usize),
+        (AT_EUID, uid as usize),
+        (AT_GID, gid as usize),
+        (AT_EGID, gid as usize),
         (AT_HWCAP, crate::arch::HWCAP),
         (AT_CLKTCK, 100),
         (AT_SECURE, 0),

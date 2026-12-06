@@ -1478,6 +1478,33 @@ const TESTS: &[Test] = &[
         mounts: &[],
         shares: &[],
     },
+    // A program linked against the shared C library: the kernel maps the
+    // dynamic loader it names, which maps the rest. Its `fork` is the C
+    // library's, as a database server calls it.
+    Test {
+        name: "dynamic-program",
+        program: "dynamic",
+        append: "fork=8",
+        args: &["fork"],
+        smp: 2,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: true,
+        exit: 0,
+        reject: &["KERNEL PANIC", "panicked", "FAIL"],
+        expect: &[
+            "dynamic: a thread ran with its own thread-local storage",
+            "dynamic: a library opened at run time answers",
+            "dynamic: fork made a copy and waited for it",
+            "dynamic: ok",
+        ],
+        exit_or: &[],
+        fault: "",
+        net: Net::None,
+        control: None,
+        mounts: &[],
+        shares: &[],
+    },
     // Two volumes on paths the image does not have, the second inside
     // the first.
     Test {
@@ -1744,7 +1771,7 @@ fn pattern(len: usize, seed: u64) -> Vec<u8> {
 
 /// Builds the image a test boots from: the program in `/bin` and a few
 /// files for it to find.
-fn root_image(image: &Path, name: &str, program: &Path) -> Result<(), String> {
+fn root_image(arch: Arch, image: &Path, name: &str, program: &Path) -> Result<(), String> {
     let staging = image.with_extension("root");
     let io = |e: std::io::Error| format!("{}: {e}", staging.display());
     let _ = std::fs::remove_dir_all(&staging);
@@ -1759,6 +1786,21 @@ fn root_image(image: &Path, name: &str, program: &Path) -> Result<(), String> {
         std::fs::set_permissions(&to, mode).map_err(io)?;
     } else {
         std::fs::copy(program, staging.join("bin").join(name)).map_err(io)?;
+    }
+    if crate::is_dynamic(name) {
+        for (path, host) in crate::dynamic_libraries(arch)? {
+            let to = staging.join(&path);
+            std::fs::create_dir_all(to.parent().expect("a path under lib")).map_err(io)?;
+            std::fs::copy(&host, &to).map_err(|e| format!("{}: {e}", host.display()))?;
+        }
+        // As the compiler's own tree has it: the loader looks in one or
+        // the other depending on how it was built.
+        #[cfg(unix)]
+        for (link, to) in [("lib64", "lib"), ("lib", "lib64")] {
+            if !staging.join(link).exists() {
+                std::os::unix::fs::symlink(to, staging.join(link)).map_err(io)?;
+            }
+        }
     }
     std::fs::write(staging.join("fixture/hello.txt"), "hello from the host\n").map_err(io)?;
     std::fs::write(
@@ -2148,7 +2190,7 @@ pub fn run(o: &Options) -> Result<u8, String> {
                     arch.name(),
                     t.name
                 ));
-                root_image(&image, t.program, program)?;
+                root_image(arch, &image, t.program, program)?;
                 disks.push(image);
             }
             // The volumes, after the root disk.

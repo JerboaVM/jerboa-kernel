@@ -119,6 +119,11 @@ pub fn start_as(uid: u32, gid: u32) {
     *START_AS.lock() = (uid, gid);
 }
 
+/// The user and group the application starts as.
+pub fn starts_as() -> (u32, u32) {
+    *START_AS.lock()
+}
+
 /// A working directory: in a volume, or in a folder of the host.
 #[derive(Clone)]
 pub enum Cwd {
