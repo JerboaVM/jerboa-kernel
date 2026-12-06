@@ -24,6 +24,7 @@ pub mod devices;
 pub mod disk;
 pub mod epoll;
 pub mod eventfd;
+pub mod lock;
 pub mod mount;
 pub mod pipe;
 pub mod share;
@@ -212,6 +213,13 @@ pub struct OpenFile {
     /// Held while the transfer runs: two reads through one description
     /// never get the same bytes.
     pub pos: Mutex<u64>,
+}
+
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        // The locks it held are for nobody now.
+        lock::closed(self);
+    }
 }
 
 impl OpenFile {

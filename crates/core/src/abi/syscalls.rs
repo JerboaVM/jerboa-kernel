@@ -62,7 +62,7 @@ syscalls! {
     Dup, "dup", Some(32), Some(23), Full, "";
     Dup2, "dup2", Some(33), None, Full, "";
     Dup3, "dup3", Some(292), Some(24), Full, "";
-    Fcntl, "fcntl", Some(72), Some(25), Partial, "descriptor and status flags and duplication; no locks, no signals on readiness";
+    Fcntl, "fcntl", Some(72), Some(25), Partial, "descriptor and status flags, duplication and record locks; a wait for a lock that can never come is not found out (no EDEADLK); no signals on readiness";
     Ioctl, "ioctl", Some(16), Some(29), Partial, "FIONBIO, FIOCLEX and FIONCLEX; ENOTTY otherwise: no descriptor is a terminal";
     Pipe, "pipe", Some(22), None, Full, "";
     Pipe2, "pipe2", Some(293), Some(59), Partial, "O_DIRECT (packet mode) is refused";
@@ -116,7 +116,7 @@ syscalls! {
     Getdents64, "getdents64", Some(217), Some(61), Full, "";
     Statfs, "statfs", Some(137), Some(43), Full, "";
     Fstatfs, "fstatfs", Some(138), Some(44), Partial, "only for a file of a volume or of a folder of the host";
-    Flock, "flock", Some(73), Some(32), Stub, "succeeds: one process has nobody to exclude";
+    Flock, "flock", Some(73), Some(32), Partial, "two opens of one file in a folder of the host do not exclude each other";
     SyncFileRange, "sync_file_range", Some(277), Some(84), Partial, "with both waits it is fdatasync of the whole file; without, the kernel writes out when it would anyway";
     Fadvise64, "fadvise64", Some(221), Some(223), Stub, "succeeds and changes nothing";
     Readahead, "readahead", Some(187), Some(213), Stub, "succeeds and changes nothing";

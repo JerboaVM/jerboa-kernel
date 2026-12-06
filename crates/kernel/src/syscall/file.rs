@@ -4,9 +4,10 @@
 use alloc::sync::Arc;
 
 use jk_core::abi::errno::Errno;
+use jk_core::filelock::{self, Owner};
 
 use super::{Caller, SysResult};
-use crate::fs::{self, O_CLOEXEC, O_NONBLOCK, O_RDWR, O_WRONLY, OpenFile, eventfd, pipe};
+use crate::fs::{self, O_CLOEXEC, O_NONBLOCK, O_RDWR, O_WRONLY, OpenFile, eventfd, lock, pipe};
 use crate::uaccess::{self, UserIo};
 
 pub fn read(c: &Caller, fd: usize, buf: usize, len: usize) -> SysResult {
@@ -30,6 +31,115 @@ pub fn writev(c: &Caller, fd: usize, iov: usize, count: usize) -> SysResult {
     file.write(&mut UserIo::iovec(iov, count)?)
 }
 
+/// Closes a descriptor. The process's record locks on the file go with
+/// it, whichever descriptor of the file this is.
+pub fn close(c: &Caller, fd: usize) -> SysResult {
+    forget_locks(c, fd);
+    c.process.files.close(fd).map(|()| 0)
+}
+
+fn forget_locks(c: &Caller, fd: usize) {
+    if lock::any()
+        && let Ok(open) = c.process.files.get(fd)
+    {
+        lock::closed_by(c.process.pid, &open.file);
+    }
+}
+
+/// `flock`.
+pub fn flock(c: &Caller, fd: usize, op: usize) -> SysResult {
+    const LOCK_SH: usize = 1;
+    const LOCK_EX: usize = 2;
+    const LOCK_NB: usize = 4;
+    const LOCK_UN: usize = 8;
+    let open = c.process.files.get(fd)?;
+    let mode = match op & !LOCK_NB {
+        LOCK_SH => Some(false),
+        LOCK_EX => Some(true),
+        LOCK_UN => None,
+        _ => return Err(Errno::EINVAL),
+    };
+    lock::flock(&open, mode, op & LOCK_NB == 0).map(|()| 0)
+}
+
+/// The record locks of `fcntl`: `struct flock` at `arg` says what.
+fn record_lock(c: &Caller, fd: usize, cmd: usize, arg: usize) -> SysResult {
+    const F_RDLCK: u16 = 0;
+    const F_WRLCK: u16 = 1;
+    const F_UNLCK: u16 = 2;
+    let open = c.process.files.get(fd)?;
+    let raw = uaccess::read::<32>(arg)?;
+    let kind = u16::from_le_bytes([raw[0], raw[1]]);
+    let whence = u16::from_le_bytes([raw[2], raw[3]]);
+    let start = uaccess::get_u64(&raw, 8) as i64;
+    let len = uaccess::get_u64(&raw, 16) as i64;
+    let pid = u32::from_le_bytes([raw[24], raw[25], raw[26], raw[27]]);
+    let per_open = matches!(cmd, F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW);
+    let owner = if per_open {
+        // The field is for the answer; Linux wants it clear in the question.
+        if pid != 0 {
+            return Err(Errno::EINVAL);
+        }
+        Owner::Description(lock::description(&open))
+    } else {
+        Owner::Process(c.process.pid)
+    };
+    let base = match whence {
+        0 => 0,
+        1 => *open.pos.lock() as i64,
+        2 => open.file.size()? as i64,
+        _ => return Err(Errno::EINVAL),
+    };
+    let span = filelock::span(base, start, len).ok_or(Errno::EINVAL)?;
+    if matches!(cmd, F_GETLK | F_OFD_GETLK) {
+        let exclusive = match kind {
+            F_RDLCK => false,
+            F_WRLCK => true,
+            _ => return Err(Errno::EINVAL),
+        };
+        let mut out = raw;
+        match lock::conflict(&open, owner, span, exclusive) {
+            Some(held) => {
+                let kind = if held.exclusive { F_WRLCK } else { F_RDLCK };
+                let len = if held.end == u64::MAX {
+                    0
+                } else {
+                    held.end - held.start + 1
+                };
+                let pid = match held.owner {
+                    Owner::Process(pid) => pid,
+                    Owner::Description(_) => u32::MAX,
+                };
+                out[..2].copy_from_slice(&kind.to_le_bytes());
+                out[2..4].copy_from_slice(&0u16.to_le_bytes());
+                out[8..16].copy_from_slice(&held.start.to_le_bytes());
+                out[16..24].copy_from_slice(&len.to_le_bytes());
+                out[24..28].copy_from_slice(&pid.to_le_bytes());
+            }
+            None => out[..2].copy_from_slice(&F_UNLCK.to_le_bytes()),
+        }
+        uaccess::write(arg, &out)?;
+        return Ok(0);
+    }
+    // A lock that reads needs a descriptor that reads, and so for writing.
+    let mode = match kind {
+        F_RDLCK if open.readable() => Some(false),
+        F_WRLCK if open.writable() => Some(true),
+        F_RDLCK | F_WRLCK => return Err(Errno::EBADF),
+        F_UNLCK => None,
+        _ => return Err(Errno::EINVAL),
+    };
+    let wait = matches!(cmd, F_SETLKW | F_OFD_SETLKW);
+    lock::set(&open, owner, span, mode, wait).map(|()| 0)
+}
+
+const F_GETLK: usize = 5;
+const F_SETLK: usize = 6;
+const F_SETLKW: usize = 7;
+const F_OFD_GETLK: usize = 36;
+const F_OFD_SETLK: usize = 37;
+const F_OFD_SETLKW: usize = 38;
+
 pub fn close_range(c: &Caller, first: usize, last: usize, flags: usize) -> SysResult {
     const CLOSE_RANGE_CLOEXEC: usize = 4;
     if first > last || flags & !CLOSE_RANGE_CLOEXEC != 0 {
@@ -41,7 +151,7 @@ pub fn close_range(c: &Caller, first: usize, last: usize, flags: usize) -> SysRe
         let _ = if flags & CLOSE_RANGE_CLOEXEC != 0 {
             c.process.files.set_cloexec(fd, true)
         } else {
-            c.process.files.close(fd)
+            close(c, fd).map(|_| ())
         };
         if fd >= c.process.files.capacity() {
             break;
@@ -61,6 +171,7 @@ pub fn dup2(c: &Caller, old: usize, new: usize) -> SysResult {
         c.process.files.get(old)?;
         return Ok(new);
     }
+    forget_locks(c, new);
     c.process.files.replace(old, new, false)
 }
 
@@ -68,6 +179,7 @@ pub fn dup3(c: &Caller, old: usize, new: usize, flags: usize) -> SysResult {
     if old == new || flags & !(O_CLOEXEC as usize) != 0 {
         return Err(Errno::EINVAL);
     }
+    forget_locks(c, new);
     c.process
         .files
         .replace(old, new, flags & O_CLOEXEC as usize != 0)
@@ -98,6 +210,9 @@ pub fn fcntl(c: &Caller, fd: usize, cmd: usize, arg: usize) -> SysResult {
         F_SETFL => {
             files.get(fd)?.set_status_flags(arg as u32);
             Ok(0)
+        }
+        F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW => {
+            record_lock(c, fd, cmd, arg)
         }
         F_GETPIPE_SZ | F_SETPIPE_SZ => {
             let file = files.get(fd)?;

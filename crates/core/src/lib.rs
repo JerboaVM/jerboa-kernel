@@ -19,6 +19,7 @@ pub mod chacha;
 pub mod control;
 pub mod elf;
 pub mod fdt;
+pub mod filelock;
 pub mod layout;
 pub mod net;
 pub mod p9;

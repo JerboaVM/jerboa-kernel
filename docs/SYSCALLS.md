@@ -10,7 +10,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 - **partial**: works for the common cases; the note says what is missing.
 - **stub**: accepted and answered with a fixed result; the note says which.
 
-193 calls: 112 full, 68 partial, 13 stubs.
+193 calls: 112 full, 69 partial, 12 stubs.
 
 | Call | x86_64 | ARM64 | Level | Note |
 |---|---|---|---|---|
@@ -28,7 +28,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `dup` | 32 | 23 | full |  |
 | `dup2` | 33 | n/a | full |  |
 | `dup3` | 292 | 24 | full |  |
-| `fcntl` | 72 | 25 | partial | descriptor and status flags and duplication; no locks, no signals on readiness |
+| `fcntl` | 72 | 25 | partial | descriptor and status flags, duplication and record locks; a wait for a lock that can never come is not found out (no EDEADLK); no signals on readiness |
 | `ioctl` | 16 | 29 | partial | FIONBIO, FIOCLEX and FIONCLEX; ENOTTY otherwise: no descriptor is a terminal |
 | `pipe` | 22 | n/a | full |  |
 | `pipe2` | 293 | 59 | partial | O_DIRECT (packet mode) is refused |
@@ -82,7 +82,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `getdents64` | 217 | 61 | full |  |
 | `statfs` | 137 | 43 | full |  |
 | `fstatfs` | 138 | 44 | partial | only for a file of a volume or of a folder of the host |
-| `flock` | 73 | 32 | stub | succeeds: one process has nobody to exclude |
+| `flock` | 73 | 32 | partial | two opens of one file in a folder of the host do not exclude each other |
 | `sync_file_range` | 277 | 84 | partial | with both waits it is fdatasync of the whole file; without, the kernel writes out when it would anyway |
 | `fadvise64` | 221 | 223 | stub | succeeds and changes nothing |
 | `readahead` | 187 | 213 | stub | succeeds and changes nothing |

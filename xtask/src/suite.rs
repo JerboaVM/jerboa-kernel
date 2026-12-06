@@ -1341,6 +1341,83 @@ const TESTS: &[Test] = &[
         mounts: &[],
         shares: &[],
     },
+    // File locks: within one process, which every program can have, and
+    // between the processes of a program that forks.
+    Test {
+        name: "file-locks",
+        program: "locks",
+        append: "",
+        args: &["/work"],
+        smp: 4,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: true,
+        exit: 0,
+        reject: &["KERNEL PANIC", "panicked", "FAILED"],
+        expect: &[
+            "locks: flock is one lock per open file, shared or not, gone with its last descriptor",
+            "locks: a thread that waits for a lock gets it when it is given up",
+            "locks: ranges are locked per open file, cut and asked about, and go when it is closed",
+            "locks: a process's ranges are its own through any descriptor, and go when it closes one",
+            "locks: ok",
+        ],
+        exit_or: &[],
+        fault: "",
+        net: Net::None,
+        control: None,
+        mounts: &[],
+        shares: &[],
+    },
+    Test {
+        name: "fork-file-locks",
+        program: "locks",
+        append: "fork=16",
+        args: &["/work", "fork"],
+        smp: 4,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: true,
+        exit: 0,
+        reject: &["KERNEL PANIC", "panicked", "FAILED"],
+        expect: &[
+            "locks: flock is one lock per open file, shared or not, gone with its last descriptor",
+            "locks: a thread that waits for a lock gets it when it is given up",
+            "locks: ranges are locked per open file, cut and asked about, and go when it is closed",
+            "locks: a process's ranges are its own through any descriptor, and go when it closes one",
+            "locks: two processes exclude each other, say who holds what, and a process's end frees its locks",
+            "locks: six processes add to one number twelve hundred times under each kind of lock",
+            "locks: ok",
+        ],
+        exit_or: &[],
+        fault: "",
+        net: Net::None,
+        control: None,
+        mounts: &[],
+        shares: &[],
+    },
+    Test {
+        name: "fork-file-locks-on-one-cpu",
+        program: "locks",
+        append: "fork=16",
+        args: &["/work", "fork"],
+        smp: 1,
+        mem_mib: 256,
+        disk_mib: 0,
+        root: true,
+        exit: 0,
+        reject: &["KERNEL PANIC", "panicked", "FAILED"],
+        expect: &[
+            "locks: two processes exclude each other, say who holds what, and a process's end frees its locks",
+            "locks: six processes add to one number twelve hundred times under each kind of lock",
+            "locks: ok",
+        ],
+        exit_or: &[],
+        fault: "",
+        net: Net::None,
+        control: None,
+        mounts: &[],
+        shares: &[],
+    },
     Test {
         name: "fork-on-one-cpu",
         program: "forks",
@@ -2148,6 +2225,15 @@ pub fn run(o: &Options) -> Result<u8, String> {
                     skipped += 1;
                     continue;
                 };
+                // A compiler that links against the shared C library and
+                // has none to put in the image: nothing to run.
+                if crate::is_dynamic(t.program)
+                    && let Err(why) = crate::dynamic_libraries(arch)
+                {
+                    println!("SKIP  {label}: no shared C library for the image ({why})");
+                    skipped += 1;
+                    continue;
+                }
                 Some(payload)
             };
             let mut argv = Vec::new();

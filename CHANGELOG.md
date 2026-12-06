@@ -493,6 +493,16 @@ with the capability off. Not met yet.
   workers, and recovery after a power cut under load with the balances
   in agreement. `cargo xtask run` takes `image:/PATH` to start a program
   that is on the disk and `--forward HOST:GUEST` for a port.
+- File locks: `flock`, and `fcntl` with `F_SETLK`, `F_SETLKW`,
+  `F_GETLK` and the open-file variants (`F_OFD_*`). Before, `flock`
+  succeeded without locking and the `fcntl` commands were `EINVAL`.
+  A process's record locks go when it closes any descriptor of the file
+  or ends; an open file's go with its last descriptor. Not done:
+  `EDEADLK`, and exclusion between two opens of a file in a folder of
+  the host. Tests `file-locks`, `fork-file-locks` and
+  `fork-file-locks-on-one-cpu`; five ways of breaking it (no exclusion,
+  nothing freed at a process's end, at `close`, at the last close of an
+  open file, nobody woken) each fail them.
 - No `vfork`, no `exec`, no stopped processes.
 
 ### B5. Volumes and compatibility (in progress)

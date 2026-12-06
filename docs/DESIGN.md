@@ -432,8 +432,17 @@ was measured, see `docs/benchmarks/b6-processes.md`.
 What does not exist, on purpose: `exec`, `vfork`, `clone` with a mix of
 sharing that is neither a thread nor a `fork`, stopped processes and job
 control, `ptrace`. A program that needs one of these needs a general
-purpose kernel. `flock` and `fcntl` record locks succeed without locking:
-a lock file protects against a second instance, and a VM has one.
+purpose kernel.
+
+File locks are real, because processes that share a file count on them
+and so do two opens of a file in one process: `flock`, and the record
+locks of `fcntl` both per process and per open file (`fs/lock.rs`; the
+rules, which are all in who owns what and when it goes away, are in
+`jk-core::filelock` and tested on the host against a model). A program
+that takes no locks pays one load when it closes a descriptor. Two
+things are missing: a wait that can never end is not detected
+(`EDEADLK`), and two opens of one file in a folder of the host do not
+exclude each other.
 
 The check is the official PostgreSQL image, unmodified:
 `scripts/postgres.sh` builds a disk from it, runs `pgbench` with sixteen

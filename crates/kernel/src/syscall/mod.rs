@@ -133,7 +133,7 @@ fn call(sys: Sys, a: [usize; 6], c: &Caller) -> SysResult {
         Sys::Preadv => path::pread(c, a[0], UserIo::iovec(a[1], a[2])?, a[3]),
         Sys::Pwritev => path::pwrite(c, a[0], UserIo::iovec(a[1], a[2])?, a[3]),
         Sys::Lseek => path::lseek(c, a[0], a[1], a[2]),
-        Sys::Close => c.process.files.close(a[0]).map(|()| 0),
+        Sys::Close => file::close(c, a[0]),
         Sys::CloseRange => file::close_range(c, a[0], a[1], a[2]),
         Sys::Dup => file::dup(c, a[0], 0, false),
         Sys::Dup2 => file::dup2(c, a[0], a[1]),
@@ -192,7 +192,8 @@ fn call(sys: Sys, a: [usize; 6], c: &Caller) -> SysResult {
         Sys::Getdents64 => path::getdents(c, a[0], a[1], a[2]),
         Sys::Statfs => path::statfs(c, a[0], a[1]),
         Sys::Fstatfs => path::fstatfs(c, a[0], a[1]),
-        Sys::Flock | Sys::Fadvise64 | Sys::Readahead => c.process.files.get(a[0]).map(|_| 0),
+        Sys::Flock => file::flock(c, a[0], a[1]),
+        Sys::Fadvise64 | Sys::Readahead => c.process.files.get(a[0]).map(|_| 0),
         Sys::Umask => Ok(c.process.umask.swap(a[0] as u32 & 0o777, Ordering::Relaxed) as usize),
         // Sockets.
         Sys::Socket => net::socket(c, a[0], a[1], a[2]),

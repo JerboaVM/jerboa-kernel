@@ -652,6 +652,7 @@ pub fn exit_current_thread() -> ! {
         // to it, but there is nobody left to signal.
         process.itimer.lock().take();
         process.files.close_all();
+        crate::fs::lock::process_gone(process.pid);
         if process.is_first() {
             // One application per VM: with it go the processes it made.
             crate::shutdown(code);
