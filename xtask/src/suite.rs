@@ -2538,7 +2538,9 @@ pub fn run(o: &Options) -> Result<u8, String> {
                 .is_none_or(|f| t.name.contains(f.as_str()))
         }) {
             let label = format!("{:8} {}", arch.name(), t.name);
-            if !t.fault.is_empty() && matches!(o.vmm, Some(VmmKind::Qemu)) {
+            // Another VMM asked for by name cannot stand in: what is tested
+            // is how the kernel takes Spark's misbehaving devices.
+            if !t.fault.is_empty() && matches!(o.vmm, Some(VmmKind::Qemu | VmmKind::Firecracker)) {
                 println!("SKIP  {label}: only Spark makes its devices misbehave");
                 skipped += 1;
                 continue;

@@ -43,7 +43,8 @@ fn base() -> &'static (Vec<u8>, usize, usize) {
             let ino = fs
                 .create(dir, name.as_bytes(), S_IFREG | 0o644, 0, 0, 0, 3)
                 .unwrap();
-            fs.write(ino, 0, &vec![i as u8; 100 * i as usize], 3).unwrap();
+            fs.write(ino, 0, &vec![i as u8; 100 * i as usize], 3)
+                .unwrap();
         }
         // A file in many pieces: its extents need a tree.
         let sparse = fs
@@ -52,10 +53,12 @@ fn base() -> &'static (Vec<u8>, usize, usize) {
         for i in 0..30u64 {
             fs.write(sparse, i * 3 * BLOCK as u64, &[9; 10], 4).unwrap();
         }
-        fs.symlink(ROOT_INODE, b"link", b"dir/file-07", 0, 0, 5).unwrap();
+        fs.symlink(ROOT_INODE, b"link", b"dir/file-07", 0, 0, 5)
+            .unwrap();
         fs.symlink(dir, b"long", &[b'a'; 400], 0, 0, 5).unwrap();
         let sub = fs.create(dir, b"sub", S_IFDIR | 0o700, 1, 1, 0, 6).unwrap();
-        fs.create(sub, b"leaf", S_IFREG | 0o600, 1, 1, 0, 6).unwrap();
+        fs.create(sub, b"leaf", S_IFREG | 0o600, 1, 1, 0, 6)
+            .unwrap();
         // Removed and not released: an orphan for the next mount.
         fs.unlink(dir, b"file-03", false, 7).unwrap();
         fs.sync().unwrap();

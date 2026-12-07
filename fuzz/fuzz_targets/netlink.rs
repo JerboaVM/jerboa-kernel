@@ -45,7 +45,10 @@ fuzz_target!(|data: &[u8]| {
         while !rest.is_empty() {
             assert!(rest.len() >= 16, "a piece of a header");
             let len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
-            assert!(len >= 16 && len <= rest.len(), "a length that is not the message's");
+            assert!(
+                len >= 16 && len <= rest.len(),
+                "a length that is not the message's"
+            );
             let step = len.next_multiple_of(4).min(rest.len());
             rest = &rest[step..];
         }

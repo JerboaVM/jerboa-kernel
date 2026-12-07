@@ -15,7 +15,11 @@ fuzz_target!(|data: &[u8]| {
     };
     let cfg = Config {
         mss: MSS,
-        gso: if mode & 1 == 0 { usize::from(MSS) } else { 65000 },
+        gso: if mode & 1 == 0 {
+            usize::from(MSS)
+        } else {
+            65000
+        },
         rcv_buf: 64 * 1024,
     };
     let mut now = 1_000_000u64;

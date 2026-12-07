@@ -1,0 +1,157 @@
+# A tag vX.Y.Z publishes the kernel built from it. The contract of the
+# assets (names, how to verify them, who consumes them) is
+# docs/RELEASES.md; nothing here may change a name without it.
+#
+# The release is made only after the suite passes on KVM for the tagged
+# commit, and every asset is attested (GitHub's build provenance).
+name: release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: version
+        name: The tag is the workspace's version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          [ "v$version" = "$TAG" ] || { echo "tag $TAG, Cargo.toml $version"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  suite:
+    needs: check
+    name: suite (${{ matrix.vmm }}, KVM, release)
+    strategy:
+      matrix:
+        vmm: [qemu, firecracker]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/kvm
+      - name: Firecracker
+        if: matrix.vmm == 'firecracker'
+        run: scripts/ci/firecracker.sh .ci
+      - name: Suite
+        env:
+          JK_FIRECRACKER: ${{ matrix.vmm == 'firecracker' && '/src/.ci/firecracker' || '' }}
+        run: scripts/ci/container.sh cargo xtask test --strict --release --arch x86_64 --vmm ${{ matrix.vmm }}
+
+  kernel:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Kernels and test programs, both architectures
+        run: scripts/ci/container.sh bash -c 'cargo xtask build --strict --release --arch all && cargo xtask programs --arch all target/programs'
+      - name: Assets
+        run: |
+          mkdir -p out
+          for arch in x86_64 aarch64; do
+            dir=$(ls -d target/${arch}-unknown-none*/release)
+            cp "$dir/jkernel.boot" "out/jerboa-kernel-$VERSION-$arch.boot"
+            cp "$dir/jkernel" "out/jerboa-kernel-$VERSION-$arch.elf"
+            tar -C target/programs/$arch --owner=0 --group=0 --sort=name --mtime=@0 \
+              -czf "out/jerboa-kernel-$VERSION-programs-$arch.tar.gz" .
+          done
+          ls -l out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kernel
+          path: out/*
+          if-no-files-found: error
+
+  burrow:
+    needs: check
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            name: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            name: linux-aarch64
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            name: darwin-aarch64
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            name: windows-x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: burrow
+        shell: bash
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add ${{ matrix.target }}
+          cargo build --locked --release -p burrow --target ${{ matrix.target }}
+          mkdir -p out
+          ext=; [ "${{ runner.os }}" = Windows ] && ext=.exe
+          cp "target/${{ matrix.target }}/release/burrow$ext" "out/burrow-$VERSION-${{ matrix.name }}$ext"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: burrow-${{ matrix.name }}
+          path: out/*
+          if-no-files-found: error
+
+  publish:
+    needs: [check, suite, kernel, burrow]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: out
+          merge-multiple: true
+      - name: SHA256SUMS and release.json
+        run: |
+          cd out
+          sha256sum -- * | LC_ALL=C sort -k2 > SHA256SUMS
+          python3 - <<'EOF'
+          import json, os
+          sums = dict(reversed(l.split()) for l in open("SHA256SUMS"))
+          json.dump({"version": os.environ["VERSION"], "tag": os.environ["TAG"],
+                     "commit": os.environ["GITHUB_SHA"], "assets": sums},
+                    open("release.json", "w"), indent=2, sort_keys=True)
+          EOF
+          sha256sum release.json >> SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/*
+      - name: Release
+        run: |
+          notes=$(awk -v v="## $VERSION" '$0 ~ "^## " { p = index($0, v) == 1; next } p' CHANGELOG.md)
+          [ -n "$notes" ] || notes="Kernel $VERSION. See CHANGELOG.md."
+          gh release create "$TAG" out/* --verify-tag --title "Jerboa kernel $VERSION" --notes "$notes"

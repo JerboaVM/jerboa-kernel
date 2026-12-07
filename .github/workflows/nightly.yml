@@ -1,0 +1,169 @@
+# Every night, and by hand: what is too long for every push. The release
+# profile under every VMM, ARM64 emulated on x86_64 (the timeouts of an
+# emulated guest), with one and with eight CPUs; power cuts from many
+# seeds with longer workloads; every fuzz target for 10 minutes; Miri over
+# the formats and algorithms; PostgreSQL for longer; the official images
+# as the registry publishes them.
+name: nightly
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  suite:
+    name: suite (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86_64, QEMU, KVM, release, 8 CPUs
+            runner: ubuntu-24.04
+            args: --arch x86_64 --vmm qemu --release --smp 8
+          - name: x86_64, QEMU, KVM, 1 CPU
+            runner: ubuntu-24.04
+            args: --arch x86_64 --vmm qemu --smp 1
+          - name: x86_64, Firecracker, KVM, release
+            runner: ubuntu-24.04
+            args: --arch x86_64 --vmm firecracker --release
+            firecracker: true
+          - name: aarch64, QEMU, emulated on x86_64
+            runner: ubuntu-24.04
+            args: --arch aarch64 --vmm qemu --release
+          - name: aarch64, QEMU, ARM64 runner, 2 CPUs
+            runner: ubuntu-24.04-arm
+            args: --arch aarch64 --vmm qemu --smp 2
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/kvm
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/jk-ci
+          key: jk-ci-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'user/Cargo.lock') }}
+      - name: Firecracker
+        if: matrix.firecracker
+        run: scripts/ci/firecracker.sh .ci
+      - name: Suite
+        env:
+          JK_FIRECRACKER: ${{ matrix.firecracker && '/src/.ci/firecracker' || '' }}
+        run: scripts/ci/container.sh cargo xtask test --strict ${{ matrix.args }}
+
+  powercut:
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [11, 12, 13, 14, 15, 16, 17, 18]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/kvm
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/jk-ci
+          key: jk-ci-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'user/Cargo.lock') }}
+      - name: Every disk a power cut could leave, 2000 steps
+        run: scripts/ci/container.sh cargo xtask powercut 2000 ${{ matrix.seed }}
+
+  burrow-soak:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Randomized crash tests of the file system, 700 seeds
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          BURROW_SOAK=700 cargo test --locked --release -p jk-core burrow
+
+  fuzz:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: A third of the targets, 10 minutes each
+        run: |
+          mapfile -t all < <(ls fuzz/fuzz_targets | sed 's/\.rs$//' | sort)
+          mine=()
+          for i in "${!all[@]}"; do [ $((i % 3)) = ${{ matrix.shard }} ] && mine+=("${all[$i]}"); done
+          scripts/ci/fuzz.sh 600 "${mine[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: fuzz-crashes-${{ matrix.shard }}
+          path: fuzz/artifacts
+
+  miri:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Miri over jk-core
+        run: scripts/ci/miri.sh
+
+  postgres:
+    name: e2e (PostgreSQL 17, x86_64, KVM, 5 minutes)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/kvm
+      - name: QEMU and toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 >/dev/null
+          rustup show active-toolchain || rustup toolchain install
+      - name: The official image, unmodified, on this kernel
+        run: scripts/postgres.sh --arch x86_64 --vmm qemu --seconds 300 --work "$RUNNER_TEMP/pg"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: postgres-consoles
+          path: ${{ runner.temp }}/pg/*.log
+
+  official-images:
+    name: e2e (official images, x86_64, KVM)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/kvm
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: AitorConS/jerboa-images
+          path: .ci/jerboa-images
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: AitorConS/jerboa
+          path: .ci/jerboa
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: .ci/jerboa/go.mod
+          cache: false
+      - name: QEMU, toolchain, and jerboa to pull the images
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 >/dev/null
+          rustup show active-toolchain || rustup toolchain install
+          make -C .ci/jerboa build BUILD_DIR="$PWD/.ci/bin"
+      - name: Every official image at every version, with its own checks
+        run: scripts/official.sh --arch x86_64 --vmm qemu --images .ci/jerboa-images --jerboa .ci/bin --work "$RUNNER_TEMP/official" --keep-going all
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: official-consoles
+          path: ${{ runner.temp }}/official/**/*.log

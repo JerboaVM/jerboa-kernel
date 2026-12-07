@@ -1,0 +1,34 @@
+# The suite on Jerboa's own KVM machines, by hand only.
+#
+# These runners are registered to the jerboa repository; GitHub gives a
+# personal account no runners shared between repositories. This workflow
+# runs once they are also registered here (Settings > Actions > Runners,
+# with the labels below). It never runs on a pull request: a public
+# repository's pull request must not reach a self-hosted machine.
+name: self-hosted
+
+on:
+  workflow_dispatch:
+    inputs:
+      args:
+        description: Arguments of cargo xtask test after --strict
+        default: --release --vmm qemu --arch all
+
+permissions:
+  contents: read
+
+jobs:
+  suite:
+    runs-on: [self-hosted, linux, kvm]
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Suite
+        env:
+          ARGS: ${{ inputs.args }}
+          JK_CI_CACHE: ${{ runner.temp }}/jk-ci
+        run: |
+          read -ra args <<<"$ARGS"
+          scripts/ci/container.sh cargo xtask test --strict "${args[@]}"

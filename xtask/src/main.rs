@@ -474,6 +474,7 @@ const USAGE: &str = "\
 cargo xtask <command> [options]
 
   build      build the kernel and the test programs
+  programs   build every test program and copy it to DIR/ARCH/NAME: programs DIR
   run        boot a program: run [options] PROGRAM [-- ARGUMENTS]
              PROGRAM is a test program's name, the path of a static ELF
              on this machine, image:/PATH for one of the root disk, or
@@ -539,6 +540,24 @@ fn main() -> ExitCode {
                         eprintln!("{why}");
                     }
                 }
+            }
+            Ok(0)
+        }
+        "programs" => {
+            // Every test program, built and copied under DIR/ARCH by
+            // name: what a release ships for other VMMs' tests.
+            let dir = PathBuf::from(o.rest.first().ok_or("programs needs a directory")?);
+            for &arch in &o.archs {
+                let to = dir.join(arch.name());
+                std::fs::create_dir_all(&to).map_err(|e| format!("{}: {e}", to.display()))?;
+                for (name, _) in PROGRAMS {
+                    let built = build_program(arch, name)?.ok_or_else(|| {
+                        format!("{name} ({}): its compiler is not installed", arch.name())
+                    })?;
+                    std::fs::copy(&built, to.join(name))
+                        .map_err(|e| format!("{}: {e}", built.display()))?;
+                }
+                println!("{}: {} programs", to.display(), PROGRAMS.len());
             }
             Ok(0)
         }

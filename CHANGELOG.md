@@ -5,6 +5,33 @@ shows it; anything not run on a platform is listed as such.
 
 ## Unreleased
 
+### Continuous integration and releases
+
+- The repository is public, `AitorConS/jerboa-kernel`, and its CI runs on
+  every push and pull request (`.github/workflows/ci.yml`): commits and
+  dependencies, format, clippy with `-D warnings` on every crate and target,
+  the system call table; host tests on Linux, macOS and Windows; the kernel
+  and every program for both architectures in both profiles; the suite
+  with `--strict` on KVM under QEMU and Firecracker and on an ARM64 runner;
+  power cuts from four seeds; every fuzz target for 60 s; the official
+  PostgreSQL image. Every night (`nightly.yml`) the release profile with 1
+  and 8 CPUs, ARM64 emulated on x86_64, power cuts from eight seeds of 2000
+  steps, the file system's 700-seed soak, every fuzz target for 10
+  minutes, Miri over `jk-core`, PostgreSQL for 5 minutes and every official
+  image with its own checks.
+- `cargo xtask test --strict`: a test the machine cannot run (a compiler,
+  a library or a VMM missing) fails instead of being skipped; `cargo xtask
+  build --strict` fails when a program cannot be built. `cargo xtask
+  programs DIR` builds every test program into `DIR/ARCH/NAME`.
+- A tag `vX.Y.Z` publishes the kernel, its test programs and `burrow` for
+  four hosts, with `SHA256SUMS`, `release.json` and build provenance, after
+  the suite passes for the tagged commit (`docs/RELEASES.md`).
+- Not run by CI: Spark's fault injection (the four `fault-*` tests; Spark's
+  own CI runs the suite on Spark), KVM on ARM64 (GitHub's ARM64 runners have
+  none: ARM64 guests are emulated there), macOS HVF and Windows WHP. The
+  `self-hosted` workflow runs the suite on Jerboa's KVM machines by hand
+  once they are registered to this repository.
+
 ### B1. Base
 
 Exit criterion: a static "hello world" on x86_64 and ARM64. Met.
