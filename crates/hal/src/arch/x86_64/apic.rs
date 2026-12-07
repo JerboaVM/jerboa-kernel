@@ -65,6 +65,7 @@ const MSR_APIC_BASE: u32 = 0x1b;
 const MSR_X2APIC: u32 = 0x800;
 const MSR_TSC_DEADLINE: u32 = 0x6e0;
 const LVT_MASKED: u64 = 1 << 16;
+const LVT_DELIVER_NMI: u64 = 0b100 << 8;
 
 /// The memory-mapped registers, when the CPU has no x2APIC.
 static XAPIC: Once<Mmio> = Once::new();
@@ -120,7 +121,9 @@ pub(crate) fn init_cpu() -> u32 {
     // once below, would then stay masked and the timer never fire.
     write(REG_SVR, 0x100 | VECTOR_SPURIOUS);
     write(REG_LVT_LINT0, LVT_MASKED);
-    write(REG_LVT_LINT1, LVT_MASKED);
+    // LINT1 delivers an NMI, as on a PC: that is how a VMM asks a guest
+    // that stopped making progress for its state (QEMU's `nmi`).
+    write(REG_LVT_LINT1, LVT_DELIVER_NMI);
     write(REG_LVT_ERROR, LVT_MASKED);
     // With a TSC deadline the timer's entry is written here, once: it
     // never changes, and writing it with every deadline was a second
