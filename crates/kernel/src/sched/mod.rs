@@ -15,7 +15,7 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
 use jk_hal::cpu::{self, MAX_CPUS};
 use jk_hal::sync::{Once, SpinLock};
@@ -448,6 +448,13 @@ fn finish_switch() {
 pub fn prepare_to_block() {
     let me = current();
     me.state.store(BLOCKING, Ordering::Release);
+    // The caller looks at its condition next, and a waker changes the
+    // condition and then looks at this state: a store followed by a load
+    // on each side. Without a full fence on both sides each may see the
+    // other's old value (x86 lets a load pass an earlier store), and the
+    // thread sleeps with nobody left to wake it. The other fence is in
+    // `wake`.
+    fence(Ordering::SeqCst);
 }
 
 /// Undoes [`prepare_to_block`] when the thread finds it need not sleep.
@@ -460,6 +467,10 @@ pub fn cancel_block() {
 
 /// Makes a sleeping thread runnable. Returns whether it was asleep.
 pub fn wake(thread: &Arc<Thread>) -> bool {
+    // Pairs with the fence in `prepare_to_block`: what the caller changed
+    // before this call is seen by a thread that has not gone to sleep yet,
+    // or this sees that it is going to sleep.
+    fence(Ordering::SeqCst);
     loop {
         match thread.state.load(Ordering::Acquire) {
             BLOCKED => {
