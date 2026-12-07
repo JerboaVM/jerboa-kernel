@@ -184,6 +184,10 @@ impl Periodic {
         state.key = Some(add_call(deadline, shot));
     }
 
+    #[allow(
+        clippy::manual_checked_ops,
+        reason = "a one-shot timer is the zero interval, not a failed division"
+    )]
     fn fired(&self, generation: u64) {
         let periods = {
             let mut state = self.state.lock();

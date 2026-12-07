@@ -10,7 +10,7 @@ use crate::addr::{PAGE_SIZE, PhysAddr};
 
 fn check(pa: PhysAddr, off: usize, len: usize) {
     assert!(
-        pa.0 as usize % PAGE_SIZE == 0 && off <= PAGE_SIZE && len <= PAGE_SIZE - off,
+        (pa.0 as usize).is_multiple_of(PAGE_SIZE) && off <= PAGE_SIZE && len <= PAGE_SIZE - off,
         "frame access out of bounds"
     );
 }
@@ -59,7 +59,7 @@ pub fn write(pa: PhysAddr, off: usize, buf: &[u8]) {
 /// code on another CPU, or the application, reads while it changes.
 pub fn store_u64(pa: PhysAddr, off: usize, value: u64) {
     check(pa, off, 8);
-    assert!(off % 8 == 0, "unaligned word in a frame");
+    assert!(off.is_multiple_of(8), "unaligned word in a frame");
     // SAFETY: the frame is in the direct map, the offset is inside it and
     // aligned, and an atomic may be shared between any number of readers.
     let word = unsafe {

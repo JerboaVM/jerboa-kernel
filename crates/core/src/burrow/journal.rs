@@ -253,13 +253,17 @@ pub struct DataRun {
 /// Set in the offset of a run that holds data of a file.
 const MINI_DATA: u16 = 0x8000;
 
+/// A run of a one-sector transaction: block, offset in it, bytes, and
+/// whether they are data of a file.
+type MiniRecord<'a> = (u64, usize, &'a [u8], bool);
+
+/// A block of a transaction read back from the ring: its number and the
+/// bytes to put there.
+type Replayed = (u64, Arc<[u8]>);
+
 /// The runs of the one-sector transaction in `sector`, as `(block,
 /// offset, bytes)`, if it is one, is whole and has sequence number `seq`.
-fn decode_mini<'a>(
-    sb: &Superblock,
-    sector: &'a [u8],
-    seq: u64,
-) -> Option<Vec<(u64, usize, &'a [u8], bool)>> {
+fn decode_mini<'a>(sb: &Superblock, sector: &'a [u8], seq: u64) -> Option<Vec<MiniRecord<'a>>> {
     if get_u32(sector, 0) != MINI_MAGIC || get_u64(sector, 8) != seq {
         return None;
     }
@@ -375,7 +379,7 @@ fn read_transaction(
     sb: &Superblock,
     mut pos: u64,
     seq: u64,
-) -> Result<Option<(Vec<(u64, Arc<[u8]>)>, u64)>, FsError> {
+) -> Result<Option<(Vec<Replayed>, u64)>, FsError> {
     let ring = sb.journal_blocks;
     let mut found: Vec<(u64, Arc<[u8]>)> = Vec::new();
     let mut hash = SipHash::new(&journal_key(sb));

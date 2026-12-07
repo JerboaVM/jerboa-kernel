@@ -619,7 +619,7 @@ fn target_exists(c: &Caller, pid: usize) -> Result<(), Errno> {
 pub fn sched_getaffinity(c: &Caller, pid: usize, len: usize, mask: usize) -> SysResult {
     target_exists(c, pid)?;
     // The kernel's mask is one word; the buffer must hold whole words.
-    if len < 8 || len % 8 != 0 {
+    if len < 8 || !len.is_multiple_of(8) {
         return Err(Errno::EINVAL);
     }
     let cpus = jk_hal::cpu::online();

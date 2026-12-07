@@ -186,11 +186,9 @@ fn reset_and_pipe() {
     thread::sleep(Duration::from_millis(50));
     drop(s);
     let mut buf = [0u8; 8];
-    let e = loop {
-        match c.read(&mut buf) {
-            Err(e) => break e,
-            Ok(n) => panic!("read {n} bytes from a peer that reset"),
-        }
+    let e = match c.read(&mut buf) {
+        Err(e) => e,
+        Ok(n) => panic!("read {n} bytes from a peer that reset"),
     };
     assert_eq!(e.kind(), ErrorKind::ConnectionReset, "{e}");
     let e = c.write(b"x").expect_err("the connection is gone");
@@ -663,8 +661,16 @@ fn with_host(addr: &str, port: u16, quit: bool) {
     let found: Vec<_> = std::net::ToSocketAddrs::to_socket_addrs(&("localhost", 80))
         .expect("localhost")
         .collect();
-    assert!(found.iter().any(|a| a.ip() == std::net::Ipv4Addr::LOCALHOST));
-    assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+    assert!(
+        found
+            .iter()
+            .any(|a| a.ip() == std::net::Ipv4Addr::LOCALHOST)
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
     ok("localhost is found in /etc/hosts at once");
     if quit {
         let mut c = TcpStream::connect(target).expect("connect to say quit");

@@ -138,7 +138,10 @@ pub(crate) fn kernel_map(va: usize, pa: u64, len: usize, prot: Prot, large: bool
         let level = (1..=arch::max_leaf_level())
             .rev()
             .find(|&l| {
-                large && va % span(l) == 0 && pa as usize % span(l) == 0 && end - va >= span(l)
+                large
+                    && va % span(l) == 0
+                    && (pa as usize).is_multiple_of(span(l))
+                    && end - va >= span(l)
             })
             .unwrap_or(0);
         // SAFETY: the kernel tables are only changed under `KERNEL_LOCK`.
@@ -201,7 +204,8 @@ impl Mmio {
 
     fn at<T>(&self, off: usize) -> *mut T {
         assert!(
-            off % core::mem::size_of::<T>() == 0 && off + core::mem::size_of::<T>() <= self.len,
+            off.is_multiple_of(core::mem::size_of::<T>())
+                && off + core::mem::size_of::<T>() <= self.len,
             "MMIO access out of range"
         );
         (self.base + off) as *mut T
@@ -295,7 +299,7 @@ pub struct PageTable {
 }
 
 fn user_page(va: usize) -> Result<(), MapError> {
-    if va % PAGE_SIZE == 0 && va < USER_END {
+    if va.is_multiple_of(PAGE_SIZE) && va < USER_END {
         Ok(())
     } else {
         Err(MapError::BadAddress)

@@ -113,7 +113,7 @@ impl Out {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
     fn align(&mut self, to: usize) -> usize {
-        while self.0.len() % to != 0 {
+        while !self.0.len().is_multiple_of(to) {
             self.0.push(0);
         }
         self.0.len()
@@ -248,6 +248,10 @@ pub fn build(
 
     // (name, type, flags, offset, size, link, info, alignment, entry size)
     let n = &section_names;
+    #[allow(
+        clippy::type_complexity,
+        reason = "the columns of the table, named above"
+    )]
     let table: [(u32, u32, u64, usize, usize, u32, u32, u64, u64); SECTIONS] = [
         (0, 0, 0, 0, 0, 0, 0, 0, 0),
         (n[0], SHT_HASH, SHF_ALLOC, hash_at, hash_size, 2, 0, 8, 4),

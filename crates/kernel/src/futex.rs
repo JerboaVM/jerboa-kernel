@@ -51,7 +51,7 @@ fn bucket_of(key: Key) -> usize {
 }
 
 fn check(addr: usize) -> Result<(), Errno> {
-    if addr % 4 != 0 {
+    if !addr.is_multiple_of(4) {
         Err(Errno::EINVAL)
     } else {
         Ok(())

@@ -123,6 +123,10 @@ impl PosixTimer {
         (left / cpus).max(1)
     }
 
+    #[allow(
+        clippy::manual_checked_ops,
+        reason = "a one-shot timer is the zero interval, not a failed division"
+    )]
     fn fired(&self, periods: u64) {
         if !self.cpu_clock() {
             self.expired(periods);

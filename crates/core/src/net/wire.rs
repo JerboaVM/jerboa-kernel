@@ -52,6 +52,10 @@ impl Sum {
         Sum(0)
     }
 
+    #[allow(
+        clippy::should_implement_trait,
+        reason = "adds bytes to a checksum, not two sums"
+    )]
     pub fn add(mut self, bytes: &[u8]) -> Sum {
         let mut words = bytes.chunks_exact(8);
         for w in &mut words {

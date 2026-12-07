@@ -847,7 +847,7 @@ impl Root {
             next_generation: get_u32(block, 24),
             inode_file: Inode::decode(INODE_FILE, &block[INODE_SIZE..2 * INODE_SIZE])?,
         };
-        if root.inodes % INODES_PER_BLOCK != 0
+        if !root.inodes.is_multiple_of(INODES_PER_BLOCK)
             || root.live_inodes > root.inodes
             || root.free_head >= root.inodes.max(1)
             || root.orphan_head >= root.inodes.max(1)
@@ -901,7 +901,8 @@ pub fn dir_records_parsed(block: &[u8]) -> Result<Vec<DirRecord<'_>>, &'static s
         let ino = get_u32(block, at);
         let size = get_u16(block, at + 4) as usize;
         let name_len = block[at + 6] as usize;
-        if size < 8 || size % 8 != 0 || at + size > BLOCK || dirent_size(name_len) > size {
+        if size < 8 || !size.is_multiple_of(8) || at + size > BLOCK || dirent_size(name_len) > size
+        {
             return Err("a directory record has an impossible size");
         }
         let name = &block[at + 8..at + 8 + name_len];
@@ -934,7 +935,7 @@ pub fn dir_span(block: &[u8], at: usize) -> Result<(usize, u32), &'static str> {
         return Err("a directory record has an impossible size");
     }
     let size = get_u16(block, at + 4) as usize;
-    if size < 8 || size % 8 != 0 || at + size > BLOCK {
+    if size < 8 || !size.is_multiple_of(8) || at + size > BLOCK {
         return Err("a directory record has an impossible size");
     }
     Ok((size, get_u32(block, at)))

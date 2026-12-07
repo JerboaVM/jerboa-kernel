@@ -69,7 +69,7 @@ fn main() {
     let more: usize = args.next().and_then(|n| n.parse().ok()).unwrap_or(mib);
     fs::create_dir_all(&root).unwrap();
     let path = root.join("ballast");
-    let block: Vec<u8> = (0..1 << 20).map(|i| (i * 31 >> 3) as u8).collect();
+    let block: Vec<u8> = (0..1 << 20).map(|i| ((i * 31) >> 3) as u8).collect();
     // What is free with nothing in the cache: later it holds what is
     // left of files that are gone, and that counts as used.
     let mut info = [0u64; 14];

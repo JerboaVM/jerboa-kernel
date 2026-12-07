@@ -407,7 +407,7 @@ pub fn connect(c: &Caller, fd: usize, addr: usize, len: usize) -> SysResult {
             Sock::Inet(s) => s,
             // The only peer is the kernel.
             Sock::Netlink(n) => {
-                n.port(c.process.pid as u32);
+                n.port(c.process.pid);
                 return Ok(0);
             }
             Sock::Unix(u) => {
@@ -436,7 +436,7 @@ pub fn getsockname(c: &Caller, fd: usize, addr: usize, len_ptr: usize) -> SysRes
         let s = match sock {
             Sock::Inet(s) => s,
             Sock::Netlink(n) => {
-                return write_nl(n.port(c.process.pid as u32), addr, len_ptr).map(|()| 0);
+                return write_nl(n.port(c.process.pid), addr, len_ptr).map(|()| 0);
             }
             Sock::Unix(u) => {
                 let local = u.local();
@@ -481,7 +481,7 @@ pub fn sendto(
     with_socket(c, fd, |file, sock| {
         let s = match sock {
             Sock::Inet(s) => s,
-            Sock::Netlink(n) => return n.send(&mut io, c.process.pid as u32),
+            Sock::Netlink(n) => return n.send(&mut io, c.process.pid),
             Sock::Unix(u) => {
                 let to = if addr != 0 {
                     Some(unix_name(c, &read_unix(addr, len)?, false)?)
@@ -557,7 +557,7 @@ fn send_one(c: &Caller, file: &OpenFile, s: Sock, msg: usize, flags: u32) -> Sys
     let mut io = UserIo::iovec(iov, iov_len)?;
     let s = match s {
         Sock::Inet(s) => s,
-        Sock::Netlink(n) => return n.send(&mut io, c.process.pid as u32),
+        Sock::Netlink(n) => return n.send(&mut io, c.process.pid),
         Sock::Unix(u) => {
             // Descriptors and credentials do not travel: saying so beats
             // a peer that waits for a descriptor that never comes.
@@ -702,7 +702,7 @@ fn nl_bind(c: &Caller, n: &NetlinkSock, addr: usize, len: usize) -> SysResult {
     }
     // Groups, to hear of changes, are taken and never heard from: the
     // machine's addresses do not change while it runs.
-    n.bind(uaccess::get_u32(&raw, 4), c.process.pid as u32)?;
+    n.bind(uaccess::get_u32(&raw, 4), c.process.pid)?;
     Ok(0)
 }
 
@@ -957,7 +957,7 @@ pub fn getsockopt(
                         if u.kind != Kind::Dgram {
                             u.remote()?;
                         }
-                        out[..4].copy_from_slice(&(c.process.pid as u32).to_le_bytes());
+                        out[..4].copy_from_slice(&c.process.pid.to_le_bytes());
                         len = 12;
                     }
                     (SOL_SOCKET, SO_RCVTIMEO | SO_SNDTIMEO) => {

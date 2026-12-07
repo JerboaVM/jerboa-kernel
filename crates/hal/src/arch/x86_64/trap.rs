@@ -189,6 +189,10 @@ impl TrapFrame {
         self.rip -= 2;
     }
 
+    #[allow(
+        clippy::wrong_self_convention,
+        reason = "whether the trap came from user mode"
+    )]
     fn from_user(&self) -> bool {
         self.cs & 3 != 0
     }

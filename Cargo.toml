@@ -14,6 +14,11 @@ unsafe_op_in_unsafe_fn = "deny"
 # Set by the fuzzer's build (`fuzz/`): checksums are then taken as good.
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 
+[workspace.lints.clippy]
+# `as_chunks` gives arrays where the code reads slices of a known length;
+# `chunks_exact` says the same thing without changing every caller's type.
+chunks_exact_to_as_chunks = "allow"
+
 # The kernel is always built optimised: an unoptimised kernel needs several
 # times the stack and hides the timing bugs worth finding. Debug info and
 # frame pointers stay on so gdb and the panic backtrace work on what ships.

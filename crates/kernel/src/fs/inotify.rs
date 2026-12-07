@@ -136,6 +136,12 @@ pub struct Inotify {
     inner: Arc<Instance>,
 }
 
+impl Default for Inotify {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Inotify {
     pub fn new() -> Inotify {
         Inotify {

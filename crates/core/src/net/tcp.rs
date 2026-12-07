@@ -18,6 +18,10 @@ use alloc::vec::Vec;
 use super::wire::{ACK, FIN, PSH, RST, SYN, Tcp, TcpOpts};
 
 /// Data received, in whatever form the caller holds it.
+#[allow(
+    clippy::len_without_is_empty,
+    reason = "the stack asks only for the length"
+)]
 pub trait Payload {
     fn len(&self) -> usize;
     /// Drops the first `n` bytes.
@@ -676,21 +680,21 @@ impl<P: Payload> Tcb<P> {
                     }
                 }
                 _ => {
-                    if let Some(block) = current.take() {
-                        if usize::from(opts.sacks) < opts.sack.len() {
-                            opts.sack[usize::from(opts.sacks)] = block;
-                            opts.sacks += 1;
-                        }
+                    if let Some(block) = current.take()
+                        && usize::from(opts.sacks) < opts.sack.len()
+                    {
+                        opts.sack[usize::from(opts.sacks)] = block;
+                        opts.sacks += 1;
                     }
                     current = Some((*seq, end));
                 }
             }
         }
-        if let Some(block) = current {
-            if usize::from(opts.sacks) < opts.sack.len() {
-                opts.sack[usize::from(opts.sacks)] = block;
-                opts.sacks += 1;
-            }
+        if let Some(block) = current
+            && usize::from(opts.sacks) < opts.sack.len()
+        {
+            opts.sack[usize::from(opts.sacks)] = block;
+            opts.sacks += 1;
         }
     }
 
@@ -1211,7 +1215,7 @@ impl<P: Payload> Tcb<P> {
         let n = usize::from(h.opts.sacks).min(h.opts.sack.len());
         let mut blocks = h.opts.sack;
         let blocks = &mut blocks[..n];
-        blocks.sort_unstable_by(|a, b| a.0.wrapping_sub(h.ack).cmp(&b.0.wrapping_sub(h.ack)));
+        blocks.sort_unstable_by_key(|a| a.0.wrapping_sub(h.ack));
         let mut at = if lt(self.rexmit_next, h.ack) {
             h.ack
         } else {
@@ -1283,11 +1287,11 @@ impl<P: Payload> Tcb<P> {
         }
 
         let acked = h.ack.wrapping_sub(self.snd_una) as usize;
-        if let Some((seq, at)) = self.rtt_sample {
-            if lt(seq, h.ack) {
-                self.rtt_sample = None;
-                self.measured(now.saturating_sub(at));
-            }
+        if let Some((seq, at)) = self.rtt_sample
+            && lt(seq, h.ack)
+        {
+            self.rtt_sample = None;
+            self.measured(now.saturating_sub(at));
         }
         self.snd_una = h.ack;
         if lt(self.snd_nxt, self.snd_una) {

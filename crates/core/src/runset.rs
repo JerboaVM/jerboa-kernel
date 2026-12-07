@@ -51,12 +51,12 @@ impl RunSet {
             return false;
         }
         // In order, which is the case worth being fast for.
-        if let Some(last) = self.runs.last_mut() {
-            if last.1 == n {
-                last.1 = n + 1;
-                self.len += 1;
-                return true;
-            }
+        if let Some(last) = self.runs.last_mut()
+            && last.1 == n
+        {
+            last.1 = n + 1;
+            self.len += 1;
+            return true;
         }
         let i = self.find(n);
         if self.runs.get(i).is_some_and(|&(start, _)| start <= n) {

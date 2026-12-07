@@ -270,7 +270,7 @@ pub fn virtio_layout(config: &Config) -> Result<VirtioLayout, LayoutError> {
     let (msix, msix_table, msix_entries) = msix.ok_or(LayoutError::NoMsix)?;
     let sound = |r: &Region, min: u32| {
         matches!(config.bar(r.bar as usize), Bar::Memory { .. })
-            && r.offset % 4 == 0
+            && r.offset.is_multiple_of(4)
             && r.len >= min
             && r.offset.checked_add(r.len).is_some()
     };
@@ -518,7 +518,9 @@ mod tests {
                 c.0[state as usize % CONFIG_SIZE] = (state >> 8) as u8;
             }
             let _ = virtio_layout(&c);
-            let _ = (0..8).map(|i| c.bar(i)).count();
+            for i in 0..8 {
+                let _ = c.bar(i);
+            }
             let _ = c.virtio_type();
         }
     }

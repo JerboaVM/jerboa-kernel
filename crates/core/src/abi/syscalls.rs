@@ -341,10 +341,10 @@ mod tests {
         for arch in [Arch::X86_64, Arch::Aarch64] {
             let mut seen = std::collections::BTreeMap::new();
             for info in TABLE {
-                if let Some(nr) = info.number(arch) {
-                    if let Some(other) = seen.insert(nr, info.name) {
-                        panic!("{arch:?}: {} and {other} share number {nr}", info.name);
-                    }
+                if let Some(nr) = info.number(arch)
+                    && let Some(other) = seen.insert(nr, info.name)
+                {
+                    panic!("{arch:?}: {} and {other} share number {nr}", info.name);
                 }
             }
         }

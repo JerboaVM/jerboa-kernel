@@ -20,7 +20,7 @@ const MAP_FIXED_NOREPLACE: usize = 0x10_0000;
 
 pub fn mmap(c: &Caller, a: [usize; 6]) -> SysResult {
     let (addr, len, prot, flags) = (a[0], a[1], a[2], a[3]);
-    if a[5] % PAGE_SIZE != 0 {
+    if !a[5].is_multiple_of(PAGE_SIZE) {
         return Err(Errno::EINVAL);
     }
     let file = if flags & MAP_ANONYMOUS == 0 {
@@ -339,7 +339,7 @@ fn map_share_file(c: &Caller, file: &crate::fs::OpenFile, a: [usize; 6]) -> SysR
 
 pub fn mprotect(c: &Caller, addr: usize, len: usize, prot: usize) -> SysResult {
     if len == 0 {
-        return if addr % PAGE_SIZE == 0 {
+        return if addr.is_multiple_of(PAGE_SIZE) {
             Ok(0)
         } else {
             Err(Errno::EINVAL)
@@ -369,7 +369,7 @@ pub fn mremap(c: &Caller, a: [usize; 6]) -> SysResult {
 pub fn madvise(c: &Caller, addr: usize, len: usize, advice: usize) -> SysResult {
     const MADV_DONTNEED: usize = 4;
     const MADV_FREE: usize = 8;
-    if addr % PAGE_SIZE != 0 {
+    if !addr.is_multiple_of(PAGE_SIZE) {
         return Err(Errno::EINVAL);
     }
     if len == 0 {
@@ -389,7 +389,7 @@ pub fn madvise(c: &Caller, addr: usize, len: usize, advice: usize) -> SysResult 
 }
 
 pub fn mincore(c: &Caller, addr: usize, len: usize, vec: usize) -> SysResult {
-    if addr % PAGE_SIZE != 0 {
+    if !addr.is_multiple_of(PAGE_SIZE) {
         return Err(Errno::EINVAL);
     }
     if len == 0 {

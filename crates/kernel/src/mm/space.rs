@@ -448,7 +448,7 @@ impl AddressSpace {
         }
         let len = align_up(len, PAGE_SIZE);
         let valid = |addr: usize| {
-            addr % PAGE_SIZE == 0
+            addr.is_multiple_of(PAGE_SIZE)
                 && addr >= MAP_MIN
                 && addr.checked_add(len).is_some_and(|end| end <= USER_END)
         };
@@ -554,7 +554,7 @@ impl AddressSpace {
         may_move: bool,
         fixed: Option<usize>,
     ) -> Result<usize, Errno> {
-        if old % PAGE_SIZE != 0 || new_len == 0 {
+        if !old.is_multiple_of(PAGE_SIZE) || new_len == 0 {
             return Err(Errno::EINVAL);
         }
         let (old_len, new_len) = (align_up(old_len, PAGE_SIZE), align_up(new_len, PAGE_SIZE));
@@ -1203,7 +1203,7 @@ impl AddressSpace {
 }
 
 fn check_range(addr: usize, len: usize) -> Result<usize, Errno> {
-    if addr % PAGE_SIZE != 0 || len == 0 {
+    if !addr.is_multiple_of(PAGE_SIZE) || len == 0 {
         return Err(Errno::EINVAL);
     }
     let end = addr

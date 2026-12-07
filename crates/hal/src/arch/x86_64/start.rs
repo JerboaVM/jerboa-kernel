@@ -234,7 +234,9 @@ fn scan_for_rsdp() -> u64 {
     let Some(area) = (unsafe { phys_bytes(0xe_0000, 0x2_0000) }) else {
         return 0;
     };
-    area.chunks_exact(16)
+    area.as_chunks::<16>()
+        .0
+        .iter()
         .position(|c| &c[..8] == b"RSD PTR ")
         .filter(|&i| {
             area[i * 16..].len() >= 20
@@ -289,7 +291,7 @@ fn find_pci(rsdp: u64) -> Option<boot::PciHost> {
     let mcfg = find_table(rsdp, b"MCFG")?;
     // After the header and eight reserved bytes: base, segment, first and
     // last bus. Only segment 0 from bus 0 is used.
-    mcfg.get(44..)?.chunks_exact(16).find_map(|e| {
+    mcfg.get(44..)?.as_chunks::<16>().0.iter().find_map(|e| {
         let (base, segment, first, last) = (le64(e, 0), le32(e, 8) & 0xffff, e[10], e[11]);
         (segment == 0 && first == 0 && base != 0).then(|| boot::PciHost {
             ecam: PhysAddr(base),
@@ -351,7 +353,7 @@ extern "C" fn jk_hal_start(start_info: u64) -> ! {
     // SAFETY: as above.
     let map =
         unsafe { phys_bytes(memmap, entries.min(128) * 24) }.expect("PVH memory map out of reach");
-    for e in map.chunks_exact(24) {
+    for e in map.as_chunks::<24>().0 {
         if le32(e, 16) == 1 {
             ram.add(le64(e, 0), le64(e, 0).saturating_add(le64(e, 8)));
         }

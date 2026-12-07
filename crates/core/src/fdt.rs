@@ -394,7 +394,7 @@ mod tests {
             self.u32(BEGIN_NODE);
             self.structure.extend_from_slice(name.as_bytes());
             self.structure.push(0);
-            while self.structure.len() % 4 != 0 {
+            while !self.structure.len().is_multiple_of(4) {
                 self.structure.push(0);
             }
             self
@@ -408,7 +408,7 @@ mod tests {
             self.strings.push(0);
             self.u32(PROP).u32(value.len() as u32).u32(off);
             self.structure.extend_from_slice(value);
-            while self.structure.len() % 4 != 0 {
+            while !self.structure.len().is_multiple_of(4) {
                 self.structure.push(0);
             }
             self

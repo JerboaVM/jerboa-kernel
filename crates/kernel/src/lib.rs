@@ -384,10 +384,9 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     let me = cpu::id();
     if let Err(owner) =
         PANIC_CPU.compare_exchange(usize::MAX, me, Ordering::AcqRel, Ordering::Acquire)
+        && owner != me
     {
-        if owner != me {
-            power::halt();
-        }
+        power::halt();
     }
     let nth = PANICS.fetch_add(1, Ordering::AcqRel);
     let print = jk_hal::console::print_unlocked;

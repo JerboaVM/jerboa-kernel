@@ -279,6 +279,10 @@ fn word(offset: u64) -> u64 {
 }
 
 fn fill(buf: &mut [u8], offset: u64) {
+    #[allow(
+        clippy::chunks_exact_to_as_chunks,
+        reason = "as in the kernel's workspace"
+    )]
     for (i, chunk) in buf.chunks_exact_mut(8).enumerate() {
         chunk.copy_from_slice(&word(offset + 8 * i as u64).to_le_bytes());
     }
@@ -433,7 +437,10 @@ fn contended(root: &Path) -> (PathBuf, u64, u64) {
     for thread in threads {
         thread.join().unwrap();
     }
-    check("a file changed while it is synced reads as it was written", good);
+    check(
+        "a file changed while it is synced reads as it was written",
+        good,
+    );
     check(
         "and was synced many times meanwhile",
         syncs.load(Ordering::Relaxed) > 20,

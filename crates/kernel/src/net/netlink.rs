@@ -49,6 +49,12 @@ pub struct Read {
     pub len: usize,
 }
 
+impl Default for NetlinkSock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl NetlinkSock {
     pub fn new() -> NetlinkSock {
         NetlinkSock {
@@ -173,7 +179,7 @@ impl File for NetlinkSock {
         let pid = crate::sched::current()
             .process
             .as_ref()
-            .map_or(0, |p| p.pid as u32);
+            .map_or(0, |p| p.pid);
         self.send(io, pid)
     }
 

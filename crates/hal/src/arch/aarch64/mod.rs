@@ -559,7 +559,7 @@ pub fn backtrace(mut f: impl FnMut(usize)) {
     unsafe { asm!("mov {}, x29", out(reg) fp, options(nomem, nostack, preserves_flags)) };
     for _ in 0..64 {
         // Frame records are only followed inside kernel memory and upwards.
-        if fp < KERNEL_BASE.min(crate::addr::KSTACK_BASE) || fp % 16 != 0 {
+        if fp < KERNEL_BASE.min(crate::addr::KSTACK_BASE) || !fp.is_multiple_of(16) {
             break;
         }
         // SAFETY: `fp` is an aligned kernel address holding {previous fp, lr}

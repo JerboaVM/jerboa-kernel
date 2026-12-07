@@ -104,7 +104,6 @@ impl Session {
                 .map(|dns| vec![dns.to_string()])
                 .unwrap_or_default(),
             mounts,
-            ..Config::default()
         })
         .encode();
         let answers = host.answers;

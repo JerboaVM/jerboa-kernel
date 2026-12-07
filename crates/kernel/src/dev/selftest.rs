@@ -117,10 +117,10 @@ fn run(disk: &Arc<Disk>) -> Result<(), String> {
                             .push(format!("thread {t}, round {round}: {e}"));
                         break;
                     }
-                    if round % 50 == 49 {
-                        if let Err(e) = disk.flush() {
-                            failures.lock().push(format!("thread {t}: flush: {e:?}"));
-                        }
+                    if round % 50 == 49
+                        && let Err(e) = disk.flush()
+                    {
+                        failures.lock().push(format!("thread {t}: flush: {e:?}"));
                     }
                 }
                 left.fetch_sub(1, Ordering::AcqRel);

@@ -107,10 +107,10 @@ impl Fs {
             return Err(FsError::NotFound);
         }
         let index = (ino / INODES_PER_BLOCK) as usize;
-        if let Some(&physical) = self.inode_map.get(index) {
-            if physical != 0 {
-                return Ok(physical);
-            }
+        if let Some(&physical) = self.inode_map.get(index)
+            && physical != 0
+        {
+            return Ok(physical);
         }
         let root = self.inode_file_root()?;
         let physical = match self.tree_lookup(&root, INODE_FILE, ino / INODES_PER_BLOCK)? {
@@ -357,7 +357,9 @@ impl Fs {
     }
 
     fn dir_blocks(inode: &Inode) -> Result<u32, FsError> {
-        if inode.size % BLOCK as u64 != 0 || inode.size / BLOCK as u64 > u64::from(u32::MAX) {
+        if !inode.size.is_multiple_of(BLOCK as u64)
+            || inode.size / BLOCK as u64 > u64::from(u32::MAX)
+        {
             return Err(FsError::Corrupt("a directory's size is not whole blocks"));
         }
         Ok((inode.size / BLOCK as u64) as u32)
@@ -613,6 +615,10 @@ impl Fs {
 
     /// Creates a file, a directory, a FIFO, a socket or a device node.
     /// `mode` carries the type and the permissions.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the arguments of mknod, as the system call gives them"
+    )]
     pub fn create(
         &mut self,
         dir: u32,
@@ -1189,8 +1195,7 @@ impl Fs {
             }
             let held = fs.held;
             fs.held = others;
-            let mut mapped = 0;
-            for run in runs.iter().filter(|run| run.new) {
+            for (mapped, run) in runs.iter().filter(|run| run.new).enumerate() {
                 if let Err(e) = fs.map_inode(ino, &mut inode, run.block, run.physical, run.len) {
                     if mapped > 0 {
                         // Half made in memory: nothing more is written.
@@ -1199,7 +1204,6 @@ impl Fs {
                     fs.held = held;
                     return Err(e);
                 }
-                mapped += 1;
             }
             let tail = fs.tail_of(ino, &inode, runs, size, last)?;
             // Whatever the transaction carried of this file is out of
@@ -1236,7 +1240,7 @@ impl Fs {
         };
         let block = BLOCK as u64;
         if size <= inode.size
-            || inode.size % block == 0
+            || inode.size.is_multiple_of(block)
             || inode.size / block != (size - 1) / block
             || self.txn_data
             || self.cut.contains(&ino)
@@ -1433,7 +1437,7 @@ impl Fs {
                     inode.body = root.encode_root();
                     inode.blocks = inode.blocks.saturating_sub(freed);
                 }
-                if size % BLOCK as u64 != 0 {
+                if !size.is_multiple_of(BLOCK as u64) {
                     fs.cut.insert(ino);
                 }
             } else if size > inode.size {
@@ -1547,13 +1551,13 @@ impl Fs {
                         if within == 0 && rest >= BLOCK {
                             let blocks = (rest / BLOCK).min(run as usize).min(256);
                             write_blocks(&*self.dev, physical, &data[done..done + blocks * BLOCK])?;
-                            return Ok(blocks * BLOCK);
+                            Ok(blocks * BLOCK)
                         } else {
                             let n = rest.min(BLOCK - within);
                             read_block(&*self.dev, physical, &mut scratch)?;
                             scratch[within..within + n].copy_from_slice(&data[done..done + n]);
                             write_blocks(&*self.dev, physical, &scratch)?;
-                            return Ok(n);
+                            Ok(n)
                         }
                     }
                     Mapping::Hole { until } => {
@@ -1573,7 +1577,7 @@ impl Fs {
                             self.unreserve(physical, got);
                             return Err(e);
                         }
-                        return Ok(n);
+                        Ok(n)
                     }
                 }
             })();

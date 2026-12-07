@@ -287,11 +287,11 @@ fn transfer(disk: &Disk, write: bool, pages: &[(u64, PhysAddr)]) -> Result<(), I
         }
         // A request waited for gives its slot back: without that the
         // device's queue would fill with finished requests.
-        if tickets.len() == DEPTH {
-            if let Some(Err(e)) = tickets.pop_front().map(|t| disk.finish(t)) {
-                failed = Some(e);
-                break;
-            }
+        if tickets.len() == DEPTH
+            && let Some(Err(e)) = tickets.pop_front().map(|t| disk.finish(t))
+        {
+            failed = Some(e);
+            break;
         }
         loop {
             match disk.begin(write, start * SECTORS, &pieces[..count]) {
@@ -714,7 +714,7 @@ impl Cache {
             size,
             time_only,
             inside: !time_only
-                && self.on_disk % PAGE != 0
+                && !self.on_disk.is_multiple_of(PAGE)
                 && size > self.on_disk
                 && self.on_disk / PAGE == (size - 1) / PAGE,
             mtime: shared.mtime_hint().unwrap_or_else(time::realtime_ns),
@@ -1218,7 +1218,7 @@ pub fn write(
         let last = ((end - 1) / PAGE) as u32;
         let old = cache.size;
         let prepared = (|| {
-            if pos > old && old % PAGE != 0 && ((old / PAGE) as u32) < first {
+            if pos > old && !old.is_multiple_of(PAGE) && ((old / PAGE) as u32) < first {
                 cache.settle_end(vol, shared, (old / PAGE) as u32)?;
             }
             cache.prepare(vol, shared, first, last, pos, end)
@@ -1361,10 +1361,10 @@ pub fn truncate(vol: &Volume, shared: &Shared, size: u64) -> Result<(), Errno> {
         cache.drop_from(vol, size.div_ceil(PAGE) as u32);
         // What stays of the last page is followed by zeros.
         let used = (size % PAGE) as usize;
-        if used != 0 {
-            if let Some(page) = cache.pages.get(&((size / PAGE) as u32)) {
-                jk_hal::frame::zero_range(page.frame.addr(), used, PAGE_SIZE - used);
-            }
+        if used != 0
+            && let Some(page) = cache.pages.get(&((size / PAGE) as u32))
+        {
+            jk_hal::frame::zero_range(page.frame.addr(), used, PAGE_SIZE - used);
         }
         cache.set_size(shared, size);
         if size < cache.on_disk {
@@ -1375,7 +1375,7 @@ pub fn truncate(vol: &Volume, shared: &Shared, size: u64) -> Result<(), Errno> {
             cache.on_disk = size;
         }
     } else if size > old {
-        if old % PAGE != 0 {
+        if !old.is_multiple_of(PAGE) {
             cache.settle_end(vol, shared, (old / PAGE) as u32)?;
         }
         cache.set_size(shared, size);
@@ -1613,15 +1613,14 @@ pub fn reclaim() -> bool {
 /// cached of.
 fn tidy(vol: &Volume) {
     for shared in vol.files() {
-        if let Some(cache) = shared.cache.try_lock() {
-            if cache.pages.is_empty()
-                && cache.dirty.is_empty()
-                && !shared.writing.load(Ordering::Acquire)
-                && !cache.meta
-                && cache.error.is_none()
-            {
-                vol.forget(&shared, false);
-            }
+        if let Some(cache) = shared.cache.try_lock()
+            && cache.pages.is_empty()
+            && cache.dirty.is_empty()
+            && !shared.writing.load(Ordering::Acquire)
+            && !cache.meta
+            && cache.error.is_none()
+        {
+            vol.forget(&shared, false);
         }
     }
 }
@@ -1676,17 +1675,17 @@ fn flusher() {
                 continue;
             }
             let mut fs = vol.fs.lock();
-            if fs.dirty() {
-                if let Err(e) = fs.commit_at(time::realtime_ns()) {
-                    report!(
-                        crate::log::ERR,
-                        "file system: commit failed: {e:?}; nothing more is written"
-                    );
-                    drop(fs);
-                    FLUSHER.store(false, Ordering::Release);
-                    ROOM.wake_all();
-                    return;
-                }
+            if fs.dirty()
+                && let Err(e) = fs.commit_at(time::realtime_ns())
+            {
+                report!(
+                    crate::log::ERR,
+                    "file system: commit failed: {e:?}; nothing more is written"
+                );
+                drop(fs);
+                FLUSHER.store(false, Ordering::Release);
+                ROOM.wake_all();
+                return;
             }
         }
     }

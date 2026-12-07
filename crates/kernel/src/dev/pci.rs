@@ -182,7 +182,8 @@ impl Bus {
             let high = r.wide
                 && inside(r.addr, r.size, self.high)
                 && !jk_hal::boot::is_ram(r.addr, r.addr + r.size);
-            let fits = (inside(r.addr, r.size, self.window) || high) && r.addr % r.size == 0;
+            let fits =
+                (inside(r.addr, r.size, self.window) || high) && r.addr.is_multiple_of(r.size);
             let clear = ranges[..i]
                 .iter()
                 .all(|o| !o.placed || o.addr + o.size <= r.addr || r.addr + r.size <= o.addr);
@@ -263,7 +264,7 @@ impl Registers {
 
     /// Whether a register of `size` bytes at `off` exists.
     pub fn has(&self, off: usize, size: usize) -> bool {
-        off % size == 0 && off.checked_add(size).is_some_and(|end| end <= self.len)
+        off.is_multiple_of(size) && off.checked_add(size).is_some_and(|end| end <= self.len)
     }
 
     pub fn read8(&self, off: usize) -> u8 {

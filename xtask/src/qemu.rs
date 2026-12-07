@@ -843,11 +843,11 @@ pub fn run_command(o: &Options) -> Result<u8, String> {
     let mut symbols: Option<Result<Symbols, String>> = None;
     let timeout = (o.timeout_secs > 0).then(|| Duration::from_secs(o.timeout_secs));
     let outcome = vm.boot(timeout, |line| {
-        if line.trim_start().starts_with("at 0x") {
-            if let Ok(s) = symbols.get_or_insert_with(|| Symbols::load(&kernel)) {
-                println!("{}", s.annotate(line));
-                return;
-            }
+        if line.trim_start().starts_with("at 0x")
+            && let Ok(s) = symbols.get_or_insert_with(|| Symbols::load(&kernel))
+        {
+            println!("{}", s.annotate(line));
+            return;
         }
         println!("{line}");
     })?;

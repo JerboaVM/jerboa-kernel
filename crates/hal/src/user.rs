@@ -30,7 +30,7 @@ pub fn copy_in(dst: &mut [u8], src: usize) -> Result<(), BadAddress> {
 
 fn check_word(addr: usize) -> Result<(), BadAddress> {
     // An unaligned word could straddle two pages and would not be atomic.
-    if addr % 4 != 0 {
+    if !addr.is_multiple_of(4) {
         return Err(BadAddress);
     }
     check(addr, 4)
@@ -75,7 +75,7 @@ pub fn copy_out(dst: usize, src: &[u8]) -> Result<(), BadAddress> {
 
 fn check_frame(pa: PhysAddr, off: usize, len: usize) {
     assert!(
-        pa.0 as usize % PAGE_SIZE == 0 && off <= PAGE_SIZE && len <= PAGE_SIZE - off,
+        (pa.0 as usize).is_multiple_of(PAGE_SIZE) && off <= PAGE_SIZE && len <= PAGE_SIZE - off,
         "frame access out of bounds"
     );
 }

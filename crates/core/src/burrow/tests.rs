@@ -480,7 +480,7 @@ impl Workload {
         // whole: what follows the old end in it must be zeros on disk
         // before the file grows over it.
         let end_block = (old / BLOCK) as u32;
-        if old % BLOCK != 0 && end_block < first && !pending.at.contains_key(&end_block) {
+        if !old.is_multiple_of(BLOCK) && end_block < first && !pending.at.contains_key(&end_block) {
             match self.fs.place(ino, end_block, 1, None) {
                 Ok(runs) if runs[0].new => self.fs.unplace(&runs),
                 Ok(runs) => placed.extend(runs),
@@ -1345,7 +1345,7 @@ fn removed_files_left_open_are_freed_by_the_next_mount() {
             last: true
         }
     );
-    assert_eq!(fs.unlink(ROOT_INODE, b"tmp", true, 3).unwrap().last, true);
+    assert!(fs.unlink(ROOT_INODE, b"tmp", true, 3).unwrap().last);
     // Still readable through the inode, as an open file would be.
     let mut back = [0u8; 10];
     assert_eq!(fs.read(file, 0, &mut back).unwrap(), 10);

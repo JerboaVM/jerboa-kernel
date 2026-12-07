@@ -39,6 +39,7 @@ struct Net {
     dup: u64,
     reorder: u64,
     /// Called for each packet about to travel; `false` loses it.
+    #[allow(clippy::type_complexity, reason = "one closure, used once")]
     filter: Option<Box<dyn FnMut(bool, &Tcp, &[u8]) -> bool>>,
     packets: usize,
 }
@@ -139,10 +140,10 @@ impl Net {
         } else {
             self.b.sent += 1;
         }
-        if let Some(f) = &mut self.filter {
-            if !f(from_a, &h, &data) {
-                return;
-            }
+        if let Some(f) = &mut self.filter
+            && !f(from_a, &h, &data)
+        {
+            return;
         }
         if self.rand(1000) < self.loss {
             return;
@@ -376,7 +377,7 @@ fn one_lost_segment_is_sent_again_without_waiting_for_the_timer() {
     let mut dropped = false;
     n.filter = Some(Box::new(move |from_a, h, d| {
         // The fifth segment of data, the first time it goes.
-        if from_a && !dropped && d.len() > 0 && h.seq == 1001 + 4 * u32::from(MSS) {
+        if from_a && !dropped && !d.is_empty() && h.seq == 1001 + 4 * u32::from(MSS) {
             dropped = true;
             return false;
         }

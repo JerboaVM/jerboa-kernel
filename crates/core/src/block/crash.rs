@@ -54,7 +54,7 @@ impl MemDisk {
     /// A disk with the given contents, whose length must be whole sectors.
     pub fn from_bytes(data: Vec<u8>) -> Self {
         assert!(
-            data.len() % SECTOR == 0,
+            data.len().is_multiple_of(SECTOR),
             "a disk is a whole number of sectors"
         );
         Self {
@@ -182,7 +182,7 @@ impl Recorder {
     /// A recorder over a disk with the given contents, taken as durable.
     pub fn from_bytes(base: Vec<u8>) -> Self {
         assert!(
-            base.len() % SECTOR == 0,
+            base.len().is_multiple_of(SECTOR),
             "a disk is a whole number of sectors"
         );
         Self {

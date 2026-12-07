@@ -635,8 +635,7 @@ pub fn idle_loop() -> ! {
 
 /// Prints every thread and what each CPU is doing.
 pub fn dump() {
-    for c in 0..cpu::online() {
-        let cpu = &CPUS[c];
+    for (c, cpu) in CPUS.iter().enumerate().take(cpu::online()) {
         let current = cpu
             .current
             .try_lock()

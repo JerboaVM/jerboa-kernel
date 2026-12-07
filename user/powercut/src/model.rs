@@ -14,7 +14,7 @@ pub const LEDGER: &str = "ledger";
 pub const NOISE: &str = "noise";
 pub const LEDGER_MAGIC: [u8; 8] = *b"JKLEDGER";
 pub const LEDGER_LEN: usize = 4096;
-pub const NOISE_SEED: u64 = 0x6e6f_6973_65;
+pub const NOISE_SEED: u64 = 0x6e_6f69_7365;
 
 fn mix(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);

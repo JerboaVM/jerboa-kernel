@@ -817,7 +817,7 @@ pub fn backtrace(mut f: impl FnMut(usize)) {
     unsafe { asm!("mov {}, rbp", out(reg) fp, options(nomem, nostack, preserves_flags)) };
     for _ in 0..64 {
         // Frame records are only followed inside kernel memory and upwards.
-        if fp < KSTACK_BASE || fp % 8 != 0 {
+        if fp < KSTACK_BASE || !fp.is_multiple_of(8) {
             break;
         }
         // SAFETY: `fp` is an aligned kernel address holding {previous rbp,

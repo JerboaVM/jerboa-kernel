@@ -72,7 +72,7 @@ pub trait BlockDevice: Send + Sync {
 /// Checks that a request of `len` bytes at `sector` fits a device of
 /// `sectors` sectors and returns its length in sectors.
 pub fn check_range(sectors: u64, sector: u64, len: usize) -> Result<u64, IoError> {
-    if len % SECTOR != 0 {
+    if !len.is_multiple_of(SECTOR) {
         return Err(IoError::OutOfRange);
     }
     let count = (len / SECTOR) as u64;

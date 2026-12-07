@@ -933,12 +933,12 @@ impl TcpSock {
         if state == State::Closed || (peer_closed && !tcb.can_send()) {
             events |= POLLHUP;
         }
-        if inner.broken || state == State::Closed {
+        // A broken or closed socket is writable: the write says why it fails.
+        if inner.broken
+            || state == State::Closed
+            || (tcb.can_send() && has_room(inner.opts.snd_buf, inner.snd.len()))
+        {
             events |= POLLOUT | POLLWRNORM;
-        } else if tcb.can_send() {
-            if has_room(inner.opts.snd_buf, inner.snd.len()) {
-                events |= POLLOUT | POLLWRNORM;
-            }
         }
         events
     }

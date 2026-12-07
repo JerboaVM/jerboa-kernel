@@ -250,7 +250,8 @@ fn map_image(space: &AddressSpace, image: &Image, anywhere: bool) -> Result<Mapp
             // A program linked so that its file and its memory do not
             // line up page by page cannot be mapped: it is read whole.
             Image::File { node, .. }
-                if s.offset >= lead as u64 && (s.offset - lead as u64) % PAGE_SIZE as u64 == 0 =>
+                if s.offset >= lead as u64
+                    && (s.offset - lead as u64).is_multiple_of(PAGE_SIZE as u64) =>
             {
                 let backing = Backing::File {
                     node: node.clone(),

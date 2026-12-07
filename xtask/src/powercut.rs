@@ -292,12 +292,12 @@ fn compare(fs: &mut Fs, seed: u64, done: u64, flying: bool, orderly: bool) -> Re
         }
     }
     // A rename is one name or the other.
-    if let Some(Step::Rename { from, to }) = &step {
-        if ino_of(from).is_some() == ino_of(to).is_some() {
-            return Err(format!(
-                "/work/{from} and /work/{to} are both there or both missing {after_what}"
-            ));
-        }
+    if let Some(Step::Rename { from, to }) = &step
+        && ino_of(from).is_some() == ino_of(to).is_some()
+    {
+        return Err(format!(
+            "/work/{from} and /work/{to} are both there or both missing {after_what}"
+        ));
     }
     Ok(())
 }

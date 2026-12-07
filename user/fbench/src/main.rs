@@ -40,7 +40,11 @@ fn data(len: usize, seed: u64) -> Vec<u8> {
 
 fn rate(name: &str, bytes: usize, start: Instant) {
     let secs = start.elapsed().as_secs_f64();
-    println!("{name}: {:.1} MiB/s ({:.3} s)", bytes as f64 / MIB as f64 / secs, secs);
+    println!(
+        "{name}: {:.1} MiB/s ({:.3} s)",
+        bytes as f64 / MIB as f64 / secs,
+        secs
+    );
 }
 
 fn each(name: &str, ops: usize, start: Instant) {
@@ -80,7 +84,11 @@ fn main() {
         f.write_all(&chunk).unwrap();
     }
     f.sync_all().unwrap();
-    rate("sequential write, 1 MiB calls, fsync at the end", big_mib * MIB, start);
+    rate(
+        "sequential write, 1 MiB calls, fsync at the end",
+        big_mib * MIB,
+        start,
+    );
     // With a third argument, that is all: one workload alone, for whoever
     // counts what the VMM did during it.
     if std::env::args().nth(3).is_some() {
@@ -98,7 +106,11 @@ fn main() {
         s.write_all(&page).unwrap();
     }
     s.sync_all().unwrap();
-    rate("sequential write, 4 KiB calls, fsync at the end", small_mib * MIB, start);
+    rate(
+        "sequential write, 4 KiB calls, fsync at the end",
+        small_mib * MIB,
+        start,
+    );
 
     // The large file back: more than memory may hold of it.
     let mut buf = vec![0u8; MIB];
@@ -108,7 +120,11 @@ fn main() {
         f.read_exact_at(&mut buf, (i * MIB) as u64).unwrap();
         sum = sum.wrapping_add(u64::from(buf[i % MIB]));
     }
-    rate("sequential read of the large file, 1 MiB calls", big_mib * MIB, start);
+    rate(
+        "sequential read of the large file, 1 MiB calls",
+        big_mib * MIB,
+        start,
+    );
     std::hint::black_box(sum);
 
     // A file that is in memory: read once to bring it, then timed over

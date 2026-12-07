@@ -288,10 +288,10 @@ impl Disk {
     /// Hands a request to the device if the queue has room for it now:
     /// `None` if it has not.
     fn offer(&self, kind: u32, sector: u64, payload: Payload) -> Result<Option<Ticket>, IoError> {
-        if let Payload::Pieces(pieces) = payload {
-            if pieces.is_empty() || pieces.len() > self.pieces {
-                return Err(IoError::OutOfRange);
-            }
+        if let Payload::Pieces(pieces) = payload
+            && (pieces.is_empty() || pieces.len() > self.pieces)
+        {
+            return Err(IoError::OutOfRange);
         }
         let wanted = Self::entries(payload);
         {
@@ -437,7 +437,7 @@ impl Disk {
     ) -> Result<Option<Ticket>, IoError> {
         let mut len = 0usize;
         for &(_, piece) in pieces {
-            if piece as usize % SECTOR != 0 {
+            if !(piece as usize).is_multiple_of(SECTOR) {
                 return Err(IoError::OutOfRange);
             }
             len += piece as usize;

@@ -398,16 +398,16 @@ impl Locked<'_> {
                 continue;
             }
             if name == b".." {
-                if dir == ROOT {
-                    if let Some((vol, covered)) = self.vol.on.get() {
-                        // Out of this volume: `..` of the directory it
-                        // is mounted on.
-                        pending.push_front(name);
-                        return Ok(Walked::Cross {
-                            to: Tree::Disk(vol.clone(), *covered),
-                            rest: rest_of(&pending, must_be_dir),
-                        });
-                    }
+                if dir == ROOT
+                    && let Some((vol, covered)) = self.vol.on.get()
+                {
+                    // Out of this volume: `..` of the directory it
+                    // is mounted on.
+                    pending.push_front(name);
+                    return Ok(Walked::Cross {
+                        to: Tree::Disk(vol.clone(), *covered),
+                        rest: rest_of(&pending, must_be_dir),
+                    });
                 }
                 dir = self.fs.parent(dir).map_err(errno)?;
                 let parent = self.fs.parent(dir).map_err(errno)?;
@@ -468,15 +468,15 @@ impl Locked<'_> {
             if !last && kind != S_IFDIR {
                 return Err(Errno::ENOTDIR);
             }
-            if kind == S_IFDIR {
-                if let Some(to) = mounted_on(self.vol.dev, ino) {
-                    // Something is mounted on this directory: what the
-                    // name leads to is the root of that.
-                    return Ok(Walked::Cross {
-                        to,
-                        rest: rest_of(&pending, must_be_dir),
-                    });
-                }
+            if kind == S_IFDIR
+                && let Some(to) = mounted_on(self.vol.dev, ino)
+            {
+                // Something is mounted on this directory: what the
+                // name leads to is the root of that.
+                return Ok(Walked::Cross {
+                    to,
+                    rest: rest_of(&pending, must_be_dir),
+                });
             }
             found = Found {
                 parent: dir,
@@ -514,10 +514,10 @@ impl Locked<'_> {
             .map_err(errno)?;
         // A time the application chose replaces the time of a write
         // that is still in the cache.
-        if let (Some(mtime), Some(entry)) = (attr.mtime, self.vol.nodes.lock().get(&ino)) {
-            if entry.shared.mtime_hint().is_some() {
-                entry.shared.set_mtime(mtime);
-            }
+        if let (Some(mtime), Some(entry)) = (attr.mtime, self.vol.nodes.lock().get(&ino))
+            && entry.shared.mtime_hint().is_some()
+        {
+            entry.shared.set_mtime(mtime);
         }
         Ok(())
     }

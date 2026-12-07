@@ -83,7 +83,7 @@ impl Object {
             let gone = pages.split_off(&keep);
             // What is left of the last page past the new end reads as
             // zeroes if the object grows again.
-            if size % PAGE_SIZE as u64 != 0
+            if !size.is_multiple_of(PAGE_SIZE as u64)
                 && let Some(last) = pages.get(&(keep - 1))
             {
                 let from = (size % PAGE_SIZE as u64) as usize;
