@@ -121,7 +121,7 @@ func main() {
 	ticker.Stop()
 	close(stop)
 	took := time.Since(started)
-	check("timers fire while every CPU is busy", took >= 40*time.Millisecond && took < 5*time.Second && spins.Load() > 0)
+	check(fmt.Sprintf("timers fire while every CPU is busy (%v)", took), took >= 40*time.Millisecond && took < 5*time.Second && spins.Load() > 0)
 
 	// Garbage collection with all of that going on.
 	var before runtime.MemStats
@@ -145,7 +145,7 @@ func main() {
 	started = time.Now()
 	time.Sleep(25 * time.Millisecond)
 	took = time.Since(started)
-	check("sleep lasts as long as asked", took >= 25*time.Millisecond && took < time.Second)
+	check(fmt.Sprintf("sleep lasts as long as asked (%v)", took), took >= 25*time.Millisecond && took < time.Second)
 
 	// Pipes through the network poller.
 	r, w, err := os.Pipe()

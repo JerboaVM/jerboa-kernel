@@ -269,7 +269,7 @@ pub fn dynamic_libraries(arch: Arch) -> Result<Vec<(String, PathBuf)>, String> {
     let triple = format!("{}-linux-gnu", arch.name());
     let sysroot = match printed.as_str() {
         "" | "/" if arch == Arch::host() && cfg!(target_os = "linux") => PathBuf::from("/"),
-        "" => PathBuf::from("/usr").join(&triple),
+        "" | "/" => PathBuf::from("/usr").join(&triple),
         p => PathBuf::from(p),
     };
     let loader = match arch {
