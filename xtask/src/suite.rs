@@ -2525,8 +2525,13 @@ pub fn run(o: &Options) -> Result<u8, String> {
     let (mut passed, mut failed, mut skipped) = (0u32, 0u32, 0u32);
     for &arch in &o.archs {
         let kernel = build_kernel(arch, o.release)?;
-        // Emulated x86_64 on an ARM64 host is an order of magnitude slower.
-        let timeout = Duration::from_secs(if arch == Arch::host() { 30 } else { 120 });
+        // An emulated guest is an order of magnitude slower: the other
+        // architecture, or this one on a host without KVM (a CI runner).
+        let timeout = Duration::from_secs(if crate::qemu::accelerated(arch) {
+            30
+        } else {
+            120
+        });
         for t in TESTS.iter().filter(|t| {
             o.filter
                 .as_ref()

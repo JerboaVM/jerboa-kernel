@@ -222,7 +222,7 @@ pub struct Outcome {
 }
 
 /// Whether the host can run `arch` guests with hardware virtualization.
-fn accelerated(arch: Arch) -> bool {
+pub fn accelerated(arch: Arch) -> bool {
     arch == Arch::host() && (cfg!(target_os = "macos") || Path::new("/dev/kvm").exists())
 }
 

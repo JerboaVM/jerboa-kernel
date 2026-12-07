@@ -514,7 +514,8 @@ cargo xtask <command> [options]
   --timeout SECONDS           run: stop the VM after this long
   --filter TEXT               test: only the tests whose name contains TEXT
   --strict                    test: a test this machine cannot run (missing
-                              compiler, library or VMM) fails, not skipped";
+                              compiler, library or VMM) fails, not skipped;
+                              build: a program that cannot be built fails";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -528,10 +529,14 @@ fn main() -> ExitCode {
                 build_kernel(arch, o.release)?;
                 for (name, _) in PROGRAMS {
                     if build_program(arch, name)?.is_none() {
-                        eprintln!(
+                        let why = format!(
                             "{name} ({}): not built, its compiler is not installed",
                             arch.name()
                         );
+                        if o.strict {
+                            return Err(why);
+                        }
+                        eprintln!("{why}");
                     }
                 }
             }
