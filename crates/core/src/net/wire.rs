@@ -383,7 +383,11 @@ impl TcpOpts {
                 (3, 1) => opts.wscale = Some(body[0]),
                 (4, 0) => opts.sack_permitted = true,
                 (5, n) if n % 8 == 0 => {
-                    for block in body.chunks_exact(8).take(3) {
+                    // A segment carries one SACK option, but nothing stops
+                    // a peer from sending more: the blocks that do not fit
+                    // are dropped, as the ones past the third always were.
+                    let room = opts.sack.len() - usize::from(opts.sacks);
+                    for block in body.chunks_exact(8).take(room) {
                         opts.sack[usize::from(opts.sacks)] = (be32(block, 0), be32(block, 4));
                         opts.sacks += 1;
                     }
@@ -544,6 +548,24 @@ mod tests {
         let (back, payload) = Tcp::parse(&b).unwrap();
         assert_eq!(back, t);
         assert_eq!(payload.len(), 3);
+    }
+
+    #[test]
+    fn tcp_options_with_more_sack_blocks_than_fit() {
+        // Two SACK options of two blocks each: four blocks for three
+        // places. The fuzzer found that this indexed past the array.
+        let mut b = vec![0u8; TCP_LEN + 40];
+        b[12] = 15 << 4;
+        for (at, first) in [(TCP_LEN, 1u8), (TCP_LEN + 20, 5)] {
+            b[at..at + 2].copy_from_slice(&[1, 1]);
+            b[at + 2..at + 4].copy_from_slice(&[5, 18]);
+            for i in 0..4u8 {
+                b[at + 7 + 4 * usize::from(i)] = first + i;
+            }
+        }
+        let (t, _) = Tcp::parse(&b).unwrap();
+        assert_eq!(t.opts.sacks, 3);
+        assert_eq!(t.opts.sack, [(1, 2), (3, 4), (5, 6)]);
     }
 
     #[test]
