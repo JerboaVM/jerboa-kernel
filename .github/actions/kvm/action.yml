@@ -1,0 +1,15 @@
+name: kvm
+description: Lets every user of the runner open /dev/kvm, and says whether there is one.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        if [ -e /dev/kvm ]; then
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+        else
+          echo "::notice::no /dev/kvm on this runner: guests are emulated"
+        fi

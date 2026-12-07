@@ -1,0 +1,191 @@
+# Every push and pull request: style, host tests on three systems, the
+# kernel and its programs built for both architectures, and the whole
+# suite on real KVM (QEMU and Firecracker), the suite on emulated ARM64,
+# power cuts, fuzzing and an application that ships.
+#
+# The tests that need a VMM run in the Debian image of
+# scripts/ci/container.sh, with the runner's /dev/kvm. --strict makes a
+# test the runner cannot run (a missing compiler, library or VMM) fail
+# instead of being skipped.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  style:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Commits
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -z "$BASE" ] || [ "$BASE" = 0000000000000000000000000000000000000000 ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            BASE=$(git rev-parse HEAD~1)
+          fi
+          scripts/ci/check-commits.sh "$BASE" HEAD
+      - name: Dependencies and lock files
+        run: scripts/ci/check-deps.sh
+      - name: Format
+        run: |
+          cargo fmt --all --check
+          (cd user && cargo fmt --all --check)
+          cargo fmt --manifest-path fuzz/Cargo.toml --check
+      - name: Clippy, host crates
+        run: cargo clippy --locked -p jk-core -p burrow -p xtask --all-targets -- -D warnings
+      - name: Clippy, kernel x86_64
+        run: cargo clippy --locked -p jk-core -p jk-hal -p jk-kernel -p jk-image --target x86_64-unknown-none -- -D warnings
+      - name: Clippy, kernel aarch64
+        run: cargo clippy --locked -p jk-core -p jk-hal -p jk-kernel -p jk-image --target aarch64-unknown-none-softfloat -- -D warnings
+      - name: Clippy, test programs
+        working-directory: user
+        run: |
+          cargo clippy --locked --target x86_64-unknown-linux-musl -- -D warnings
+          cargo clippy --locked --target aarch64-unknown-linux-musl -- -D warnings
+      - name: System call table matches docs/SYSCALLS.md
+        run: cargo xtask syscalls --check
+
+  host-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain
+        shell: bash
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Formats, algorithms and burrow
+        shell: bash
+        run: cargo test --locked -p jk-core -p burrow
+      - name: xtask
+        if: runner.os != 'Windows'
+        run: cargo test --locked -p xtask
+
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        profile: [debug, release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/jk-ci
+          key: jk-ci-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'user/Cargo.lock') }}
+      - name: Kernel and every test program
+        run: |
+          scripts/ci/container.sh cargo xtask build --strict --arch ${{ matrix.arch }} ${{ matrix.profile == 'release' && '--release' || '' }}
+          ls -l target/*-unknown-none*/${{ matrix.profile }}/jkernel*
+      - name: Lock files untouched by the build
+        run: git diff --exit-code -- Cargo.lock user/Cargo.lock
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.profile == 'release'
+        with:
+          name: kernel-${{ matrix.arch }}
+          path: |
+            target/*-unknown-none*/release/jkernel
+            target/*-unknown-none*/release/jkernel.boot
+          retention-days: 14
+
+  suite:
+    name: suite (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86_64, QEMU, KVM
+            runner: ubuntu-24.04
+            args: --arch x86_64 --vmm qemu
+          - name: x86_64, Firecracker, KVM
+            runner: ubuntu-24.04
+            args: --arch x86_64 --vmm firecracker
+            firecracker: true
+          - name: aarch64, QEMU, ARM64 runner
+            runner: ubuntu-24.04-arm
+            args: --arch aarch64 --vmm qemu
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/kvm
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/jk-ci
+          key: jk-ci-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'user/Cargo.lock') }}
+      - name: Firecracker
+        if: matrix.firecracker
+        run: scripts/ci/firecracker.sh .ci
+      - name: Suite, 4 CPUs
+        env:
+          JK_FIRECRACKER: ${{ matrix.firecracker && '/src/.ci/firecracker' || '' }}
+        run: scripts/ci/container.sh cargo xtask test --strict --smp 4 ${{ matrix.args }}
+
+  powercut:
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [1, 2, 3, 4]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/kvm
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/jk-ci
+          key: jk-ci-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'user/Cargo.lock') }}
+      - name: Every disk a power cut could leave, 400 steps
+        run: scripts/ci/container.sh cargo xtask powercut 400 ${{ matrix.seed }}
+
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Every target, 60 s each
+        run: scripts/ci/fuzz.sh 60
+
+  postgres:
+    name: e2e (PostgreSQL 17, x86_64, KVM)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/kvm
+      - name: QEMU and toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 >/dev/null
+          rustup show active-toolchain || rustup toolchain install
+      - name: The official image, unmodified, on this kernel
+        run: scripts/postgres.sh --arch x86_64 --vmm qemu --seconds 30 --work "$RUNNER_TEMP/pg"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: postgres-consoles
+          path: ${{ runner.temp }}/pg/*.log
