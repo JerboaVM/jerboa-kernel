@@ -658,7 +658,10 @@ impl Vm<'_> {
     /// QEMU's monitor, through which a guest that timed out is asked for
     /// its state.
     fn monitor_socket(&self) -> PathBuf {
-        root().join("target").join("xtask").join(format!(
+        let dir = root().join("target").join("xtask");
+        // QEMU makes the socket, not the directory it goes in.
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join(format!(
             "{}-{}-{}-monitor.sock",
             std::process::id(),
             self.arch.name(),
