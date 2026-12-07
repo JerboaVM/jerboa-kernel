@@ -346,6 +346,11 @@ fn run(args: &[String]) -> Result<(), String> {
         ),
         Some("cat") => cat(&mut open(image(1)?)?, args.get(2).ok_or(USAGE)?, stdout),
         Some("manifest") => show_manifest(image(1)?, args.iter().any(|a| a == "--json")),
+        #[cfg(not(unix))]
+        Some("dump") => {
+            Err("burrow dump needs a Unix host: it writes owners, modes and symlinks".into())
+        }
+        #[cfg(unix)]
         Some("dump") => {
             let to = Path::new(args.get(2).ok_or(USAGE)?);
             let done = burrow::dump(&mut open(image(1)?)?, to)?;

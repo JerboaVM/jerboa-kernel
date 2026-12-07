@@ -663,6 +663,11 @@ the 41 official images start and pass their tests. Not met yet.
   modes, times and hard links kept, nothing written outside `DIR`.
 - `burrow convert` carries the program, arguments and environment of a
   C kernel image into the manifest of the new one.
+- `burrow` builds for Windows, for the daemon that runs there without WSL.
+  `burrow mkfs` without `--uuid` takes its random identifier from the
+  system's generator there (`ProcessPrng`, as the standard library does)
+  instead of `/dev/urandom`, with no new dependency. `burrow dump` stays
+  Unix-only and says so on Windows: it writes owners, modes and symlinks.
 - `madvise(MADV_FREE)` is `EINVAL`, as in the C kernel and in Linux
   before 4.5; it was the same as `MADV_DONTNEED`, which is what an
   allocator told `EINVAL` uses instead. Redis on ARM64 forks at start to

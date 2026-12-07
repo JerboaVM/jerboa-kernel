@@ -149,13 +149,40 @@ fn fs_error(what: &str, e: FsError) -> String {
 
 fn random_uuid() -> Result<[u8; 16], String> {
     let mut uuid = [0u8; 16];
-    File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut uuid))
-        .map_err(|e| format!("/dev/urandom: {e} (pass --uuid)"))?;
+    os_random(&mut uuid)?;
     // Version 4, variant 1: a random UUID as others expect to read it.
     uuid[6] = uuid[6] & 0x0f | 0x40;
     uuid[8] = uuid[8] & 0x3f | 0x80;
     Ok(uuid)
+}
+
+#[cfg(unix)]
+fn os_random(buf: &mut [u8]) -> Result<(), String> {
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(buf))
+        .map_err(|e| format!("/dev/urandom: {e} (pass --uuid)"))
+}
+
+/// The system's random generator, called as the standard library calls it
+/// on Windows 10 and later. A crate such as `getrandom` would do the same
+/// and would be the workspace's first third-party dependency.
+#[cfg(windows)]
+fn os_random(buf: &mut [u8]) -> Result<(), String> {
+    #[link(name = "bcryptprimitives", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn ProcessPrng(data: *mut u8, len: usize) -> i32;
+    }
+    // SAFETY: the pointer and length describe `buf`, which is writable and
+    // lives across the call. ProcessPrng writes at most `len` bytes there.
+    if unsafe { ProcessPrng(buf.as_mut_ptr(), buf.len()) } == 0 {
+        return Err("ProcessPrng failed (pass --uuid)".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn os_random(_: &mut [u8]) -> Result<(), String> {
+    Err("no random source on this host (pass --uuid)".to_string())
 }
 
 #[cfg(unix)]
@@ -693,5 +720,19 @@ pub fn cat(fs: &mut Fs, path: &str, out: &mut dyn Write) -> Result<(), String> {
         out.write_all(&buf[..n])
             .map_err(|e| format!("writing {path}: {e}"))?;
         offset += n as u64;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::random_uuid;
+
+    #[test]
+    fn a_random_uuid_is_version_4_and_not_repeated() {
+        let a = random_uuid().unwrap();
+        let b = random_uuid().unwrap();
+        assert_eq!(a[6] >> 4, 4, "version");
+        assert_eq!(a[8] >> 6, 0b10, "variant");
+        assert_ne!(a, b);
     }
 }

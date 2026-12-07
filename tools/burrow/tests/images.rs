@@ -3,7 +3,10 @@
 
 use std::path::{Path, PathBuf};
 
-use burrow::{Build, ROOT, build, cat, dump, follow, list, manifest_of, open, resolve};
+use burrow::{Build, ROOT, build, cat, list, open, resolve};
+#[cfg(unix)]
+use burrow::{dump, follow, manifest_of};
+#[cfg(unix)]
 use jk_core::manifest::{MAX_RECORDS, Manifest};
 
 /// A directory of the test's own, removed when the test ends.
@@ -274,6 +277,7 @@ fn damage_is_found_and_never_trusted() {
     assert!(flips > 20, "the sweep flipped only {flips} blocks");
 }
 
+#[cfg(unix)]
 fn runs(program: &str) -> Manifest {
     Manifest {
         program: Some(program.into()),
