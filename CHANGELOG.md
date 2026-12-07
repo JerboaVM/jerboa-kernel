@@ -5,6 +5,21 @@ shows it; anything not run on a platform is listed as such.
 
 ## Unreleased
 
+### Fixes found by CI
+
+- A thread could sleep for ever with its wake-up already spent: the
+  sleeper's store of its state and the waker's store of the condition each
+  needed a full fence before the other side's load. x86_64 with several
+  CPUs hung in about one run of `glibc-threads` in eight; 240 runs after the
+  fix hung none.
+- A TCP segment with more SACK blocks than the three the kernel keeps (two
+  SACK options) indexed past the array and panicked the kernel: a remote
+  peer could stop the VM with one segment. Found by the nightly fuzzer;
+  the input is kept as a seed.
+- On x86_64 the kernel takes an NMI from the host and answers it with its
+  state (threads, CPUs, last trace events); the suite sends one through
+  QEMU's monitor to a guest that times out.
+
 ### Continuous integration and releases
 
 - The repository is public, `AitorConS/jerboa-kernel`, and its CI runs on
