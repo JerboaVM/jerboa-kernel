@@ -96,6 +96,10 @@ int main(void) {
     pthread_t t[THREADS];
     void *ret;
 
+    // A line at a time: a check that hangs is then the one after the last
+    // line on the console, instead of nothing at all.
+    setvbuf(stdout, NULL, _IOLBF, 0);
+
     for (long i = 0; i < THREADS; i++)
         if (pthread_create(&t[i], NULL, count, (void *)i) != 0)
             exit(2);
