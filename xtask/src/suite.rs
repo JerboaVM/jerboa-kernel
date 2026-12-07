@@ -2508,8 +2508,21 @@ fn missing<'a>(console: &[String], expect: &[&'a str]) -> Option<&'a str> {
         .copied()
 }
 
+/// A test this machine cannot run: a skip, or with `--strict` a failure,
+/// so that a CI run missing a compiler or a VMM does not pass by running
+/// less.
+fn unable(o: &Options, label: &str, why: &str, skipped: &mut u32, failed: &mut u32) {
+    if o.strict {
+        println!("FAIL  {label}: cannot run here: {why}");
+        *failed += 1;
+    } else {
+        println!("SKIP  {label}: {why}");
+        *skipped += 1;
+    }
+}
+
 pub fn run(o: &Options) -> Result<u8, String> {
-    let (mut passed, mut failed, mut skipped) = (0, 0, 0);
+    let (mut passed, mut failed, mut skipped) = (0u32, 0u32, 0u32);
     for &arch in &o.archs {
         let kernel = build_kernel(arch, o.release)?;
         // Emulated x86_64 on an ARM64 host is an order of magnitude slower.
@@ -2554,16 +2567,18 @@ pub fn run(o: &Options) -> Result<u8, String> {
                     continue;
                 }
                 Ok(Vmm::Qemu) if t.program == "reclaim" && !crate::qemu::balloon(arch) => {
-                    println!(
-                        "SKIP  {label}: this QEMU's virtio-balloon has no free page reporting or no vectors property"
+                    unable(
+                        o,
+                        &label,
+                        "this QEMU's virtio-balloon has no free page reporting or no vectors property",
+                        &mut skipped,
+                        &mut failed,
                     );
-                    skipped += 1;
                     continue;
                 }
                 Ok(vmm) => vmm,
                 Err(why) => {
-                    println!("SKIP  {label}: {why}");
-                    skipped += 1;
+                    unable(o, &label, &why, &mut skipped, &mut failed);
                     continue;
                 }
             };
@@ -2575,11 +2590,8 @@ pub fn run(o: &Options) -> Result<u8, String> {
                 let payload = match build_program(arch, t.program) {
                     Ok(Some(payload)) => payload,
                     Ok(None) => {
-                        println!(
-                            "SKIP  {label}: the compiler for {} is not installed",
-                            t.program
-                        );
-                        skipped += 1;
+                        let why = format!("the compiler for {} is not installed", t.program);
+                        unable(o, &label, &why, &mut skipped, &mut failed);
                         continue;
                     }
                     Err(why) => {
@@ -2593,8 +2605,8 @@ pub fn run(o: &Options) -> Result<u8, String> {
                 if crate::is_dynamic(t.program)
                     && let Err(why) = crate::dynamic_libraries(arch)
                 {
-                    println!("SKIP  {label}: no shared C library for the image ({why})");
-                    skipped += 1;
+                    let why = format!("no shared C library for the image ({why})");
+                    unable(o, &label, &why, &mut skipped, &mut failed);
                     continue;
                 }
                 Some(payload)
@@ -2896,12 +2908,11 @@ pub fn run(o: &Options) -> Result<u8, String> {
             .is_none_or(|f| POWER_CUT.contains(f.as_str()))
         {
             let label = format!("{:8} {POWER_CUT}", arch.name());
-            let unable = matches!(o.vmm, Some(VmmKind::Spark))
+            let cannot = matches!(o.vmm, Some(VmmKind::Spark))
                 .then(|| Vmm::choose(o.vmm, arch, true).err())
                 .flatten();
-            if let Some(why) = unable {
-                println!("SKIP  {label}: {why}");
-                skipped += 1;
+            if let Some(why) = cannot {
+                unable(o, &label, &why, &mut skipped, &mut failed);
             } else {
                 let start = std::time::Instant::now();
                 match powercut::trial(o, arch, 60, 1) {

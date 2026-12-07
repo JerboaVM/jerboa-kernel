@@ -125,6 +125,10 @@ pub struct Options {
     pub append: String,
     pub filter: Option<String>,
     pub check: bool,
+    /// `test`: a test that cannot run here (a compiler, a library or a
+    /// VMM missing) fails instead of being skipped. Skips that come from
+    /// what a VMM is (Firecracker has no user network) stay skips.
+    pub strict: bool,
     pub timeout_secs: u64,
     /// The VMM asked for; `None` picks QEMU unless the VM needs what only
     /// Spark has.
@@ -258,7 +262,16 @@ pub fn dynamic_libraries(arch: Arch) -> Result<Vec<(String, PathBuf)>, String> {
         .arg("-print-sysroot")
         .output()
         .map_err(|e| format!("{cc}: {e}"))?;
-    let sysroot = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    let printed = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    // A distribution's compilers print no sysroot: the native one uses the
+    // host's root and a cross one its /usr/<triple>, both with the
+    // libraries possibly under lib/<triple> (Debian's multiarch).
+    let triple = format!("{}-linux-gnu", arch.name());
+    let sysroot = match printed.as_str() {
+        "" | "/" if arch == Arch::host() && cfg!(target_os = "linux") => PathBuf::from("/"),
+        "" => PathBuf::from("/usr").join(&triple),
+        p => PathBuf::from(p),
+    };
     let loader = match arch {
         Arch::Aarch64 => "lib/ld-linux-aarch64.so.1",
         Arch::X86_64 => "lib64/ld-linux-x86-64.so.2",
@@ -272,11 +285,16 @@ pub fn dynamic_libraries(arch: Arch) -> Result<Vec<(String, PathBuf)>, String> {
         "lib/libpthread.so.0",
     ] {
         // Links in the sysroot; the files themselves in the image.
-        let Some(host) = [name.to_string(), name.replacen("lib/", "lib64/", 1)]
-            .iter()
-            .map(|n| sysroot.join(n))
-            .find(|p| p.exists())
-        else {
+        let file = name.rsplit('/').next().unwrap_or(name);
+        let Some(host) = [
+            name.to_string(),
+            name.replacen("lib/", "lib64/", 1),
+            format!("lib/{triple}/{file}"),
+            format!("usr/lib/{triple}/{file}"),
+        ]
+        .iter()
+        .map(|n| sysroot.join(n))
+        .find(|p| p.exists()) else {
             // Newer C libraries have these inside libc.
             if name == loader || name == "lib/libc.so.6" {
                 return Err(format!("{}: no {name}", sysroot.display()));
@@ -365,6 +383,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         append: String::new(),
         filter: None,
         check: false,
+        strict: false,
         timeout_secs: 0,
         vmm: None,
         disks: Vec::new(),
@@ -402,6 +421,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     .map_err(|e| format!("--timeout: {e}"))?
             }
             "--check" => o.check = true,
+            "--strict" => o.strict = true,
             "--vmm" => {
                 o.vmm = Some(match value("--vmm")?.as_str() {
                     "qemu" => qemu::VmmKind::Qemu,
@@ -492,7 +512,9 @@ cargo xtask <command> [options]
                               leads to a port of the guest; repeated for more
   --net-tap IF,ADDR/N[,GW]    run: give it one on a tap device that exists (QEMU)
   --timeout SECONDS           run: stop the VM after this long
-  --filter TEXT               test: only the tests whose name contains TEXT";
+  --filter TEXT               test: only the tests whose name contains TEXT
+  --strict                    test: a test this machine cannot run (missing
+                              compiler, library or VMM) fails, not skipped";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
