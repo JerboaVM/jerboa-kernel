@@ -294,6 +294,9 @@ fn kernel_exception(frame: &mut TrapFrame) {
 extern "C" fn jk_hal_trap(frame: &mut TrapFrame) {
     let user = frame.from_user();
     match frame.vector {
+        // Nothing in the machine raises an NMI but the host, which does it
+        // to see what a guest that stopped making progress is doing.
+        2 => panic!("NMI: the host asked for the kernel's state\n{frame}"),
         0..32 => {
             if user && let Some(fault) = exception_fault(frame) {
                 cpu::irq_enable();

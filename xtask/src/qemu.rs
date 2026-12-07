@@ -16,6 +16,9 @@ use jk_core::control::ToHost;
 /// initial RAM disk for an ELF kernel there, so the generic loader device
 /// puts the file at this address and the kernel is told on its command line.
 const ARM_PAYLOAD_ADDR: u64 = 0x4800_0000;
+
+/// How long a guest that timed out has to print the state it was asked for.
+const DUMP_WAIT: Duration = Duration::from_secs(5);
 /// Where the memory of QEMU's ARM64 machine starts.
 const ARM_RAM_BASE: u64 = 0x4000_0000;
 /// What the kernel and the device tree are left at the start of memory
@@ -474,7 +477,10 @@ impl Vm<'_> {
             "-serial",
             "stdio",
             "-monitor",
-            "none",
+            &format!(
+                "unix:{},server=on,wait=off",
+                self.monitor_socket().display()
+            ),
             "-no-reboot",
         ]);
         c.arg("-kernel").arg(self.kernel);
@@ -649,6 +655,35 @@ impl Vm<'_> {
         self.net.as_ref().map_or(0, |card| card.ip[3])
     }
 
+    /// QEMU's monitor, through which a guest that timed out is asked for
+    /// its state.
+    fn monitor_socket(&self) -> PathBuf {
+        root().join("target").join("xtask").join(format!(
+            "{}-{}-{}-monitor.sock",
+            std::process::id(),
+            self.arch.name(),
+            self.number()
+        ))
+    }
+
+    /// Asks the guest for a dump of its state with an NMI, which the x86_64
+    /// kernel answers with a panic report. Returns whether it was asked.
+    #[cfg(unix)]
+    fn request_dump(&self) -> bool {
+        use std::io::Write;
+        if !matches!(self.vmm, Vmm::Qemu) || self.arch != Arch::X86_64 {
+            return false;
+        }
+        std::os::unix::net::UnixStream::connect(self.monitor_socket())
+            .and_then(|mut s| s.write_all(b"nmi\n"))
+            .is_ok()
+    }
+
+    #[cfg(not(unix))]
+    fn request_dump(&self) -> bool {
+        false
+    }
+
     /// What Spark is told about its user network.
     fn net_file(&self) -> PathBuf {
         root().join("target").join("xtask").join(format!(
@@ -711,6 +746,7 @@ impl Vm<'_> {
         }
         drop(tx);
 
+        let mut timeout = timeout;
         let mut console = Vec::new();
         let mut timed_out = false;
         loop {
@@ -719,10 +755,17 @@ impl Vm<'_> {
                 Some(t) => match rx.recv_timeout(t.saturating_sub(start.elapsed())) {
                     Ok(line) => Some(line),
                     Err(mpsc::RecvTimeoutError::Disconnected) => None,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                    Err(mpsc::RecvTimeoutError::Timeout) if !timed_out => {
                         timed_out = true;
+                        // A few more seconds for the report of a guest
+                        // that hangs: what it was doing is the whole bug.
+                        if self.request_dump() {
+                            timeout = Some(start.elapsed() + DUMP_WAIT);
+                            continue;
+                        }
                         None
                     }
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
                 },
             };
             let Some(line) = line else { break };
@@ -749,6 +792,7 @@ impl Vm<'_> {
         // What the VMM was told about its network, or all of its
         // configuration, if it was a file.
         let _ = std::fs::remove_file(self.net_file());
+        let _ = std::fs::remove_file(self.monitor_socket());
         let _ = std::fs::remove_file(self.net_file().with_extension("fc.json"));
         Ok(Outcome {
             console,
