@@ -206,12 +206,21 @@ extern "C" fn jk_hal_el0_sync(frame: &mut TrapFrame) {
     match esr >> 26 {
         0x15 => upcall::jk_syscall(frame),
         0x18 if super::idregs::emulate(frame, esr) => {}
+        0x00 if super::idregs::emulate_undefined(frame) => {}
         0x20 => upcall::jk_user_fault(frame, abort_fault(esr, far, true)),
         0x24 => upcall::jk_user_fault(frame, abort_fault(esr, far, false)),
         0x22 | 0x26 => upcall::jk_user_fault(frame, Fault::Alignment),
         0x2c => upcall::jk_user_fault(frame, Fault::FloatingPoint),
         0x30 | 0x32 | 0x34 | 0x3c => upcall::jk_user_fault(frame, Fault::Breakpoint),
-        _ => upcall::jk_user_fault(frame, Fault::IllegalInstruction),
+        ec => {
+            // Every class not decoded above ends here, class 0 (an
+            // instruction the CPU does not know) included: say which, or
+            // any fault the kernel does not decode reads the same.
+            crate::println!(
+                "jk: exception class {ec:#x} from user mode (ESR {esr:#x}, FAR {far:#x})"
+            );
+            upcall::jk_user_fault(frame, Fault::IllegalInstruction)
+        }
     }
     cpu::irq_disable();
     thread::before_user_return(frame);

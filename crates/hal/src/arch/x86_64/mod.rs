@@ -304,6 +304,9 @@ pub(crate) fn tlb_flush_page(va: usize) {
     shootdown(va);
 }
 
+/// Nothing to do: x86 keeps instruction fetches coherent with stores.
+pub(crate) fn sync_icache(_pa: u64) {}
+
 /// Removes every user mapping from the TLB of every CPU.
 pub(crate) fn tlb_flush_all() {
     shootdown(FLUSH_ALL);

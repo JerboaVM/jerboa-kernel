@@ -345,9 +345,12 @@ pub(crate) fn start_secondaries() {
     // SAFETY: reading addresses the linker wrote, and writing the boot
     // code's variable through the direct map before any secondary reads it.
     let entry = unsafe {
-        PhysAddr(jk_secondary_ttbr1_addr)
-            .as_ptr::<u64>()
-            .write_volatile(paging::kernel_root());
+        let slot = PhysAddr(jk_secondary_ttbr1_addr).as_ptr::<u64>();
+        slot.write_volatile(paging::kernel_root());
+        // A secondary reads it before its MMU and caches are on, from
+        // memory: the line must leave this CPU's cache, or a core that
+        // keeps it there (a Cortex-A72) starts the CPU with a TTBR1 of 0.
+        asm!("dc civac, {}", "dsb sy", in(reg) slot, options(nostack, preserves_flags));
         jk_secondary_entry_addr
     };
     for id in 1..cpus {

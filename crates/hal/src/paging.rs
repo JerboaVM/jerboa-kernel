@@ -298,6 +298,14 @@ pub struct PageTable {
     root: u64,
 }
 
+/// Before a user page becomes executable: what the kernel wrote into
+/// its frame must be what the CPU fetches (see `arch::sync_icache`).
+fn exec_sync(pa: u64, prot: Prot) {
+    if prot.contains(Prot::EXEC) {
+        arch::sync_icache(pa);
+    }
+}
+
 fn user_page(va: usize) -> Result<(), MapError> {
     if va.is_multiple_of(PAGE_SIZE) && va < USER_END {
         Ok(())
@@ -324,6 +332,7 @@ impl PageTable {
         if arch::pte_present(*e) {
             return Err(MapError::AlreadyMapped);
         }
+        exec_sync(pa.0, prot);
         *e = arch::pte_leaf(pa.0, prot | Prot::USER, 0);
         Ok(())
     }
@@ -349,6 +358,7 @@ impl PageTable {
         // the two translations at once.
         *e = 0;
         arch::tlb_flush_page(va);
+        exec_sync(pa.0, prot);
         *e = arch::pte_leaf(pa.0, prot | Prot::USER, 0);
         Some(old)
     }
@@ -397,7 +407,11 @@ impl PageTable {
             start,
             end,
             &mut |e| {
-                *e = arch::pte_leaf(arch::pte_addr(*e), prot | Prot::USER, 0);
+                let pa = arch::pte_addr(*e);
+                if !arch::pte_prot(*e).contains(Prot::EXEC) {
+                    exec_sync(pa, prot);
+                }
+                *e = arch::pte_leaf(pa, prot | Prot::USER, 0);
                 None
             },
             &mut |_, _| {},
@@ -425,7 +439,11 @@ impl PageTable {
         unsafe {
             walk_level(self.root, 3, start, end, &mut |va, e| {
                 let pa = PhysAddr(arch::pte_addr(*e));
-                if let Some(prot) = each(va, pa, arch::pte_prot(*e)) {
+                let was = arch::pte_prot(*e);
+                if let Some(prot) = each(va, pa, was) {
+                    if !was.contains(Prot::EXEC) {
+                        exec_sync(pa.0, prot);
+                    }
                     *e = arch::pte_leaf(pa.0, prot | Prot::USER, 0);
                     changed = true;
                 }

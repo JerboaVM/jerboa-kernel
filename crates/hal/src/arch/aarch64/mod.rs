@@ -138,6 +138,47 @@ pub(crate) fn tlb_flush_page(va: usize) {
     };
 }
 
+/// Makes the instructions now in frame `pa` the ones a CPU fetches from
+/// it: cleans the data cache to the point of unification and invalidates
+/// the instruction cache for the page. An ARMv8.0 core such as the
+/// Cortex-A72 keeps the two apart, and would run what was there before
+/// the kernel wrote the page; a core whose CTR_EL0 says both are
+/// coherent (DIC, IDC) needs nothing.
+pub(crate) fn sync_icache(pa: u64) {
+    let ctr: u64;
+    // SAFETY: reading the cache type register.
+    unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags)) };
+    let (idc, dic) = (ctr & (1 << 28) != 0, ctr & (1 << 29) != 0);
+    let start = crate::addr::PhysAddr(pa).as_ptr::<u8>() as usize;
+    let end = start + crate::addr::PAGE_SIZE;
+    if !idc {
+        let line = 4 << (ctr >> 16 & 0xf);
+        for at in (start..end).step_by(line) {
+            // SAFETY: cleaning a cache line of RAM changes no data.
+            unsafe { asm!("dc cvau, {}", in(reg) at, options(nostack, preserves_flags)) };
+        }
+        // SAFETY: a barrier.
+        unsafe { asm!("dsb ish", options(nostack, preserves_flags)) };
+    }
+    if !dic {
+        if ctr >> 14 & 3 == 0b11 {
+            // Physically indexed: invalidating by this alias reaches the
+            // lines of the user's address too.
+            let line = 4 << (ctr & 0xf);
+            for at in (start..end).step_by(line) {
+                // SAFETY: invalidating instruction cache lines.
+                unsafe { asm!("ic ivau, {}", in(reg) at, options(nostack, preserves_flags)) };
+            }
+        } else {
+            // SAFETY: as above, for the whole cache of every CPU.
+            unsafe { asm!("ic ialluis", options(nostack, preserves_flags)) };
+        }
+        // SAFETY: barriers; other CPUs synchronise at their next return
+        // to user mode, which is a context synchronisation event.
+        unsafe { asm!("dsb ish", "isb", options(nostack, preserves_flags)) };
+    }
+}
+
 /// Empties the TLB of every CPU.
 pub(crate) fn tlb_flush_all() {
     // SAFETY: as above.

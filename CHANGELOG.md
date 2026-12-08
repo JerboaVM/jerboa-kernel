@@ -17,6 +17,25 @@ shows it; anything not run on a platform is listed as such.
   interrupt is now sent after a `dsb ishst`, on either GIC, so the CPU that
   takes it sees what the sender wrote before.
 
+### ARMv8.0 cores (Raspberry Pi 4, Cortex-A72)
+
+Found on a Raspberry Pi 4 under Spark and KVM, where every program died
+of `SIGILL` and one CPU never came up:
+
+- A page the kernel wrote and then mapped executable could run what was
+  there before: a core without coherent instruction and data caches
+  (CTR_EL0 DIC and IDC clear) needs the data cache cleaned and the
+  instruction cache invalidated for it, and now gets both.
+- A secondary CPU read its page table root before its caches were on,
+  from memory the boot CPU had not written back: it now cleans that line
+  to the point of coherency first.
+- Before ARMv8.4 an EL0 read of an identification register (glibc and Go
+  read `MIDR_EL1` and the `ID_AA64*` registers) arrives as an undefined
+  instruction, not as a trapped system register access: the kernel now
+  decodes it there too and answers, as Linux does.
+- An exception from user mode the kernel does not decode prints its class
+  and syndrome before the program gets `SIGILL`.
+
 ### Fixes found by CI
 
 - A thread could sleep for ever with its wake-up already spent: the

@@ -103,6 +103,31 @@ pub fn emulate(frame: &mut TrapFrame, esr: u64) -> bool {
     true
 }
 
+/// Answers an EL0 read of an identification register that the CPU
+/// reported as an undefined instruction (exception class 0x00): before
+/// FEAT_IDST (ARMv8.4) that is how such a read traps, as on a Cortex-A72,
+/// and Linux decodes the instruction the same way. False when the word at
+/// the program counter is not such a read.
+pub fn emulate_undefined(frame: &mut TrapFrame) -> bool {
+    let Ok(insn) = crate::user::load_u32(frame.pc()) else {
+        return false;
+    };
+    // MRS Xt, <system register>: 1101 0101 0011 o0 op1 CRn CRm op2 Rt.
+    if insn & 0xfff0_0000 != 0xd530_0000 {
+        return false;
+    }
+    let field = |shift: u32, width: u32| u64::from(insn >> shift & ((1 << width) - 1));
+    // The same fields as the syndrome of a trapped MRS (class 0x18).
+    let iss = (2 + field(19, 1)) << 20
+        | field(5, 3) << 17
+        | field(16, 3) << 14
+        | field(12, 4) << 10
+        | field(0, 5) << 5
+        | field(8, 4) << 1
+        | 1;
+    emulate(frame, iss)
+}
+
 /// `AT_HWCAP` and `AT_HWCAP2`, from what `user_view` tells.
 pub fn hwcaps() -> (usize, usize) {
     let pfr0 = user_view(4, 0);
