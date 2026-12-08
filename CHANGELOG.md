@@ -5,6 +5,15 @@ shows it; anything not run on a platform is listed as such.
 
 ## Unreleased
 
+## 0.2.0 - 2026-12-08
+
+The kernel on ARM64 hosts whose GIC cannot be a virtual GICv3, and on
+ARMv8.0 cores: verified on a Raspberry Pi 4 under Spark and KVM (suite
+71 passed, 0 failed, 8 skipped: the control channel tests run on QEMU
+only). The repository moved to `JerboaVM/jerboa-kernel`; releases are
+signed as such from this one on, and Miri now runs every night over the
+187 tests of `jk-core` that finish under it.
+
 ### ARM64 hosts without a GICv3
 
 - The kernel runs on a GICv2 as well as a GICv3, whichever the device
@@ -35,6 +44,8 @@ of `SIGILL` and one CPU never came up:
   decodes it there too and answers, as Linux does.
 - An exception from user mode the kernel does not decode prints its class
   and syndrome before the program gets `SIGILL`.
+
+## 0.1.0 - 2026-12-07
 
 ### Fixes found by CI
 
