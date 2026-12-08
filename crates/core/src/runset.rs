@@ -215,6 +215,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "minutes under Miri; runs natively")]
     fn as_a_set_whatever_is_done() {
         let mut rng = Rng(7);
         for round in 0..200 {

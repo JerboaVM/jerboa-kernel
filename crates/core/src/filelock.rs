@@ -311,6 +311,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "minutes under Miri; runs natively")]
     fn the_table_of_a_file_has_an_end() {
         let mut l = Locks::new();
         let mut refused = None;
@@ -372,6 +373,7 @@ mod tests {
 
     /// Against the plainest model there is: who holds each byte.
     #[test]
+    #[cfg_attr(miri, ignore = "minutes under Miri; runs natively")]
     fn ranges_agree_with_a_model_byte_by_byte() {
         const SIZE: usize = 64;
         let owners = [A, B, D];

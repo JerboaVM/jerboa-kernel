@@ -329,6 +329,7 @@ fn transfer(n: &mut Net, size: usize) {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "minutes under Miri; runs natively")]
 fn a_megabyte_over_a_clean_wire() {
     let mut n = Net::established();
     transfer(&mut n, 1 << 20);
@@ -338,6 +339,7 @@ fn a_megabyte_over_a_clean_wire() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "minutes under Miri; runs natively")]
 fn data_survives_loss_repeats_and_reordering() {
     for seed in 1..=8u64 {
         let mut n = Net::established();
@@ -350,6 +352,7 @@ fn data_survives_loss_repeats_and_reordering() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "minutes under Miri; runs natively")]
 fn segments_larger_than_the_segment_size_are_cut_by_who_sends() {
     let mut big = cfg();
     big.gso = 65535;
@@ -708,6 +711,7 @@ fn no_more_is_sent_than_whoever_sends_has_room_for() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "minutes under Miri; runs natively")]
 fn reading_what_is_left_after_both_closed_says_nothing_to_the_peer() {
     let mut n = Net::established();
     write(&mut n.a, &pattern(50_000, 4));
@@ -856,6 +860,7 @@ fn tcp_info_of_a_listener_and_its_states() {
 // the timer: iperf3 between two VMs stood still for seconds at a time
 // when they did.
 #[test]
+#[cfg_attr(miri, ignore = "minutes under Miri; runs natively")]
 fn a_full_queue_on_the_way_costs_no_timeout() {
     for cap in [16usize, 64, 256] {
         let mut big = cfg();

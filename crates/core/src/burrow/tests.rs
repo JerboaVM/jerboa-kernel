@@ -654,6 +654,7 @@ fn mem(blocks: u64) -> Arc<dyn BlockDevice> {
 /// order they go in, so a longer name fits where they were instead of
 /// growing the directory.
 #[test]
+#[cfg_attr(miri, ignore = "minutes under Miri; runs natively")]
 fn room_freed_by_neighbours_in_a_directory_holds_a_longer_name() {
     let dev = mem(512);
     let mut fs = new_fs(&dev);
@@ -834,6 +835,7 @@ fn a_file_written_in_order_is_one_extent() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "minutes under Miri; runs natively")]
 fn a_fragmented_file_grows_a_tree_and_gives_it_back() {
     let dev = mem(8192);
     let mut fs = new_fs(&dev);
@@ -880,6 +882,7 @@ fn a_fragmented_file_grows_a_tree_and_gives_it_back() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "minutes under Miri; runs natively")]
 fn a_large_directory_is_searched_listed_and_emptied() {
     let dev = mem(4096);
     let mut fs = new_fs(&dev);
@@ -981,6 +984,7 @@ fn names_are_validated() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "minutes under Miri; runs natively")]
 fn a_random_workload_matches_the_model() {
     for seed in 1..=soak(6) {
         let dev = mem(2048);
@@ -1152,6 +1156,7 @@ fn crash_everywhere_with(seed: u64, steps: usize, release: bool, cached: bool, p
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "minutes under Miri; runs natively")]
 fn a_crash_at_any_instant_leaves_a_commit() {
     let policy = Policy {
         exhaustive: 4,
@@ -1170,6 +1175,7 @@ fn a_crash_at_any_instant_leaves_a_commit() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "minutes under Miri; runs natively")]
 fn a_crash_at_any_instant_of_cached_writes_leaves_a_commit() {
     // Writes go the way the kernel's page cache sends them: blocks placed
     // at the write, data written in place later, then the transaction
@@ -1188,6 +1194,7 @@ fn a_crash_at_any_instant_of_cached_writes_leaves_a_commit() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "minutes under Miri; runs natively")]
 fn cached_writes_match_the_model() {
     for seed in 1..=soak(6) {
         let dev = mem(2048);
@@ -1218,6 +1225,7 @@ fn cached_writes_match_the_model() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "minutes under Miri; runs natively")]
 fn a_write_the_cache_accepted_fits_when_it_is_written_back() {
     // The disk fills while nothing has been written back. Every write
     // that was accepted must then reach the disk: a full disk is an
@@ -1314,6 +1322,7 @@ fn placed_blocks_cut_before_they_are_written_go_back() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "minutes under Miri; runs natively")]
 fn a_crash_with_files_removed_but_not_released_leaves_a_commit() {
     // Nothing calls `release`: every removed file is still "open" when
     // the machine dies, and the next mount must free it.
@@ -1369,6 +1378,7 @@ fn removed_files_left_open_are_freed_by_the_next_mount() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "minutes under Miri; runs natively")]
 fn what_sync_returned_survives_and_an_overwrite_is_old_or_new_by_sector() {
     let formatted = MemDisk::new(256 * BLOCK_SECTORS);
     Fs::format(&formatted, &FormatOptions::default()).unwrap();
@@ -1501,6 +1511,7 @@ fn flushes(ops: &[crate::block::crash::Op]) -> usize {
 /// overwrite was made durable without a transaction of its own, nor
 /// when it came before the transaction that carried them was written.
 #[test]
+#[cfg_attr(miri, ignore = "minutes under Miri; runs natively")]
 fn an_append_made_durable_is_one_flush_and_its_copy_never_comes_back() {
     for (early, together) in [(false, false), (true, false), (false, true)] {
         let formatted = MemDisk::new(256 * BLOCK_SECTORS);
@@ -1676,6 +1687,7 @@ fn an_append_made_durable_is_one_flush_and_its_copy_never_comes_back() {
 /// and flushed, before the transaction that grows the file is written,
 /// also when the caller sends the two together.
 #[test]
+#[cfg_attr(miri, ignore = "minutes under Miri; runs natively")]
 fn an_append_too_long_to_carry_is_flushed_before_its_transaction() {
     let formatted = MemDisk::new(256 * BLOCK_SECTORS);
     Fs::format(&formatted, &FormatOptions::default()).unwrap();
@@ -1741,6 +1753,7 @@ fn an_append_too_long_to_carry_is_flushed_before_its_transaction() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "minutes under Miri; runs natively")]
 fn the_journal_wraps_many_times_and_every_crash_recovers() {
     // The smallest journal, and enough commits to go round it several
     // times, with checkpoints forced by lack of room.
@@ -2081,6 +2094,7 @@ fn a_journal_left_by_an_earlier_file_system_is_not_replayed() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "minutes under Miri; runs natively")]
 fn damage_anywhere_in_the_metadata_is_an_error_never_a_panic() {
     // Build a file system with a bit of everything, then mount copies of
     // it with bytes changed. Whatever the damage, every operation returns
@@ -2598,6 +2612,7 @@ fn a_small_transaction_is_one_sector_of_the_journal() {
 /// Small transactions and large ones follow each other in the journal in
 /// any order, and a mount after a crash finds them all.
 #[test]
+#[cfg_attr(miri, ignore = "minutes under Miri; runs natively")]
 fn small_and_large_transactions_replay_in_order() {
     let recorder = Arc::new(Recorder::new(4096 * 8));
     let dev: Arc<dyn BlockDevice> = recorder.clone();
@@ -2655,6 +2670,7 @@ fn small_and_large_transactions_replay_in_order() {
 /// not match, because a byte changed or because another file system
 /// wrote it.
 #[test]
+#[cfg_attr(miri, ignore = "minutes under Miri; runs natively")]
 fn a_small_transaction_that_is_damaged_or_foreign_is_ignored() {
     let recorder = Arc::new(Recorder::new(4096 * 8));
     let dev: Arc<dyn BlockDevice> = recorder.clone();

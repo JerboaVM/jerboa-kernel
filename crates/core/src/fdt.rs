@@ -531,6 +531,7 @@ mod tests {
 
     /// Any corruption of the blob may hide nodes but must never panic or loop.
     #[test]
+    #[cfg_attr(miri, ignore = "minutes under Miri; runs natively")]
     fn survives_every_single_byte_corruption() {
         let blob = sample();
         for i in 0..blob.len() {

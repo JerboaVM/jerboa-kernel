@@ -32,7 +32,8 @@ shows it; anything not run on a platform is listed as such.
   PostgreSQL image. Every night (`nightly.yml`) the release profile with 1
   and 8 CPUs, ARM64 emulated on x86_64, power cuts from eight seeds of 2000
   steps, the file system's 700-seed soak, every fuzz target for 10
-  minutes, Miri over `jk-core`, PostgreSQL for 5 minutes and every official
+  minutes, Miri over `jk-core` (the 28 exhaustive sweeps that take minutes
+  each under Miri run natively only), PostgreSQL for 5 minutes and every official
   image with its own checks.
 - `cargo xtask test --strict`: a test the machine cannot run (a compiler,
   a library or a VMM missing) fails instead of being skipped; `cargo xtask

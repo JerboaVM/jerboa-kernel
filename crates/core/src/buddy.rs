@@ -502,6 +502,7 @@ mod tests {
     /// Random allocation and release against a model: no overlap, nothing
     /// lost, and everything merges back when all blocks are returned.
     #[test]
+    #[cfg_attr(miri, ignore = "minutes under Miri; runs natively")]
     fn random_workload_matches_model() {
         let frames = 3 * (1 << MAX_ORDER) + 123;
         let mut b = new(frames);

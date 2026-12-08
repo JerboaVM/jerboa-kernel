@@ -506,6 +506,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "minutes under Miri; runs natively")]
     fn no_bytes_make_it_panic() {
         // Every byte pattern is a possible device: sweep cheap ones.
         let mut state = 0x2545_f491u32;

@@ -456,6 +456,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "minutes under Miri; runs natively")]
     fn many_rounds_keep_every_descriptor() {
         // Chains of changing length, completed in a different order than
         // sent, across the wrap of the 16-bit indices.

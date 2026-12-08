@@ -5,7 +5,9 @@
 # (alloc, core) the way it uses them, and keeps it so.
 #
 # The randomized soaks are cut to a few seeds: under Miri a test runs
-# a few hundred times slower.
+# a few hundred times slower. The tests that still take minutes (the
+# exhaustive crash, model and corruption sweeps) are ignored under Miri
+# with `cfg_attr(miri, ignore)`: the native run covers them.
 set -euo pipefail
 nightly=nightly-2026-12-01
 cd "$(dirname "$0")/../.."
