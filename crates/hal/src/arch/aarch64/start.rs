@@ -182,13 +182,27 @@ extern "C" fn jk_hal_start(x0: u64) -> ! {
 
     build_page_tables(&ram, uart_phys);
 
-    let (gic_node, cells) = fdt
-        .find_compatible("arm,gic-v3")
-        .expect("device tree has no GICv3");
-    let mut regs = gic_node.reg(cells);
-    let (dist, _) = regs.next().expect("GICv3 without a distributor");
-    let (redist, redist_len) = regs.next().expect("GICv3 without redistributors");
-    gic::init(dist, redist, redist_len as usize);
+    // A GICv3, or a GICv2 where the host cannot give a guest a GICv3.
+    let kind = if let Some((node, cells)) = fdt.find_compatible("arm,gic-v3") {
+        let mut regs = node.reg(cells);
+        let (dist, _) = regs.next().expect("GICv3 without a distributor");
+        let (redist, redist_len) = regs.next().expect("GICv3 without redistributors");
+        gic::Kind::V3 {
+            dist,
+            redist,
+            redist_len: redist_len as usize,
+        }
+    } else {
+        let (node, cells) = fdt
+            .find_compatible("arm,cortex-a15-gic")
+            .or_else(|| fdt.find_compatible("arm,gic-400"))
+            .expect("device tree has neither a GICv3 nor a GICv2");
+        let mut regs = node.reg(cells);
+        let (dist, _) = regs.next().expect("GICv2 without a distributor");
+        let (cpu, _) = regs.next().expect("GICv2 without a CPU interface");
+        gic::Kind::V2 { dist, cpu }
+    };
+    gic::init(kind);
     gic::init_cpu();
     super::init_time();
     super::set_timer(None);

@@ -226,7 +226,9 @@ pub struct Outcome {
 
 /// Whether the host can run `arch` guests with hardware virtualization.
 pub fn accelerated(arch: Arch) -> bool {
-    arch == Arch::host() && (cfg!(target_os = "macos") || Path::new("/dev/kvm").exists())
+    // HVF has no GICv2 to give a guest: under JK_GIC=2 a Mac emulates.
+    let hvf = cfg!(target_os = "macos") && std::env::var("JK_GIC").as_deref() != Ok("2");
+    arch == Arch::host() && (hvf || Path::new("/dev/kvm").exists())
 }
 
 impl Vm<'_> {
@@ -430,7 +432,14 @@ impl Vm<'_> {
         let mut cmdline = String::new();
         match self.arch {
             Arch::Aarch64 => {
-                c.args(["-machine", "virt,gic-version=3"]);
+                // JK_GIC=2 gives the guest the GICv2 of hosts that have no
+                // GICv3 to offer (a Raspberry Pi's GIC-400).
+                let gic = match std::env::var("JK_GIC").as_deref() {
+                    Err(_) | Ok("3") => 3,
+                    Ok("2") => 2,
+                    Ok(other) => return Err(format!("JK_GIC={other}: 2 or 3")),
+                };
+                c.args(["-machine", &format!("virt,gic-version={gic}")]);
                 if let Some(payload) = self.payload {
                     let addr = arm_payload_addr(self.mem_mib, size)?;
                     c.args([

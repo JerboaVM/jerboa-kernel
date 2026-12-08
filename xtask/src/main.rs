@@ -502,6 +502,8 @@ cargo xtask <command> [options]
                               is ../spark/target/{release,debug}/spark or $JK_SPARK.
                               firecracker: x86_64 on Linux with KVM, version 1.13
                               or later; $JK_FIRECRACKER or firecracker on the path
+                              qemu, ARM64: JK_GIC=2 gives the guest a GICv2, as
+                              Spark does on a GIC-400 host (emulated on a Mac)
   --disk IMAGE                run: attach a disk image (repeatable; first is root)
   --mount LABEL:/PATH         run: mount a volume there (repeatable; the first is
                               the disk after the root disk, and LABEL the label

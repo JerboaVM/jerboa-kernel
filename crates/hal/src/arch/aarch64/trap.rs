@@ -175,25 +175,25 @@ fn abort_fault(esr: u64, far: usize, exec: bool) -> Fault {
 
 /// `pc`: where the CPU was, for whoever samples it.
 fn handle_interrupts(pc: usize) {
-    while let Some(intid) = gic::acknowledge() {
+    while let Some((intid, token)) = gic::acknowledge() {
         match intid {
             gic::PPI_TIMER => {
                 // The timer line is level triggered: silence it before the
                 // end of interrupt, or it fires again at once.
                 super::set_timer(None);
-                gic::end(intid);
+                gic::end(token);
                 crate::time::timer_fired();
                 crate::cpu::this().interrupted.set(pc);
                 upcall::jk_timer();
             }
-            gic::SGI_RESCHED => gic::end(intid),
+            gic::SGI_RESCHED => gic::end(token),
             gic::SGI_STOP => {
-                gic::end(intid);
+                gic::end(token);
                 super::halt();
             }
             _ => {
                 upcall::jk_irq(intid);
-                gic::end(intid);
+                gic::end(token);
             }
         }
     }

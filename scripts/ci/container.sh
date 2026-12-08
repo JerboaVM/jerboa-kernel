@@ -17,7 +17,7 @@ mkdir -p "$cache"
 
 args=(--rm --init -v "$root:/src" -v "$cache:/cache" -w /src
       -e CARGO_HOME=/cache/cargo -e RUSTUP_HOME=/cache/rustup
-      -e CARGO_TERM_COLOR=always -e JK_FIRECRACKER -e JK_SPARK -e JK_CONSOLE)
+      -e CARGO_TERM_COLOR=always -e JK_FIRECRACKER -e JK_SPARK -e JK_CONSOLE -e JK_GIC)
 if [ -e /dev/kvm ]; then
     args+=(--device /dev/kvm)
     echo "container: with KVM"

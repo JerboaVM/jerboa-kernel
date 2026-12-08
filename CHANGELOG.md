@@ -5,6 +5,18 @@ shows it; anything not run on a platform is listed as such.
 
 ## Unreleased
 
+### ARM64 hosts without a GICv3
+
+- The kernel runs on a GICv2 as well as a GICv3, whichever the device
+  tree describes (`arm,cortex-a15-gic` with the distributor and the CPU
+  interface; contract `machine.md` 2.2): what Spark gives a guest under
+  KVM on a host whose GIC-400 cannot be a virtual GICv3, such as a
+  Raspberry Pi 4 or 5. Up to 8 CPUs; the timer, the UART and MSIs through
+  GICv2m are unchanged. `JK_GIC=2` runs the suite on QEMU's GICv2 (emulated
+  on a Mac, where HVF has none), and CI runs it on every push. A software
+  interrupt is now sent after a `dsb ishst`, on either GIC, so the CPU that
+  takes it sees what the sender wrote before.
+
 ### Fixes found by CI
 
 - A thread could sleep for ever with its wake-up already spent: the
