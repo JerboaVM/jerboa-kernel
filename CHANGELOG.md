@@ -22,7 +22,8 @@ shows it; anything not run on a platform is listed as such.
 
 ### Continuous integration and releases
 
-- The repository is public, `AitorConS/jerboa-kernel`, and its CI runs on
+- The repository is public, `JerboaVM/jerboa-kernel` (`AitorConS/jerboa-kernel`
+  until after 0.1.0), and its CI runs on
   every push and pull request (`.github/workflows/ci.yml`): commits and
   dependencies, format, clippy with `-D warnings` on every crate and target,
   the system call table; host tests on Linux, macOS and Windows; the kernel

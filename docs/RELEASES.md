@@ -2,7 +2,7 @@
 
 A tag `vX.Y.Z` on `main`, equal to the workspace's `version` in
 `Cargo.toml`, publishes a GitHub release of
-`AitorConS/jerboa-kernel` built from that commit
+`JerboaVM/jerboa-kernel` built from that commit
 (`.github/workflows/release.yml`). The release is made only after the suite
 passes for the tagged commit on KVM under QEMU and Firecracker, in the
 release profile, with `--strict`.
@@ -40,13 +40,21 @@ repository, and checks both before using a byte:
 
 ```sh
 v=0.1.0
-gh release download "v$v" -R AitorConS/jerboa-kernel \
+signer=JerboaVM/jerboa-kernel     # AitorConS/jerboa-kernel for 0.1.0
+gh release download "v$v" -R JerboaVM/jerboa-kernel \
   -p "jerboa-kernel-$v-x86_64.boot" -p SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS                 # the file is the one listed
 grep " jerboa-kernel-$v-x86_64.boot\$" SHA256SUMS        # and the listed digest is the pinned one
 gh attestation verify "jerboa-kernel-$v-x86_64.boot" \
-  -R AitorConS/jerboa-kernel                             # built by this repository's workflow
+  --owner "${signer%%/*}" \
+  --signer-workflow "$signer/.github/workflows/release.yml"  # built by this repository's workflow
 ```
+
+The repository moved from `AitorConS` to `JerboaVM` after 0.1.0. GitHub
+keeps an attestation under the owner that made it, so 0.1.0's are found
+with `--owner AitorConS` and not under the new name; `--signer-workflow`
+still names the one repository and workflow whose certificate is
+accepted. Later releases are signed as `JerboaVM/jerboa-kernel`.
 
 `SHA256SUMS` alone proves nothing: whoever can replace an asset can
 replace it. The pinned digest in the consumer's repository is what is
@@ -64,7 +72,7 @@ release workflow at the commit in `release.json`.
 
 `cargo xtask test --vmm spark` builds the kernel and the programs from
 source and needs the repository. Spark's CI checks out
-`AitorConS/jerboa-kernel` at the pinned tag (or commit), checks that the
+`JerboaVM/jerboa-kernel` at the pinned tag (or commit), checks that the
 commit is the one in that release's `release.json` when it pins a release,
 and runs, on a Linux runner with KVM:
 
