@@ -2,11 +2,11 @@
 # The official images, as published, on this kernel, with their own tests.
 #
 # This is the exit check of the images phase. For each image and version
-# it pulls what the registry publishes for the C kernel, converts its disk
-# with `burrow convert` (which carries the program, its arguments and its
-# environment into the image's manifest), boots it and runs the image's
-# check.sh from the jerboa-images repository, the way that repository's
-# scripts/test.sh does:
+# it pulls what the registry publishes for the Rust kernel (a Burrow disk
+# whose manifest names the program, its arguments and its environment),
+# boots a copy of that disk and runs the image's check.sh from the
+# jerboa-images repository, the way that repository's scripts/test.sh
+# does:
 #
 #   1. boot, the image's PORTS forwarded from 127.0.0.1, until `ready`
 #      (120 s at most);
@@ -15,8 +15,7 @@
 #      `write_data`, wait FLUSH_WAIT seconds, cut the power, boot again on
 #      the same volume and run `read_data`;
 #   4. the consoles must show no crash and no missing system call. A
-#      program refused a new process passes, as on the C kernel, and the
-#      PASS line says so.
+#      program refused a new process passes, and the PASS line says so.
 #
 # What test.sh does and this does not: stop the VM by asking the guest
 # (here the power is cut: the harness has no stop), and run on a network
@@ -187,11 +186,13 @@ one() (
     *M) mem=${memory%M} ;;
     *) mem=256 ;;
     esac
-    # The image's disk keeps its own size; what the program writes outside
-    # a volume needs room, as the C kernel's image grows on the host.
-    "$burrow" convert "$disk/disk.img" "$out/root.img" --size 1G >"$out/convert.log" 2>&1 ||
-        { tail -3 "$out/convert.log"; return 1; }
-    "$burrow" manifest "$out/root.img" >"$out/manifest.txt"
+    kernel_of=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("kernel",""))' \
+        "$disk/manifest.json")
+    [ "$kernel_of" = jerboa ] || { echo "not an image of the Rust kernel (kernel: ${kernel_of:-none})"; return 1; }
+    # A copy: the VM writes to its disk, and the store's must stay as pulled.
+    cp "$disk/disk.img" "$out/root.img"
+    "$burrow" manifest "$out/root.img" >"$out/manifest.txt" 2>&1 ||
+        { tail -3 "$out/manifest.txt"; return 1; }
 
     forward=()
     i=0
@@ -261,8 +262,8 @@ one() (
     if crashed "$out"/console-*.log; then
         fail "the console shows a crash or a missing system call"
     fi
-    # A program that asks for a process and is refused, as the C kernel
-    # refuses it, is told on the PASS line, not failed.
+    # A program that asks for a process and is refused is told on the PASS
+    # line, not failed.
     note=
     grep -q 'asks for a new process' "$out"/console-*.log && note=" (was refused a process)"
     if [ -n "${DATA:-}" ]; then
