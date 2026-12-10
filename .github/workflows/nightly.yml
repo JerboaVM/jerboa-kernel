@@ -154,14 +154,16 @@ jobs:
         with:
           go-version-file: .ci/jerboa/go.mod
           cache: false
-      - name: QEMU, toolchain, and jerboa to pull the images
+      - name: Spark, the pinned release, its digest and provenance checked
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/ci/spark.sh .ci/spark
+      - name: Toolchain, and jerboa to pull the images
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 >/dev/null
           rustup show active-toolchain || rustup toolchain install
           make -C .ci/jerboa build BUILD_DIR="$PWD/.ci/bin"
       - name: Every official image at every version, with its own checks
-        run: scripts/official.sh --arch x86_64 --vmm qemu --images .ci/jerboa-images --jerboa .ci/bin --work "$RUNNER_TEMP/official" --keep-going all
+        run: scripts/official.sh --arch x86_64 --spark .ci/spark/spark --images .ci/jerboa-images --jerboa .ci/bin --work "$RUNNER_TEMP/official" --keep-going all
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
