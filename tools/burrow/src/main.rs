@@ -12,6 +12,8 @@ burrow <command> ...
   mkfs IMAGE [options]     make an image
       --size SIZE          bytes, or with K, M, G; default: what --from needs
       --from DIR           fill the image with the contents of DIR
+      --from-tar TAR       fill the image from a POSIX tar archive (- for stdin);
+                           preserves per-file owners unless --owner is given
       --label TEXT         up to 32 bytes
       --uuid HEX           32 hex digits; default: random
       --time SECONDS       every time stamp, in seconds since 1970; default:
@@ -32,6 +34,8 @@ burrow <command> ...
   manifest IMAGE [--json]  what the image runs and how
   dump IMAGE DIR           write everything the image holds under DIR,
                            which must be empty or not exist
+  export IMAGE [TAR]       write everything the image holds as a POSIX tar
+                           archive (stdout when TAR is omitted or -)
   convert TFS IMAGE [options]
                            copy a TFS image or volume of the C kernel into
                            a new Burrow image, and verify the copy; the
@@ -87,6 +91,8 @@ fn mkfs(args: &[String]) -> Result<(), String> {
     };
     let mut m = Manifest::default();
     let mut said = false;
+    let mut explicit_owner = false;
+    let mut stdin_spool: Option<TempFile> = None;
     let pair = |opt: &str, v: &str| -> Result<(u32, u32), String> {
         v.split_once(':')
             .and_then(|(u, g)| Some((u.parse().ok()?, g.parse().ok()?)))
@@ -106,14 +112,30 @@ fn mkfs(args: &[String]) -> Result<(), String> {
             }
             "--size" => b.size = Some(size(value()?)?),
             "--from" => b.from = Some(PathBuf::from(value()?)),
+            "--from-tar" => {
+                let v = value()?;
+                if v == "-" {
+                    let spooled = spool_stdin()?;
+                    b.from_tar = Some(spooled.path.clone());
+                    stdin_spool = Some(spooled);
+                } else {
+                    b.from_tar = Some(PathBuf::from(v));
+                }
+            }
             "--label" => b.label = value()?.clone(),
             "--uuid" => b.uuid = Some(uuid(value()?)?),
             "--time" => b.time = Some(value()?.parse().map_err(|e| format!("--time: {e}"))?),
-            "--owner" => (b.uid, b.gid) = pair("--owner", value()?)?,
+            "--owner" => {
+                (b.uid, b.gid) = pair("--owner", value()?)?;
+                explicit_owner = true;
+            }
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             _ if image.is_none() => image = Some(PathBuf::from(a)),
             _ => return Err(format!("unexpected argument {a:?}")),
         }
+    }
+    if b.from_tar.is_some() && !explicit_owner {
+        b.preserve_owners = true;
     }
     let image = image.ok_or("mkfs needs the image's path")?;
     said |= m != Manifest::default();
@@ -129,16 +151,25 @@ fn mkfs(args: &[String]) -> Result<(), String> {
         b.manifest = Some(m);
     }
     let built = build(&image, &b)?;
-    if let (Some(from), Some(program)) = (
-        &b.from,
-        b.manifest.as_ref().and_then(|m| m.program.as_ref()),
-    ) {
-        let path = from.join(program.trim_start_matches('/'));
-        warn_calls(
-            program,
-            std::fs::metadata(&path).ok().map(|m| m.len()),
-            || std::fs::read(&path).map_err(|e| e.to_string()),
-        );
+    drop(stdin_spool);
+    if let Some(program) = b.manifest.as_ref().and_then(|m| m.program.as_ref()) {
+        if let Some(from) = &b.from {
+            let path = from.join(program.trim_start_matches('/'));
+            warn_calls(
+                program,
+                std::fs::metadata(&path).ok().map(|m| m.len()),
+                || std::fs::read(&path).map_err(|e| e.to_string()),
+            );
+        } else if b.from_tar.is_some() {
+            warn_calls(program, None, || {
+                let mut bytes = Vec::new();
+                let mut limited = Limited { out: &mut bytes };
+                let mut fs = open(&image)?;
+                let ino = burrow::follow(&mut fs, program)?;
+                read_inode(&mut fs, ino, &mut limited)?;
+                Ok(bytes)
+            });
+        }
     }
     println!(
         "{}: {} MiB, {} files, {} directories, {} symlinks, {} bytes of data",
@@ -365,6 +396,30 @@ fn run(args: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
+        Some("export") => {
+            let mut fs = open(image(1)?)?;
+            match args.get(2).map(String::as_str) {
+                None | Some("-") => {
+                    burrow::tar::export(&mut fs, stdout)?;
+                }
+                Some(to) => {
+                    let path = Path::new(to);
+                    let mut file = std::fs::File::create(path)
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                    let done = burrow::tar::export(&mut fs, &mut file)?;
+                    println!(
+                        "{}: {} files, {} directories, {} symlinks, {} more names of files, {} bytes of data",
+                        path.display(),
+                        done.files,
+                        done.directories,
+                        done.symlinks,
+                        done.links,
+                        done.bytes
+                    );
+                }
+            }
+            Ok(())
+        }
         Some("convert") => {
             let mut how = burrow::tfs::Convert::default();
             let mut paths = Vec::new();
@@ -442,6 +497,66 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err(USAGE.into()),
+    }
+}
+
+/// A temporary file removed on drop (used to spool `--from-tar -`).
+struct TempFile {
+    path: PathBuf,
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn spool_stdin() -> Result<TempFile, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let dir = std::env::temp_dir();
+    for _ in 0..64 {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("burrow-stdin-{pid}-{n}.tar"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                let mut stdin = std::io::stdin().lock();
+                if let Err(e) = std::io::copy(&mut stdin, &mut file) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(format!("reading tar from stdin: {e}"));
+                }
+                return Ok(TempFile { path });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("creating temp tar {}: {e}", path.display())),
+        }
+    }
+    Err("could not create temporary file for stdin tar".into())
+}
+
+fn read_inode(
+    fs: &mut jk_core::burrow::Fs,
+    ino: u32,
+    out: &mut dyn std::io::Write,
+) -> Result<(), String> {
+    let mut buf = vec![0u8; 1 << 20];
+    let mut offset = 0;
+    loop {
+        let n = fs
+            .read(ino, offset, &mut buf)
+            .map_err(|e| format!("reading program: {e:?}"))?;
+        if n == 0 {
+            return Ok(());
+        }
+        out.write_all(&buf[..n])
+            .map_err(|e| format!("reading program: {e}"))?;
+        offset += n as u64;
     }
 }
 
