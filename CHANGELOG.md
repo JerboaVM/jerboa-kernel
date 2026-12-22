@@ -5,6 +5,21 @@ shows it; anything not run on a platform is listed as such.
 
 ## Unreleased
 
+## 0.2.1 - 2026-12-22
+
+### burrow
+
+- `burrow export IMAGE [TAR]` writes a Burrow image's filesystem as a POSIX
+  PAX/USTAR tar archive (stdout when omitted or `-`), preserving contents,
+  exact POSIX modes, per-file UID/GID owners, symbolic links, hard links and
+  case-sensitive filenames identically on Linux, macOS and Windows.
+- `burrow mkfs IMAGE --from-tar TAR` (`-` for stdin) builds a Burrow image
+  directly from a POSIX PAX/USTAR tar archive without extracting guest files
+  to the host filesystem, preserving per-file ownership unless `--owner` is
+  explicitly passed. Verified by `cargo test --locked -p jk-core -p burrow`
+  on Linux, macOS ARM64 and Windows 2025, plus the full kernel suite on KVM
+  (x86_64 QEMU/Firecracker) and ARM64 (GICv3 and GICv2).
+
 ## 0.2.0 - 2026-12-08
 
 The kernel on ARM64 hosts whose GIC cannot be a virtual GICv3, and on
