@@ -516,3 +516,367 @@ fn a_dump_writes_nothing_outside_its_directory() {
         assert!(!scratch.path("escaped").exists());
     }
 }
+
+/// Exporting an image to tar and rebuilding from that tar works on every host
+/// OS (including Windows and case-insensitive macOS) and preserves contents,
+/// POSIX modes, per-file owners, symbolic links, hard links, long PAX names,
+/// UTF-8 names and case-sensitive sibling filenames.
+#[test]
+fn tar_export_and_import_round_trip_preserves_everything() {
+    use jk_core::burrow::format::{S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
+
+    let scratch = Scratch::new("tar-roundtrip");
+    let orig = scratch.path("orig.img");
+    build(
+        &orig,
+        &Build {
+            size: Some(16 << 20),
+            ..fixed()
+        },
+    )
+    .unwrap();
+
+    let long_dir = format!(
+        "deep/{}/{}/{}",
+        "a".repeat(45),
+        "b".repeat(45),
+        "c".repeat(45)
+    );
+    let long_file = format!("{long_dir}/long-entry-name.txt");
+    let long_hard = format!("{long_dir}/long-hardlink.txt");
+    let long_target = format!("/opt/{}/target.bin", "t".repeat(120));
+
+    // Populate orig.img directly through Fs so this test works identically on
+    // Windows, macOS (case-insensitive) and Linux, including per-file owners.
+    {
+        let disk = std::sync::Arc::new(burrow::FileDisk::open(&orig, false).unwrap());
+        let mut fs = jk_core::burrow::Fs::mount(disk).unwrap();
+        let t = 1_700_000_000_000_000_000u64;
+
+        let etc = fs
+            .create(ROOT, b"etc", S_IFDIR | 0o755, 0, 0, 0, t)
+            .unwrap();
+        let locked = fs
+            .create(etc, b"locked", S_IFDIR | 0o555, 999, 998, 0, t)
+            .unwrap();
+        let secret = fs
+            .create(locked, b"secret.conf", S_IFREG | 0o440, 999, 998, 0, t)
+            .unwrap();
+        fs.write(secret, 0, b"db_pass=1\n", t).unwrap();
+
+        // Large UID/GID requiring PAX extended header (> 0o7777777).
+        let big_owner = fs
+            .create(
+                etc,
+                b"bigowner.txt",
+                S_IFREG | 0o600,
+                10_000_000,
+                10_000_001,
+                0,
+                t,
+            )
+            .unwrap();
+        fs.write(big_owner, 0, b"pax-owner", t).unwrap();
+
+        // Case-sensitive siblings + setuid bit + UTF-8 filename.
+        let upper = fs
+            .create(ROOT, b"README", S_IFREG | 0o644, 0, 0, 0, t)
+            .unwrap();
+        fs.write(upper, 0, b"UPPER", t).unwrap();
+        let lower = fs
+            .create(ROOT, b"readme", S_IFREG | 0o755, 1000, 1000, 0, t)
+            .unwrap();
+        fs.write(lower, 0, b"lower", t).unwrap();
+        let suid = fs
+            .create(ROOT, b"suid.bin", S_IFREG | 0o4755, 0, 0, 0, t)
+            .unwrap();
+        fs.write(suid, 0, b"\x7fELF", t).unwrap();
+        let utf8 = fs
+            .create(ROOT, "café.txt".as_bytes(), S_IFREG | 0o644, 0, 0, 0, t)
+            .unwrap();
+        fs.write(utf8, 0, b"coffee", t).unwrap();
+
+        // Hard link pair + symlinks (relative, dangling, long PAX target).
+        fs.link(upper, etc, b"README.link", t).unwrap();
+        fs.symlink(ROOT, b"rel-link", b"etc/locked/secret.conf", 999, 998, t)
+            .unwrap();
+        fs.symlink(ROOT, b"long-link", long_target.as_bytes(), 0, 0, t)
+            .unwrap();
+
+        // Deep path > 100 bytes + hard link to that long path.
+        let mut cur = ROOT;
+        for part in long_dir.split('/') {
+            cur = fs
+                .create(cur, part.as_bytes(), S_IFDIR | 0o755, 0, 0, 0, t)
+                .unwrap();
+        }
+        let lf = fs
+            .create(cur, b"long-entry-name.txt", S_IFREG | 0o640, 42, 43, 0, t)
+            .unwrap();
+        fs.write(lf, 0, &pattern(6000, 9), t).unwrap();
+        fs.link(lf, cur, b"long-hardlink.txt", t).unwrap();
+
+        fs.unmount().unwrap();
+    }
+
+    // Export to tar.
+    let tar1 = scratch.path("out1.tar");
+    let mut f = std::fs::File::create(&tar1).unwrap();
+    let exported = burrow::tar::export(&mut open(&orig).unwrap(), &mut f).unwrap();
+    drop(f);
+    assert_eq!(exported.files, 7);
+    assert_eq!(exported.symlinks, 2);
+    assert_eq!(exported.links, 2);
+
+    // Rebuild from tar preserving per-file owners.
+    let rebuilt1 = scratch.path("rebuilt1.img");
+    let built = build(
+        &rebuilt1,
+        &Build {
+            from_tar: Some(tar1.clone()),
+            preserve_owners: true,
+            ..fixed()
+        },
+    )
+    .unwrap();
+    assert_eq!(built.files, 7);
+    assert_eq!(built.symlinks, 2);
+    open(&rebuilt1).unwrap().check().unwrap();
+
+    // Verify every attribute in rebuilt1.
+    let mut fs = open(&rebuilt1).unwrap();
+    assert_eq!(contents(&rebuilt1, "/README"), b"UPPER");
+    assert_eq!(contents(&rebuilt1, "/readme"), b"lower");
+    assert_eq!(contents(&rebuilt1, "/café.txt"), b"coffee");
+    assert_eq!(
+        contents(&rebuilt1, &format!("/{long_file}")),
+        pattern(6000, 9)
+    );
+
+    let locked_ino = resolve(&mut fs, "/etc/locked").unwrap();
+    let locked = fs.getattr(locked_ino).unwrap();
+    assert_eq!(
+        (
+            locked.mode & S_IFMT,
+            locked.mode & 0o7777,
+            locked.uid,
+            locked.gid
+        ),
+        (S_IFDIR, 0o555, 999, 998)
+    );
+
+    let secret_ino = resolve(&mut fs, "/etc/locked/secret.conf").unwrap();
+    let secret = fs.getattr(secret_ino).unwrap();
+    assert_eq!(
+        (secret.mode & 0o7777, secret.uid, secret.gid),
+        (0o440, 999, 998)
+    );
+
+    let big_owner_ino = resolve(&mut fs, "/etc/bigowner.txt").unwrap();
+    let big_owner = fs.getattr(big_owner_ino).unwrap();
+    assert_eq!(
+        (big_owner.mode & 0o7777, big_owner.uid, big_owner.gid),
+        (0o600, 10_000_000, 10_000_001)
+    );
+
+    let suid_ino = resolve(&mut fs, "/suid.bin").unwrap();
+    let suid = fs.getattr(suid_ino).unwrap();
+    assert_eq!(suid.mode & 0o7777, 0o4755);
+
+    // Hard links share an inode.
+    assert_eq!(
+        resolve(&mut fs, "/README").unwrap(),
+        resolve(&mut fs, "/etc/README.link").unwrap()
+    );
+    assert_eq!(
+        resolve(&mut fs, &format!("/{long_file}")).unwrap(),
+        resolve(&mut fs, &format!("/{long_hard}")).unwrap()
+    );
+
+    // Symlinks keep exact target and owner.
+    let rel = resolve(&mut fs, "/rel-link").unwrap();
+    let rel_meta = fs.getattr(rel).unwrap();
+    assert_eq!(
+        (rel_meta.mode & S_IFMT, rel_meta.uid, rel_meta.gid),
+        (S_IFLNK, 999, 998)
+    );
+    assert_eq!(fs.readlink(rel).unwrap(), b"etc/locked/secret.conf");
+
+    let long_lnk = resolve(&mut fs, "/long-link").unwrap();
+    assert_eq!(fs.readlink(long_lnk).unwrap(), long_target.as_bytes());
+    drop(fs);
+
+    // Re-exporting rebuilt1 produces the EXACT same tar bytes, and rebuilding a
+    // second time produces the EXACT same disk image bytes.
+    let tar2 = scratch.path("out2.tar");
+    let mut f2 = std::fs::File::create(&tar2).unwrap();
+    burrow::tar::export(&mut open(&rebuilt1).unwrap(), &mut f2).unwrap();
+    drop(f2);
+    assert_eq!(std::fs::read(&tar1).unwrap(), std::fs::read(&tar2).unwrap());
+
+    let rebuilt2 = scratch.path("rebuilt2.img");
+    build(
+        &rebuilt2,
+        &Build {
+            from_tar: Some(tar2),
+            preserve_owners: true,
+            ..fixed()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(&rebuilt1).unwrap(),
+        std::fs::read(&rebuilt2).unwrap()
+    );
+
+    // With preserve_owners = false (CLI --owner UID:GID), every entry gets the override.
+    let overridden = scratch.path("overridden.img");
+    build(
+        &overridden,
+        &Build {
+            from_tar: Some(tar1),
+            uid: 123,
+            gid: 456,
+            preserve_owners: false,
+            ..fixed()
+        },
+    )
+    .unwrap();
+    let mut fs_ov = open(&overridden).unwrap();
+    let sec_ov_ino = resolve(&mut fs_ov, "/etc/locked/secret.conf").unwrap();
+    let sec_ov = fs_ov.getattr(sec_ov_ino).unwrap();
+    assert_eq!((sec_ov.uid, sec_ov.gid), (123, 456));
+}
+
+#[test]
+fn tar_import_rejects_traversal_and_corrupt_headers() {
+    let scratch = Scratch::new("tar-bad");
+
+    // 1. Corrupt checksum.
+    let bad_chk = scratch.path("bad-chk.tar");
+    let mut blk = [0u8; 512];
+    blk[0..4].copy_from_slice(b"file");
+    blk[148..156].copy_from_slice(b"000000\0 ");
+    std::fs::write(&bad_chk, blk).unwrap();
+    let e = build(
+        &scratch.path("out1.img"),
+        &Build {
+            from_tar: Some(bad_chk),
+            size: Some(8 << 20),
+            ..fixed()
+        },
+    )
+    .unwrap_err();
+    assert!(e.contains("checksum"), "{e}");
+
+    // 2. Path traversal with '..'.
+    let trav = scratch.path("trav.tar");
+    let mut blk = [0u8; 512];
+    let name = b"a/../../escape";
+    blk[..name.len()].copy_from_slice(name);
+    blk[100..108].copy_from_slice(b"0000644\0");
+    blk[108..116].copy_from_slice(b"0000000\0");
+    blk[116..124].copy_from_slice(b"0000000\0");
+    blk[124..136].copy_from_slice(b"00000000000\0");
+    blk[136..148].copy_from_slice(b"00000000000\0");
+    blk[148..156].fill(b' ');
+    blk[156] = b'0';
+    blk[257..263].copy_from_slice(b"ustar\0");
+    blk[263..265].copy_from_slice(b"00");
+    let sum: u32 = blk.iter().map(|b| u32::from(*b)).sum();
+    blk[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    let mut archive = Vec::new();
+    archive.extend_from_slice(&blk);
+    archive.extend_from_slice(&[0u8; 1024]);
+    std::fs::write(&trav, archive).unwrap();
+    let e = build(
+        &scratch.path("out2.img"),
+        &Build {
+            from_tar: Some(trav),
+            size: Some(8 << 20),
+            ..fixed()
+        },
+    )
+    .unwrap_err();
+    assert!(e.contains(".."), "{e}");
+
+    // 3. --from and --from-tar together are rejected.
+    let e = build(
+        &scratch.path("out3.img"),
+        &Build {
+            from: Some(scratch.path("dir")),
+            from_tar: Some(scratch.path("tar")),
+            size: Some(8 << 20),
+            ..fixed()
+        },
+    )
+    .unwrap_err();
+    assert!(e.contains("--from and --from-tar"), "{e}");
+}
+
+#[test]
+fn cli_export_and_mkfs_from_tar_stdin_round_trip() {
+    use std::process::{Command, Stdio};
+
+    let scratch = Scratch::new("cli-tar");
+    let src = scratch.path("src");
+    tree(&src);
+    let orig = scratch.path("orig.img");
+    let bin = env!("CARGO_BIN_EXE_burrow");
+
+    let st = Command::new(bin)
+        .args([
+            "mkfs",
+            orig.to_str().unwrap(),
+            "--from",
+            src.to_str().unwrap(),
+            "--uuid",
+            "07070707070707070707070707070707",
+            "--time",
+            "1700000000",
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    // Export to stdout (`-`).
+    let exported = Command::new(bin)
+        .args(["export", orig.to_str().unwrap(), "-"])
+        .output()
+        .unwrap();
+    assert!(
+        exported.status.success(),
+        "export failed: {}",
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    assert!(!exported.stdout.is_empty());
+
+    // Pipe exported tar into `mkfs --from-tar -`.
+    let rebuilt = scratch.path("rebuilt.img");
+    let mut child = Command::new(bin)
+        .args([
+            "mkfs",
+            rebuilt.to_str().unwrap(),
+            "--from-tar",
+            "-",
+            "--uuid",
+            "07070707070707070707070707070707",
+            "--time",
+            "1700000000",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), &exported.stdout).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "mkfs --from-tar - failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(contents(&rebuilt, "/hello.txt"), b"hello\n");
+    assert_eq!(contents(&rebuilt, "/etc/app/config"), pattern(5000, 1));
+    assert_eq!(contents(&rebuilt, "/big"), pattern(3 << 20 | 123, 2));
+}

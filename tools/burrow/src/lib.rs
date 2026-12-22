@@ -16,6 +16,7 @@ use jk_core::burrow::{FormatOptions, Fs, FsError};
 use jk_core::manifest::{self, Manifest};
 
 pub mod calls;
+pub mod tar;
 pub mod tfs;
 
 /// The root directory's inode.
@@ -114,6 +115,10 @@ pub struct Build {
     pub size: Option<u64>,
     /// The directory whose contents fill the image.
     pub from: Option<PathBuf>,
+    /// A POSIX tar archive whose contents fill the image (mutually exclusive
+    /// with `from`). Preserves modes, symbolic links, hard links and
+    /// case-sensitive names on every host OS.
+    pub from_tar: Option<PathBuf>,
     pub label: String,
     /// `None` draws one at random; a fixed one makes the image a function
     /// of its inputs.
@@ -121,9 +126,13 @@ pub struct Build {
     /// Seconds since 1970 for every time stamp in the image; `None` keeps
     /// each file's own modification time and stamps the rest with now.
     pub time: Option<u64>,
-    /// The owner of every file. Host owners mean nothing in the VM.
+    /// The owner of every file when `preserve_owners` is false. Host owners
+    /// mean nothing in the VM.
     pub uid: u32,
     pub gid: u32,
+    /// When true (used by `--from-tar` without `--owner`), keep each tar
+    /// entry's own `uid` and `gid` instead of applying `(uid, gid)`.
+    pub preserve_owners: bool,
     /// What the image runs; `None` for a volume, which runs nothing.
     pub manifest: Option<Manifest>,
 }
@@ -354,11 +363,15 @@ pub fn build(image: &Path, build: &Build) -> Result<Built, String> {
         // leaves no image behind.
         m.encode().map_err(|e| format!("the manifest: {e:?}"))?;
     }
+    if build.from.is_some() && build.from_tar.is_some() {
+        return Err("--from and --from-tar cannot be used together".into());
+    }
     let fixed = build.size.is_some();
-    let mut size = match (build.size, &build.from) {
-        (Some(size), _) => size,
-        (None, Some(from)) => estimate(from)?,
-        (None, None) => return Err("an empty image needs a size".into()),
+    let mut size = match (build.size, &build.from, &build.from_tar) {
+        (Some(size), _, _) => size,
+        (None, Some(from), _) => estimate(from)?,
+        (None, None, Some(archive)) => tar::estimate(archive)?,
+        (None, None, None) => return Err("an empty image needs a size".into()),
     };
     if size < SIZE_MIN || size % BLOCK as u64 != 0 {
         return Err(format!(
@@ -399,9 +412,16 @@ pub fn build(image: &Path, build: &Build) -> Result<Built, String> {
             links: HashMap::new(),
             built: Built::default(),
         };
-        let filled = match &build.from {
-            Some(from) => filler.directory(from, ROOT),
-            None => Ok(()),
+        let filled = match (&build.from, &build.from_tar) {
+            (Some(from), _) => filler.directory(from, ROOT),
+            (None, Some(archive)) => {
+                let owner_override = (!build.preserve_owners).then_some((build.uid, build.gid));
+                let fixed_time = build.time.map(|_| now_ns);
+                tar::fill(&mut filler.fs, archive, owner_override, fixed_time).map(|b| {
+                    filler.built = b;
+                })
+            }
+            (None, None) => Ok(()),
         };
         let filled = filled.and_then(|()| match &build.manifest {
             Some(m) => runnable(&mut filler.fs, m),
