@@ -73,7 +73,7 @@ impl PosixTimer {
         clock: Clock,
         notify: Notify,
         value: u64,
-        caller: Tid,
+        thread: Option<Tid>,
     ) -> Arc<PosixTimer> {
         Arc::new_cyclic(|me: &Weak<PosixTimer>| {
             let me = me.clone();
@@ -84,7 +84,7 @@ impl PosixTimer {
                 value,
                 process: Arc::downgrade(process),
                 overrun: AtomicU64::new(0),
-                thread: (clock == Clock::ThreadCpu).then_some(caller),
+                thread,
                 cpu: SpinLock::new(CpuState {
                     deadline: 0,
                     interval: 0,

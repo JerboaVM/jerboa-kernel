@@ -68,8 +68,59 @@ fn device(path: &[u8]) -> Option<Arc<dyn File>> {
         // `localhost`, and a program that looks it up at start (PostgreSQL)
         // waits for the question to time out.
         b"/etc/hosts" => Some(Arc::new(devices::Text(hosts()))),
+        // CPU topology and memory summary read by allocators (tcmalloc) and
+        // runtimes (MongoDB, JVM, glibc) when /sys and /proc are not mounted.
+        b"/sys/devices/system/cpu/possible"
+        | b"/sys/devices/system/cpu/online"
+        | b"/sys/devices/system/cpu/present" => Some(Arc::new(devices::Text(cpu_range()))),
+        b"/proc/cpuinfo" => Some(Arc::new(devices::Text(cpuinfo()))),
+        b"/proc/stat" => Some(Arc::new(devices::Text(proc_stat()))),
+        b"/proc/meminfo" => Some(Arc::new(devices::Text(meminfo()))),
         _ => None,
     }
+}
+
+fn cpu_range() -> Vec<u8> {
+    let n = jk_hal::cpu::online().max(1);
+    if n == 1 {
+        b"0\n".to_vec()
+    } else {
+        alloc::format!("0-{}\n", n - 1).into_bytes()
+    }
+}
+
+fn cpuinfo() -> Vec<u8> {
+    let n = jk_hal::cpu::online().max(1);
+    let mut text = Vec::new();
+    for i in 0..n {
+        if i > 0 {
+            text.push(b'\n');
+        }
+        text.extend_from_slice(
+            alloc::format!(
+                "processor\t: {i}\nphysical id\t: 0\nsiblings\t: {n}\ncore id\t\t: {i}\ncpu cores\t: {n}\n"
+            )
+            .as_bytes(),
+        );
+    }
+    text
+}
+
+fn proc_stat() -> Vec<u8> {
+    let n = jk_hal::cpu::online().max(1);
+    let mut text = b"cpu  0 0 0 0 0 0 0 0 0 0\n".to_vec();
+    for i in 0..n {
+        text.extend_from_slice(alloc::format!("cpu{i} 0 0 0 0 0 0 0 0 0 0\n").as_bytes());
+    }
+    text
+}
+
+fn meminfo() -> Vec<u8> {
+    let (total, used) = crate::mm::frames::usage();
+    let page = jk_hal::addr::PAGE_SIZE as u64;
+    let total_kb = (total as u64 * page) / 1024;
+    let free_kb = ((total - used) as u64 * page) / 1024;
+    alloc::format!("MemTotal:       {total_kb:8} kB\nMemFree:        {free_kb:8} kB\nMemAvailable:   {free_kb:8} kB\n").into_bytes()
 }
 
 /// `/etc/hosts`: the loopback as `localhost`, and the machine's name at

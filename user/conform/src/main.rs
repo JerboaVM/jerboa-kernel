@@ -746,6 +746,38 @@ fn time() {
         "clock_getres: nanosecond resolution",
         unsafe { clock_getres(1, &mut res) } == 0 && res.sec == 0 && res.nsec == 1,
     );
+    // Dynamic per-thread and per-process CPU clocks (pthread_getcpuclockid / clock_getcpuclockid).
+    let pid = unsafe { getpid() };
+    let tid_clk = ((!pid) << 3) | 4 | 2;
+    let pid_clk = ((!pid) << 3) | 2;
+    let self_tid_clk = (!0i32 << 3) | 4 | 2;
+    let missing_tid_clk = ((!999_999i32) << 3) | 4 | 2;
+    check(
+        "clock_gettime: dynamic per-thread and per-process CPU clocks work",
+        now(tid_clk).is_some()
+            && now(pid_clk).is_some()
+            && now(self_tid_clk).is_some()
+            && unsafe { clock_getres(tid_clk, &mut res) } == 0
+            && res.nsec == 1,
+    );
+    check(
+        "clock_gettime: invalid or missing dynamic CPU clock is EINVAL",
+        fails(
+            unsafe { clock_gettime(-1, &mut TimeSpec::default()) } as i64,
+            EINVAL,
+        ) && fails(
+            unsafe { clock_gettime(missing_tid_clk, &mut TimeSpec::default()) } as i64,
+            EINVAL,
+        ),
+    );
+    check(
+        "sysfs/procfs: CPU topology and meminfo files are readable",
+        std::fs::read_to_string("/sys/devices/system/cpu/possible")
+            .is_ok_and(|s| s.starts_with('0'))
+            && std::fs::read_to_string("/proc/cpuinfo").is_ok_and(|s| s.contains("processor\t: 0"))
+            && std::fs::read_to_string("/proc/meminfo").is_ok_and(|s| s.contains("MemTotal:"))
+            && std::fs::read_to_string("/proc/stat").is_ok_and(|s| s.contains("cpu0 ")),
+    );
     let (p0, t0) = (now(2).unwrap_or(0), now(3).unwrap_or(0));
     let started = now(1).unwrap_or(0);
     while now(1).unwrap_or(u64::MAX) < started + 20_000_000 {
