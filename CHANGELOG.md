@@ -5,6 +5,21 @@ shows it; anything not run on a platform is listed as such.
 
 ## Unreleased
 
+## 0.2.2 - 2026-12-23
+
+### Kernel
+
+- `clock_gettime`, `clock_getres` and `timer_create` now accept negative
+  dynamic per-thread and per-process CPU clock IDs (`pthread_getcpuclockid`
+  and `clock_getcpuclockid`, Linux `posix-timers.h` encoding), rejecting
+  FD clocks (`which == 3`) and missing TIDs/PIDs with `EINVAL`.
+- Synthesised read-only virtual files `/sys/devices/system/cpu/{possible,online,present}`,
+  `/proc/cpuinfo`, `/proc/stat`, and `/proc/meminfo` from the live online
+  CPU count and physical frame usage so allocators and runtimes (`tcmalloc`,
+  MongoDB 8.x/9.x, JVM, glibc) detect guest topology and memory cleanly.
+  Verified by `user/conform` and by running MongoDB 9.0.9 and 8.3.18
+  (`images/mongodb/check.sh`) end-to-end on KVM.
+
 ## 0.2.1 - 2026-12-22
 
 ### burrow
