@@ -6,7 +6,10 @@ use jk_core::abi::errno::Errno;
 use jk_hal::time::now_ns;
 
 use super::{Caller, SysResult};
-use crate::sched::wait::{self, Wake};
+use crate::sched::{
+    self, Tid,
+    wait::{self, Wake},
+};
 use crate::signal::{self, SI_KERNEL, SIGALRM, SigInfo};
 use crate::time::{self, Periodic};
 use crate::timers::{Notify, PosixTimer};
@@ -62,19 +65,76 @@ pub fn to_deadline(clock: Clock, at: u64) -> Result<u64, Errno> {
     }
 }
 
+/// Dynamic CPU-time clock IDs (`clockid_t < 0`, Linux `posix-timers.h`),
+/// as returned by `pthread_getcpuclockid` and `clock_getcpuclockid`.
+///
+/// Bit layout of a negative signed 32-bit `clockid_t`:
+/// - bits 0..=1: clock subtype (`0` PROF, `1` VIRT, `2` SCHED; `3` is FD)
+/// - bit 2: `1` for per-thread, `0` for per-process
+/// - bits 3..=31: bitwise NOT of the target TID or PID (`0` means caller)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DynamicCpuClock {
+    Thread(Tid),
+    Process(Tid),
+}
+
+fn dynamic_cpu_clock(id: usize) -> Option<DynamicCpuClock> {
+    // clockid_t is a signed 32-bit int; accept both sign-extended and
+    // zero-extended negative 32-bit values in the 64-bit syscall register.
+    let hi = id >> 32;
+    if hi != 0 && hi != 0xffff_ffff {
+        return None;
+    }
+    let raw = id as i32;
+    if raw >= 0 {
+        return None;
+    }
+    const CPUCLOCK_CLOCK_MASK: i32 = 3;
+    const CPUCLOCK_PERTHREAD_MASK: i32 = 4;
+    const CPUCLOCK_MAX: i32 = 3;
+    if (raw & CPUCLOCK_CLOCK_MASK) >= CPUCLOCK_MAX {
+        return None;
+    }
+    let target = !(raw >> 3) as Tid;
+    if raw & CPUCLOCK_PERTHREAD_MASK != 0 {
+        Some(DynamicCpuClock::Thread(target))
+    } else {
+        Some(DynamicCpuClock::Process(target))
+    }
+}
+
+fn dynamic_cpu_time(c: &Caller, dyn_clock: DynamicCpuClock) -> Result<u64, Errno> {
+    match dyn_clock {
+        DynamicCpuClock::Thread(0) => Ok(c.thread.cpu_time()),
+        DynamicCpuClock::Thread(tid) => sched::find(tid).map(|t| t.cpu_time()).ok_or(Errno::EINVAL),
+        DynamicCpuClock::Process(0) => Ok(c.process.cpu_time()),
+        DynamicCpuClock::Process(pid) => crate::process::find(pid)
+            .map(|p| p.cpu_time())
+            .ok_or(Errno::EINVAL),
+    }
+}
+
 pub fn clock_gettime(c: &Caller, id: usize, ts: usize) -> SysResult {
-    let ns = match clock(id)? {
-        Clock::Monotonic => now_ns(),
-        Clock::Realtime => time::realtime_ns(),
-        Clock::ProcessCpu => c.process.cpu_time(),
-        Clock::ThreadCpu => c.thread.cpu_time(),
+    let ns = if let Some(dyn_clock) = dynamic_cpu_clock(id) {
+        dynamic_cpu_time(c, dyn_clock)?
+    } else {
+        match clock(id)? {
+            Clock::Monotonic => now_ns(),
+            Clock::Realtime => time::realtime_ns(),
+            Clock::ProcessCpu => c.process.cpu_time(),
+            Clock::ThreadCpu => c.thread.cpu_time(),
+        }
     };
     uaccess::write_timespec(ts, ns)?;
     Ok(0)
 }
 
-pub fn clock_getres(_c: &Caller, id: usize, ts: usize) -> SysResult {
-    clock(id)?;
+pub fn clock_getres(c: &Caller, id: usize, ts: usize) -> SysResult {
+    if let Some(dyn_clock) = dynamic_cpu_clock(id) {
+        let _ = dynamic_cpu_time(c, dyn_clock)?;
+    } else {
+        clock(id)?;
+    }
     if ts != 0 {
         uaccess::write_timespec(ts, 1)?;
     }
@@ -238,7 +298,22 @@ pub fn timer_create(c: &Caller, clock_id: usize, event: usize, out: usize) -> Sy
     const SIGEV_SIGNAL: u32 = 0;
     const SIGEV_NONE: u32 = 1;
     const SIGEV_THREAD_ID: u32 = 4;
-    let clock = clock(clock_id)?;
+    let (clock, timer_thread) = if let Some(dyn_clock) = dynamic_cpu_clock(clock_id) {
+        match dyn_clock {
+            DynamicCpuClock::Thread(0) => (Clock::ThreadCpu, Some(c.thread.tid)),
+            DynamicCpuClock::Thread(tid) => {
+                c.process.thread(tid).ok_or(Errno::EINVAL)?;
+                (Clock::ThreadCpu, Some(tid))
+            }
+            DynamicCpuClock::Process(0) => (Clock::ProcessCpu, None),
+            DynamicCpuClock::Process(pid) if pid == c.process.pid => (Clock::ProcessCpu, None),
+            DynamicCpuClock::Process(_) => return Err(Errno::EINVAL),
+        }
+    } else {
+        let cl = clock(clock_id)?;
+        let th = (cl == Clock::ThreadCpu).then_some(c.thread.tid);
+        (cl, th)
+    };
     let (notify, value) = if event == 0 {
         (Notify::Process(SIGALRM), None)
     } else {
@@ -268,7 +343,7 @@ pub fn timer_create(c: &Caller, clock_id: usize, event: usize, out: usize) -> Sy
     let id = c.process.timers.create(|id| {
         // With no event the value is the timer's own id.
         let value = value.unwrap_or(id as u64);
-        PosixTimer::new(c.process, id, clock, notify, value, c.thread.tid)
+        PosixTimer::new(c.process, id, clock, notify, value, timer_thread)
     })?;
     if let Err(e) = uaccess::write_u32(out, id as u32) {
         let _ = c.process.timers.delete(id as usize);
