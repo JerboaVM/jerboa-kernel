@@ -4,25 +4,25 @@ version = 4
 
 [[package]]
 name = "burrow"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "jk-core",
 ]
 
 [[package]]
 name = "jk-core"
-version = "0.2.1"
+version = "0.2.2"
 
 [[package]]
 name = "jk-hal"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "jk-core",
 ]
 
 [[package]]
 name = "jk-image"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "jk-hal",
  "jk-kernel",
@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "jk-kernel"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "jk-core",
  "jk-hal",
@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "burrow",
  "jk-core",
