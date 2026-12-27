@@ -2508,6 +2508,19 @@ fn missing<'a>(console: &[String], expect: &[&'a str]) -> Option<&'a str> {
         .copied()
 }
 
+/// What a test needs that the wasm kernel or its host does not have.
+fn not_on_wasm(t: &Test) -> Option<&'static str> {
+    if !t.shares.is_empty() {
+        return Some("the wasm host has no virtio-9p");
+    }
+    if t.program == "reclaim" {
+        return Some("the wasm host has no balloon");
+    }
+    t.name
+        .ends_with("-vdso")
+        .then_some("the wasm kernel's vDSO asks the kernel for the time")
+}
+
 /// A test this machine cannot run: a skip, or with `--strict` a failure,
 /// so that a CI run missing a compiler or a VMM does not pass by running
 /// less.
@@ -2524,10 +2537,15 @@ fn unable(o: &Options, label: &str, why: &str, skipped: &mut u32, failed: &mut u
 pub fn run(o: &Options) -> Result<u8, String> {
     let (mut passed, mut failed, mut skipped) = (0u32, 0u32, 0u32);
     for &arch in &o.archs {
-        let kernel = build_kernel(arch, o.release)?;
+        let wasm = o.vmm == Some(VmmKind::Wasm);
+        let kernel = if wasm {
+            crate::build_wasm_kernel()?
+        } else {
+            build_kernel(arch, o.release)?
+        };
         // An emulated guest is an order of magnitude slower: the other
         // architecture, or this one on a host without KVM (a CI runner).
-        let timeout = Duration::from_secs(if crate::qemu::accelerated(arch) {
+        let timeout = Duration::from_secs(if crate::qemu::accelerated(arch) && !wasm {
             30
         } else {
             120
@@ -2540,7 +2558,12 @@ pub fn run(o: &Options) -> Result<u8, String> {
             let label = format!("{:8} {}", arch.name(), t.name);
             // Another VMM asked for by name cannot stand in: what is tested
             // is how the kernel takes Spark's misbehaving devices.
-            if !t.fault.is_empty() && matches!(o.vmm, Some(VmmKind::Qemu | VmmKind::Firecracker)) {
+            if !t.fault.is_empty()
+                && matches!(
+                    o.vmm,
+                    Some(VmmKind::Qemu | VmmKind::Firecracker | VmmKind::Wasm)
+                )
+            {
                 println!("SKIP  {label}: only Spark makes its devices misbehave");
                 skipped += 1;
                 continue;
@@ -2570,6 +2593,11 @@ pub fn run(o: &Options) -> Result<u8, String> {
                     println!(
                         "SKIP  {label}: Firecracker has no user network, switch, 9p or tested balloon"
                     );
+                    skipped += 1;
+                    continue;
+                }
+                Ok(Vmm::Wasm) if let Some(why) = not_on_wasm(t) => {
+                    println!("SKIP  {label}: {why}");
                     skipped += 1;
                     continue;
                 }
@@ -2855,7 +2883,19 @@ pub fn run(o: &Options) -> Result<u8, String> {
             {
                 Some(format!("console has {bad:?}"))
             } else {
-                missing(&out.console, t.expect)
+                // The wasm kernel has one CPU whatever it is given, and its
+                // return addresses are on a stack of the engine's that it
+                // cannot read.
+                let expect: Vec<&str> = t
+                    .expect
+                    .iter()
+                    .filter(|want| !wasm || **want != "  at 0x")
+                    .map(|want| match *want {
+                        "4 of 4 CPUs online" if wasm => "1 of 1 CPUs online",
+                        want => want,
+                    })
+                    .collect();
+                missing(&out.console, &expect)
                     .map(|want| format!("console lacks {want:?}"))
                     .or(t.control.and_then(|host| {
                         control::missing(&out.heard, host.heard).map(|want| {
@@ -2915,6 +2955,11 @@ pub fn run(o: &Options) -> Result<u8, String> {
             .is_none_or(|f| POWER_CUT.contains(f.as_str()))
         {
             let label = format!("{:8} {POWER_CUT}", arch.name());
+            if wasm {
+                println!("SKIP  {label}: the wasm host keeps no record of writes");
+                skipped += 1;
+                continue;
+            }
             let cannot = matches!(o.vmm, Some(VmmKind::Spark))
                 .then(|| Vmm::choose(o.vmm, arch, true).err())
                 .flatten();

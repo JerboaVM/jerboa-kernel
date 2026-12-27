@@ -54,6 +54,7 @@ slower.
 | `xtask` | Build, run and test driver |
 | `user` | Test programs |
 | `fuzz` | Fuzz targets for what the kernel reads that someone else wrote (`cargo-fuzz`, nightly) |
+| `wasm` | Experimental: the kernel as WebAssembly, its host in JavaScript and its tests |
 | `docs` | Design, debugging, the list of system calls |
 
 ## Licence

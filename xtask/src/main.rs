@@ -234,6 +234,22 @@ pub fn build_kernel(arch: Arch, release: bool) -> Result<PathBuf, String> {
     Ok(boot)
 }
 
+/// The kernel as a WebAssembly module, always optimized. It runs ARM64
+/// programs, on an emulated processor (`wasm/README.md`).
+pub fn build_wasm_kernel() -> Result<PathBuf, String> {
+    let mut c = Command::new("sh");
+    c.arg(root().join("wasm/build.sh"))
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        // Set by rustup for this toolchain's children; the script picks its own.
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env_remove("RUSTC")
+        .env_remove("RUSTDOC")
+        .env_remove("CARGO");
+    run(&mut c)?;
+    Ok(root().join("target/wasm64-unknown-unknown/release/jkernel.wasm"))
+}
+
 /// The C cross compiler for static glibc programs, if it is installed.
 fn glibc_cc(arch: Arch) -> Option<String> {
     let cc = format!("{}-linux-gnu-gcc", arch.name());
@@ -427,9 +443,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     "qemu" => qemu::VmmKind::Qemu,
                     "spark" => qemu::VmmKind::Spark,
                     "firecracker" => qemu::VmmKind::Firecracker,
+                    "wasm" => qemu::VmmKind::Wasm,
                     other => {
                         return Err(format!(
-                            "--vmm: {other:?} is not qemu, spark or firecracker"
+                            "--vmm: {other:?} is not qemu, spark, firecracker or wasm"
                         ));
                     }
                 })
@@ -495,13 +512,15 @@ cargo xtask <command> [options]
   --smp N  --mem MiB          virtual CPUs (4) and memory (256)
   --append 'OPTIONS'          kernel options: trace=sched,syscall,mm,irq,proc,all,echo
                               env.KEY=VALUE  dump
-  --vmm qemu|spark|firecracker
+  --vmm qemu|spark|firecracker|wasm
                               the VMM. Default: QEMU, except for ARM64 VMs with
                               disks, which need Spark (QEMU's ARM64 machine has
                               no message-signalled interrupts under HVF). Spark
                               is ../spark/target/{release,debug}/spark or $JK_SPARK.
                               firecracker: x86_64 on Linux with KVM, version 1.13
                               or later; $JK_FIRECRACKER or firecracker on the path
+                              wasm: test only; the kernel as WebAssembly under
+                              Node 24, with ARM64 programs (wasm/README.md)
                               qemu, ARM64: JK_GIC=2 gives the guest a GICv2, as
                               Spark does on a GIC-400 host (emulated on a Mac)
   --disk IMAGE                run: attach a disk image (repeatable; first is root)
@@ -566,7 +585,10 @@ fn main() -> ExitCode {
         "run" => qemu::run_command(&o),
         "test" => {
             if !rest.iter().any(|a| a == "--arch") {
-                o.archs = Arch::ALL.to_vec();
+                o.archs = match o.vmm {
+                    Some(qemu::VmmKind::Wasm) => vec![Arch::Aarch64],
+                    _ => Arch::ALL.to_vec(),
+                };
             }
             suite::run(&o)
         }

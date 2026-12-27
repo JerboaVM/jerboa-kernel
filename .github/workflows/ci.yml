@@ -1,7 +1,7 @@
 # Every push and pull request: style, host tests on three systems, the
 # kernel and its programs built for both architectures, and the whole
-# suite on real KVM (QEMU and Firecracker), the suite on emulated ARM64,
-# power cuts, fuzzing and an application that ships.
+# suite on real KVM (QEMU and Firecracker), the suite on emulated ARM64
+# and on WebAssembly, power cuts, fuzzing and an application that ships.
 #
 # The tests that need a VMM run in the Debian image of
 # scripts/ci/container.sh, with the runner's /dev/kvm. --strict makes a
@@ -151,6 +151,46 @@ jobs:
           JK_FIRECRACKER: ${{ matrix.firecracker && '/src/.ci/firecracker' || '' }}
           JK_GIC: ${{ matrix.gic || '3' }}
         run: scripts/ci/container.sh cargo xtask test --strict --smp 4 ${{ matrix.args }}
+
+  # The kernel as WebAssembly, on both kinds of host: the suite's tests
+  # with ARM64 programs on its emulated processor. Experimental: no release
+  # has it, and nothing is uploaded (the module links kwemu, which is GPL).
+  wasm:
+    name: suite (wasm, experimental, ${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            wasm/work/kwemu.o
+            wasm/work/kwemu.commit
+          key: kwemu-${{ hashFiles('wasm/kwemu.version', 'wasm/kwemu.sh') }}
+      - name: Toolchain and the ARM64 C compiler
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add wasm32-wasip1
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross >/dev/null ||
+            sudo apt-get install -y -qq --no-install-recommends gcc libc6-dev >/dev/null
+          aarch64-linux-gnu-gcc --version | head -1
+      - name: Clippy
+        run: wasm/build.sh clippy
+      - name: Suite
+        run: cargo xtask test --strict --vmm wasm
+      - name: Floating point and native WebAssembly programs
+        run: wasm/suite.sh
+      - name: Lock files untouched by the build
+        run: git diff --exit-code -- Cargo.lock user/Cargo.lock
 
   powercut:
     strategy:

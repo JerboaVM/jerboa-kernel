@@ -5,6 +5,12 @@ shows it; anything not run on a platform is listed as such.
 
 ## Unreleased
 
+### WebAssembly (experimental)
+
+- The kernel builds as a wasm64 module that runs unmodified ARM64 programs
+  and images under Node, on an emulated processor (`wasm/README.md`). Not in
+  the releases. Verified: `cargo xtask test --vmm wasm`, `wasm/suite.sh`.
+
 ## 0.2.3 - 2026-12-27
 
 ### Kernel
