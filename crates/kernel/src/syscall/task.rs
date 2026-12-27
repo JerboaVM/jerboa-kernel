@@ -31,7 +31,7 @@ pub fn clone(c: &Caller, frame: &TrapFrame, a: [usize; 6]) -> SysResult {
     // The last two arguments come in a different order on each architecture.
     #[cfg(target_arch = "x86_64")]
     let (child_tid, tls) = (a[3], a[4]);
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_family = "wasm"))]
     let (tls, child_tid) = (a[3], a[4]);
 
     let thread_flags = CLONE_VM | CLONE_THREAD | CLONE_SIGHAND;

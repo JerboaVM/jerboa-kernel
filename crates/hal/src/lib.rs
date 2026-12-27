@@ -39,9 +39,24 @@ mod arch;
 #[cfg(target_arch = "x86_64")]
 #[path = "arch/x86_64/mod.rs"]
 mod arch;
+#[cfg(target_family = "wasm")]
+#[path = "arch/wasm/mod.rs"]
+mod arch;
 
 pub use arch::TrapFrame;
 pub use arch::backtrace;
+#[cfg(target_family = "wasm")]
+pub use arch::program;
+
+/// The program serves `port` to the network. A host that publishes ports as
+/// they appear (WebAssembly's) wants to know; the others were told which to
+/// publish.
+pub fn serving(udp: bool, port: u16) {
+    #[cfg(target_family = "wasm")]
+    arch::serving(udp, port);
+    #[cfg(not(target_family = "wasm"))]
+    let _ = (udp, port);
+}
 
 /// Prints to the kernel console.
 #[macro_export]

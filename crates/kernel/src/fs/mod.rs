@@ -56,7 +56,7 @@ pub const O_NONBLOCK: u32 = 0o4000;
 pub const O_CLOEXEC: u32 = 0o2000000;
 #[cfg(target_arch = "x86_64")]
 pub const O_DIRECTORY: u32 = 0o200000;
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_family = "wasm"))]
 pub const O_DIRECTORY: u32 = 0o40000;
 
 /// Something a descriptor can refer to. The defaults describe a file that

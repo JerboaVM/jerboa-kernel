@@ -4,7 +4,7 @@
 #[path = "x86_64.rs"]
 mod imp;
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_family = "wasm"))]
 #[path = "aarch64.rs"]
 mod imp;
 

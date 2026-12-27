@@ -198,7 +198,7 @@ pub fn fcntl(c: &Caller, fd: usize, cmd: usize, arg: usize) -> SysResult {
     // Linux reports files opened on a 64-bit kernel as O_LARGEFILE.
     #[cfg(target_arch = "x86_64")]
     const O_LARGEFILE: u32 = 0o100000;
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_family = "wasm"))]
     const O_LARGEFILE: u32 = 0o400000;
     let files = &c.process.files;
     match cmd {

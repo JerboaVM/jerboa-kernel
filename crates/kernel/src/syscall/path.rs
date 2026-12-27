@@ -34,7 +34,7 @@ const AT_EMPTY_PATH: usize = 0x1000;
 
 #[cfg(target_arch = "x86_64")]
 const O_NOFOLLOW: u32 = 0o400000;
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_family = "wasm"))]
 const O_NOFOLLOW: u32 = 0o100000;
 
 fn read_path(addr: usize) -> Result<Vec<u8>, Errno> {

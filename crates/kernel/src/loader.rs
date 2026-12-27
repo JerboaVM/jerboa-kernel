@@ -17,7 +17,7 @@ use crate::mm::{AddressSpace, Backing, Perm, Place};
 
 #[cfg(target_arch = "x86_64")]
 const MACHINE: Machine = Machine::X86_64;
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_family = "wasm"))]
 const MACHINE: Machine = Machine::Aarch64;
 
 /// Where a program's image is.
@@ -57,13 +57,13 @@ impl Image {
         })
     }
 
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         match self {
             Image::Memory { len, .. } | Image::File { len, .. } => *len,
         }
     }
 
-    fn read(&self, off: usize, buf: &mut [u8]) -> Result<(), LoadError> {
+    pub(crate) fn read(&self, off: usize, buf: &mut [u8]) -> Result<(), LoadError> {
         let end = off
             .checked_add(buf.len())
             .ok_or(LoadError::Elf(ElfError::Truncated))?;
@@ -102,6 +102,9 @@ pub enum LoadError {
     Map(Errno),
     /// Arguments and environment do not fit the stack.
     TooManyArguments,
+    /// A WebAssembly program, which the host does not take or this
+    /// machine does not run.
+    Program,
 }
 
 /// What a loaded program starts with.
@@ -307,6 +310,39 @@ fn map_image(space: &AddressSpace, image: &Image, anywhere: bool) -> Result<Mapp
         bias,
         interpreter,
     })
+}
+
+/// Whether the image is a WebAssembly module and not an ELF file.
+pub fn is_wasm(image: &Image) -> bool {
+    let mut head = [0u8; 4];
+    image.read(0, &mut head).is_ok() && head == *b"\0asm"
+}
+
+/// Loads a WebAssembly program. Only the kernel that is WebAssembly
+/// itself has an engine to run one on.
+#[cfg(target_family = "wasm")]
+pub fn load_wasm(
+    space: &AddressSpace,
+    image: &Image,
+    args: &[String],
+    env: &[String],
+) -> Result<Start, LoadError> {
+    crate::wasi::load(space, image, args, env)?;
+    Ok(Start {
+        entry: 0,
+        sp: 0,
+        sigreturn: 0,
+    })
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn load_wasm(
+    _space: &AddressSpace,
+    _image: &Image,
+    _args: &[String],
+    _env: &[String],
+) -> Result<Start, LoadError> {
+    Err(LoadError::Program)
 }
 
 /// Maps `image` into `space`, with the dynamic loader it names if it

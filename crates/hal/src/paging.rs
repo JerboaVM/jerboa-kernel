@@ -7,6 +7,7 @@
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::addr::{MMIO_BASE, PAGE_SIZE, PhysAddr, USER_END, align_down, align_up};
+#[cfg(not(target_family = "wasm"))]
 use crate::sync::SpinLock;
 use crate::{arch, boot, upcall};
 
@@ -21,6 +22,7 @@ impl Prot {
     /// Reachable from user mode.
     pub const USER: Prot = Prot(8);
     /// Device registers: uncached, never speculated.
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) const DEVICE: Prot = Prot(16);
 
     /// Whether every permission of `other` is in `self`.
@@ -113,6 +115,7 @@ unsafe fn entry<'a>(
 // ---------------------------------------------------------------- kernel
 
 static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(target_family = "wasm"))]
 static KERNEL_LOCK: SpinLock<()> = SpinLock::new(());
 static MMIO_NEXT: AtomicUsize = AtomicUsize::new(MMIO_BASE);
 
@@ -130,6 +133,7 @@ pub(crate) fn init_kernel_root() -> u64 {
 
 /// Maps `len` bytes at `va` to `pa` in the kernel's tables, with 2 MiB and
 /// 1 GiB mappings where alignment and `large` allow.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn kernel_map(va: usize, pa: u64, len: usize, prot: Prot, large: bool) {
     let _guard = KERNEL_LOCK.lock();
     let root = kernel_root();
@@ -181,15 +185,26 @@ impl Mmio {
             !arch::is_ram(start as u64, (start + size) as u64),
             "refusing to map RAM as a device"
         );
+        // On WebAssembly device registers are not memory: every access is
+        // a call to the host, which takes the device's own address.
+        #[cfg(target_family = "wasm")]
+        let va = {
+            let _ = (size, &MMIO_NEXT);
+            start
+        };
         // A guard page between mappings turns an overrun into a fault.
-        let va = MMIO_NEXT.fetch_add(size + PAGE_SIZE, Ordering::Relaxed);
-        kernel_map(
-            va,
-            start as u64,
-            size,
-            Prot::READ | Prot::WRITE | Prot::DEVICE,
-            false,
-        );
+        #[cfg(not(target_family = "wasm"))]
+        let va = {
+            let va = MMIO_NEXT.fetch_add(size + PAGE_SIZE, Ordering::Relaxed);
+            kernel_map(
+                va,
+                start as u64,
+                size,
+                Prot::READ | Prot::WRITE | Prot::DEVICE,
+                false,
+            );
+            va
+        };
         Mmio {
             base: va + (pa.0 as usize - start),
             len,

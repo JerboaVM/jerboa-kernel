@@ -267,7 +267,7 @@ pub fn epoll_create(c: &Caller, flags: Result<usize, Errno>) -> SysResult {
 /// `struct epoll_event` is packed on x86_64 and padded on ARM64.
 #[cfg(target_arch = "x86_64")]
 const EPOLL_EVENT: usize = 12;
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_family = "wasm"))]
 const EPOLL_EVENT: usize = 16;
 const EPOLL_DATA: usize = EPOLL_EVENT - 8;
 

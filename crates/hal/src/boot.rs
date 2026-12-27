@@ -184,6 +184,7 @@ impl Seed {
 /// hexadecimal with `0x`, or decimal): how a loader that has no notion of a
 /// boot module (QEMU's generic loader) says where it put the program. The
 /// range is accepted only if it lies inside `ram`.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn payload_from_cmdline(cmdline: &str, ram: &Regions) -> Option<(PhysAddr, usize)> {
     let number = |s: &str| match s.strip_prefix("0x") {
         Some(hex) => u64::from_str_radix(hex, 16).ok(),

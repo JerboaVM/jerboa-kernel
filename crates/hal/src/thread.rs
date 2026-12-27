@@ -2,13 +2,10 @@
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, Ordering};
 
-use crate::addr::{KSTACK_BASE, PAGE_SIZE, PhysAddr};
-use crate::paging::{self, Prot};
-use crate::sync::SpinLock;
+use crate::addr::{PAGE_SIZE, PhysAddr};
 use crate::{TrapFrame, arch, cpu, upcall};
 
 /// Each stack has a 64 KiB slot: the lower half is never mapped and catches
@@ -18,52 +15,99 @@ pub(crate) const STACK_SLOT: usize = 64 * 1024;
 /// Usable bytes of a kernel stack.
 pub const STACK_SIZE: usize = STACK_SLOT / 2;
 
-static FREE_SLOTS: SpinLock<Vec<usize>> = SpinLock::new(Vec::new());
-static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(not(target_family = "wasm"))]
+mod stacks {
+    use alloc::vec::Vec;
+    use core::sync::atomic::AtomicUsize;
 
-/// A kernel stack. Stacks are recycled, mapped, when dropped: unmapping one
-/// would need every CPU to flush it, for memory the next thread wants back.
-struct KernelStack {
-    slot: usize,
-}
+    use super::*;
+    use crate::addr::KSTACK_BASE;
+    use crate::paging::{self, Prot};
+    use crate::sync::SpinLock;
 
-impl KernelStack {
-    fn new() -> Option<Self> {
-        if let Some(slot) = FREE_SLOTS.lock().pop() {
-            return Some(Self { slot });
+    static FREE_SLOTS: SpinLock<Vec<usize>> = SpinLock::new(Vec::new());
+    static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+    /// A kernel stack. Stacks are recycled, mapped, when dropped: unmapping one
+    /// would need every CPU to flush it, for memory the next thread wants back.
+    pub(super) struct KernelStack {
+        slot: usize,
+    }
+
+    impl KernelStack {
+        pub(super) fn new() -> Option<Self> {
+            if let Some(slot) = FREE_SLOTS.lock().pop() {
+                return Some(Self { slot });
+            }
+            let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
+            let base = KSTACK_BASE + slot * STACK_SLOT + STACK_SLOT - STACK_SIZE;
+            for page in 0..STACK_SIZE / PAGE_SIZE {
+                let Some(PhysAddr(pa)) = upcall::jk_frame_alloc(0) else {
+                    // The pages mapped so far stay mapped in a slot that is never
+                    // reused: a leak of at most one stack under memory exhaustion.
+                    return None;
+                };
+                paging::kernel_map(
+                    base + page * PAGE_SIZE,
+                    pa,
+                    PAGE_SIZE,
+                    Prot::READ | Prot::WRITE,
+                    false,
+                );
+            }
+            Some(Self { slot })
         }
-        let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
-        let base = KSTACK_BASE + slot * STACK_SLOT + STACK_SLOT - STACK_SIZE;
-        for page in 0..STACK_SIZE / PAGE_SIZE {
-            let Some(PhysAddr(pa)) = upcall::jk_frame_alloc(0) else {
-                // The pages mapped so far stay mapped in a slot that is never
-                // reused: a leak of at most one stack under memory exhaustion.
-                return None;
-            };
-            paging::kernel_map(
-                base + page * PAGE_SIZE,
-                pa,
-                PAGE_SIZE,
-                Prot::READ | Prot::WRITE,
-                false,
-            );
+
+        pub(super) fn top(&self) -> usize {
+            KSTACK_BASE + (self.slot + 1) * STACK_SLOT
         }
-        Some(Self { slot })
     }
 
-    fn top(&self) -> usize {
-        KSTACK_BASE + (self.slot + 1) * STACK_SLOT
+    impl Drop for KernelStack {
+        fn drop(&mut self) {
+            FREE_SLOTS.lock().push(self.slot);
+        }
     }
 }
 
-impl Drop for KernelStack {
-    fn drop(&mut self) {
-        FREE_SLOTS.lock().push(self.slot);
+/// On WebAssembly there is no kernel address space to map a stack in: a
+/// stack is a run of frames, with nothing below it to catch an overflow.
+/// It holds only what the compiler keeps in linear memory; return
+/// addresses and most locals are on the engine's own stack.
+#[cfg(target_family = "wasm")]
+mod stacks {
+    use super::*;
+
+    /// 256 KiB.
+    const ORDER: usize = 6;
+
+    pub(super) struct KernelStack {
+        base: PhysAddr,
+    }
+
+    impl KernelStack {
+        pub(super) fn new() -> Option<Self> {
+            Some(Self {
+                base: upcall::jk_frame_alloc(ORDER)?,
+            })
+        }
+
+        pub(super) fn top(&self) -> usize {
+            self.base.0 as usize + (PAGE_SIZE << ORDER)
+        }
+    }
+
+    impl Drop for KernelStack {
+        fn drop(&mut self) {
+            upcall::jk_frame_free(self.base, ORDER);
+        }
     }
 }
+use stacks::KernelStack;
 
 /// A stack for a CPU's boot path, which becomes its idle thread and never
 /// ends. Returns the top of the stack.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn alloc_boot_stack() -> Option<usize> {
     let stack = KernelStack::new()?;
     let top = stack.top();
@@ -148,6 +192,10 @@ impl Drop for Context {
             self.state.load(Ordering::Acquire) == SUSPENDED || self.stack.is_none(),
             "dropping a context that is running"
         );
+        #[cfg(target_family = "wasm")]
+        if self.stack.is_some() {
+            arch::drop_context(*self.sp.get_mut());
+        }
     }
 }
 
