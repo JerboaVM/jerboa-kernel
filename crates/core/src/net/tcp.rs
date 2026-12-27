@@ -658,11 +658,16 @@ impl<P: Payload> Tcb<P> {
         if free < self.mss.min(self.cfg.rcv_buf / 2) {
             free = 0;
         }
-        // What was promised is never taken back.
+        // What was promised is never taken back: scaling rounds the wire value
+        // down to a multiple of `1 << shift`, so `rcv_adv` only moves forward
+        // and never trims bytes already promised to the peer.
         let promised = self.rcv_adv.wrapping_sub(self.rcv_nxt) as usize;
         let shift = self.rcv_wscale;
         let units = (free.max(promised) >> shift).min(0xffff);
-        self.rcv_adv = self.rcv_nxt.wrapping_add((units << shift) as u32);
+        let offered = units << shift;
+        if offered > promised {
+            self.rcv_adv = self.rcv_nxt.wrapping_add(offered as u32);
+        }
         units as u16
     }
 

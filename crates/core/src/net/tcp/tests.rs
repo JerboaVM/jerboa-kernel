@@ -909,3 +909,71 @@ fn a_full_queue_on_the_way_costs_no_timeout() {
         );
     }
 }
+
+#[test]
+fn window_rounding_never_retracts_rcv_adv() {
+    let mut c = cfg();
+    c.rcv_buf = 4096;
+    let mut n = Net::new(c, c);
+    n.secs(1);
+    assert_eq!(n.b.tcb.rcv_wscale, WSCALE);
+    const { assert!(WSCALE > 0) };
+
+    // Send a first segment whose length leaves a non-multiple of `1 << WSCALE`
+    // remaining in the initially advertised 4096-byte window, triggering an
+    // ACK whose scaled window rounds down by `(1 << WSCALE) - 1` bytes.
+    let step = 1usize << WSCALE;
+    let initial_adv = n.b.tcb.rcv_adv;
+    let start_seq = n.b.tcb.rcv_nxt;
+    let initial_wnd = initial_adv.wrapping_sub(start_seq) as usize;
+    assert_eq!(initial_wnd, 4096);
+
+    // Case 1: partial remainder > step (e.g. 2095 bytes left, rounded down to 2048).
+    let first = 2001usize;
+    let mut seg1 = Tcp {
+        src: n.a.port,
+        dst: n.b.port,
+        seq: start_seq,
+        ack: n.b.tcb.snd_nxt,
+        flags: ACK,
+        window: 0xffff,
+        opts: TcpOpts::default(),
+    };
+    let mut delivered = Vec::new();
+    n.b.tcb.input(&seg1, vec![0x11; first], n.now, &mut |p| {
+        delivered.extend(p)
+    });
+    assert_eq!(delivered.len(), first);
+    // Calling window() must not pull rcv_adv back below initial_adv.
+    let _ = n.b.tcb.window();
+    assert_eq!(
+        n.b.tcb.rcv_adv, initial_adv,
+        "rcv_adv shrank after partial receive"
+    );
+
+    // Case 2: remainder < step (127 bytes left, scaled wire units == 0).
+    let second = initial_wnd - first - (step - 1);
+    seg1.seq = start_seq.wrapping_add(first as u32);
+    n.b.tcb.input(&seg1, vec![0x22; second], n.now, &mut |p| {
+        delivered.extend(p)
+    });
+    assert_eq!(delivered.len(), first + second);
+    assert_eq!(n.b.tcb.window(), 0);
+    assert_eq!(
+        n.b.tcb.rcv_adv, initial_adv,
+        "rcv_adv shrank when remaining promised window was smaller than 1 << WSCALE"
+    );
+
+    // An in-flight segment carrying the final `step - 1` (127) promised bytes
+    // must be accepted in full without trimming.
+    let tail = step - 1;
+    seg1.seq = start_seq.wrapping_add((first + second) as u32);
+    n.b.tcb
+        .input(&seg1, vec![0x33; tail], n.now, &mut |p| delivered.extend(p));
+    assert_eq!(
+        delivered.len(),
+        initial_wnd,
+        "trailing promised bytes were trimmed"
+    );
+    assert_eq!(n.b.tcb.rcv_nxt, initial_adv);
+}
