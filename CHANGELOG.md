@@ -5,6 +5,17 @@ shows it; anything not run on a platform is listed as such.
 
 ## Unreleased
 
+## 0.2.3 - 2026-12-27
+
+### Kernel
+
+- Fixed TCP receive window right-edge retraction in `Tcb::window`: when window
+  scaling (`WSCALE`) rounds the advertised window down to a multiple of
+  `1 << rcv_wscale` (128 bytes), `rcv_adv` now only moves forward and never
+  retracts up to 127 already-promised bytes, preventing unnecessary trimming
+  and retransmission of in-flight segments. Verified by `cargo test --locked -p jk-core`
+  (`window_rounding_never_retracts_rcv_adv`) and the full KVM/ARM64/fuzz CI suite.
+
 ## 0.2.2 - 2026-12-23
 
 ### Kernel
