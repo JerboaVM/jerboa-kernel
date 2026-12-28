@@ -299,6 +299,12 @@ fn shootdown(addr: usize) {
     cpu::irq_restore(irq);
 }
 
+/// Nothing to do: x86 TSO keeps page-table writes ordered for the walker.
+pub(crate) fn pte_barrier() {}
+
+/// Nothing to do: x86 TSO keeps new valid PTEs visible to the walker.
+pub(crate) fn pte_publish() {}
+
 /// Removes one page from the TLB of every CPU.
 pub(crate) fn tlb_flush_page(va: usize) {
     shootdown(va);

@@ -265,6 +265,13 @@ pub(crate) fn activate_kernel_only() {
     set_root(&raw const EMPTY_TABLE as u64);
 }
 
+/// Nothing to do: the emulated processor walks the tables in the thread that
+/// wrote them.
+pub(crate) fn pte_barrier() {}
+
+/// Nothing to do, as for `pte_barrier`.
+pub(crate) fn pte_publish() {}
+
 pub(crate) fn tlb_flush_page(va: usize) {
     // SAFETY: the CPU block was initialised at boot.
     unsafe { kw_flush_tlb_range(kw(), va as u64, (va + PAGE_SIZE) as u64) };
