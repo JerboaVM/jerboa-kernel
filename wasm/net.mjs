@@ -462,6 +462,8 @@ export class Router {
           i++;
           continue;
         }
+        const size = { 2: 4, 3: 3 }[frame[i]] ?? 2;
+        if (i + Math.max(size, frame[i + 1] ?? 0) > at + head) break; // cut short
         if (frame[i] === 2) segment.options.mss = v.getUint16(i + 2);
         if (frame[i] === 3) segment.options.scale = Math.min(14, frame[i + 2]);
         i += Math.max(2, frame[i + 1]);
