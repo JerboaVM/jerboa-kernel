@@ -768,6 +768,7 @@ const SLICE: u64 = 200_000;
 pub(crate) unsafe fn enter_user(frame: *const TrapFrame, _stack_top: usize) -> ! {
     // SAFETY: the caller passes a valid frame.
     let mut frame = unsafe { (*frame).clone() };
+    let mut events = 0u32;
     loop {
         cpu::irq_disable();
         thread::before_user_return(&mut frame);
@@ -795,6 +796,7 @@ pub(crate) unsafe fn enter_user(frame: *const TrapFrame, _stack_top: usize) -> !
             (KW_EV_BUDGET | KW_EV_INTERRUPT, ..) => {
                 take_interrupts(frame.pc());
                 breathe();
+                continue;
             }
             (KW_EV_FAULT, access, addr) => upcall::jk_user_fault(
                 &mut frame,
@@ -808,6 +810,14 @@ pub(crate) unsafe fn enter_user(frame: *const TrapFrame, _stack_top: usize) -> !
             (KW_EV_MISALIGNED, ..) => upcall::jk_user_fault(&mut frame, Fault::Alignment),
             // KW_EV_ILLEGAL, and nothing else there is.
             _ => upcall::jk_user_fault(&mut frame, Fault::IllegalInstruction),
+        }
+        // Neither does one that spins on system calls use up its budget:
+        // Go's collector yields until another thread stops, which may wait
+        // for a disk the host has to read. The clock is a call to the
+        // host, so it is read once in a number of events.
+        events = events.wrapping_add(1);
+        if events.is_multiple_of(64) {
+            breathe();
         }
     }
 }
@@ -825,6 +835,8 @@ fn breathe() {
     if now - BREATH.load(Ordering::Relaxed) >= EVERY_NS {
         host::jk_host_wait(0.0);
         BREATH.store(now_ns(), Ordering::Relaxed);
+        // What the host did meanwhile may have raised an interrupt.
+        LOOK.store(true, Ordering::Relaxed);
     }
 }
 
