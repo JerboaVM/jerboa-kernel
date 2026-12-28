@@ -5,6 +5,18 @@ shows it; anything not run on a platform is listed as such.
 
 ## Unreleased
 
+## 0.2.4 - 2026-12-28
+
+### Kernel
+
+- Ordered ARM64 page-table writes before hardware page-table walker accesses
+  and TLB maintenance (`dsb ishst` / `isb` per ARMv8 ARM D5.10.2) in
+  `crates/hal` (`pte_barrier`, `pte_publish`, `tlb_flush_page`,
+  `tlb_flush_all`, `set_ttbr0`, and `build_page_tables`). Fixes an intermittent
+  (~10%) early-boot Level-3 translation fault on ARMv8.0 Cortex-A72 hardware
+  (Raspberry Pi KVM) immediately after `Mmio::map`. Verified with 50/50
+  consecutive boots on Raspberry Pi ARM64 KVM and the full 18-job CI suite.
+
 ## 0.2.3 - 2026-12-27
 
 ### Kernel
