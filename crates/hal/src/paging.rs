@@ -100,7 +100,9 @@ unsafe fn entry<'a>(
             if !create {
                 return None;
             }
-            *e = arch::pte_table(alloc_table()?, user);
+            let child = alloc_table()?;
+            arch::pte_barrier();
+            *e = arch::pte_table(child, user);
         } else if arch::pte_is_leaf(*e, l) {
             return None;
         }
@@ -155,6 +157,7 @@ pub(crate) fn kernel_map(va: usize, pa: u64, len: usize, prot: Prot, large: bool
         va += span(level);
         pa += span(level) as u64;
     }
+    arch::pte_publish();
 }
 
 /// Makes sure the root entry covering `va` exists, so that every user root
@@ -334,6 +337,7 @@ impl PageTable {
         }
         exec_sync(pa.0, prot);
         *e = arch::pte_leaf(pa.0, prot | Prot::USER, 0);
+        arch::pte_publish();
         Ok(())
     }
 
@@ -360,6 +364,7 @@ impl PageTable {
         arch::tlb_flush_page(va);
         exec_sync(pa.0, prot);
         *e = arch::pte_leaf(pa.0, prot | Prot::USER, 0);
+        arch::pte_publish();
         Some(old)
     }
 

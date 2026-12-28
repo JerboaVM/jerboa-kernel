@@ -316,7 +316,7 @@ fn build_page_tables(ram: &Regions, uart_phys: u64) {
     // SAFETY: the new tables map everything this code uses (image, stack in
     // the image's data, direct map) at the addresses it already has.
     unsafe {
-        asm!("msr ttbr1_el1, {}", "isb", "tlbi vmalle1", "dsb nsh", "isb", in(reg) root, options(nostack))
+        asm!("dsb ishst", "msr ttbr1_el1, {}", "isb", "tlbi vmalle1is", "dsb ish", "isb", in(reg) root, options(nostack))
     };
     UART.store(uart.base(), Ordering::Relaxed);
     super::activate_kernel_only();
