@@ -117,7 +117,7 @@ fn set_ttbr0(root: u64) {
         let current: u64;
         asm!("mrs {}, ttbr0_el1", out(reg) current, options(nomem, nostack));
         if current != root {
-            asm!("msr ttbr0_el1, {}", "isb", "tlbi vmalle1", "dsb nsh", "isb", in(reg) root, options(nostack));
+            asm!("dsb ishst", "msr ttbr0_el1, {}", "isb", "tlbi vmalle1", "dsb nsh", "isb", in(reg) root, options(nostack));
         }
     }
 }
@@ -130,11 +130,27 @@ pub(crate) fn activate_kernel_only() {
     set_ttbr0(image_phys(&raw const EMPTY_TABLE as usize));
 }
 
+/// Orders prior page-table writes before a parent descriptor or TLB operation
+/// makes them visible to the hardware page-table walker (ARMv8 D5.10.2).
+pub(crate) fn pte_barrier() {
+    // SAFETY: a memory barrier has no memory safety effect; omitting `nomem`
+    // also prevents the compiler from moving table stores across it.
+    unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) };
+}
+
+/// Ensures newly written valid page-table entries are visible to the hardware
+/// page-table walker before subsequent instructions access the mapped addresses.
+pub(crate) fn pte_publish() {
+    // SAFETY: barriers only; omitting `nomem` keeps PTE stores ordered before
+    // any subsequent access to the new mapping.
+    unsafe { asm!("dsb ishst", "isb", options(nostack, preserves_flags)) };
+}
+
 /// Removes one page from the TLB of every CPU.
 pub(crate) fn tlb_flush_page(va: usize) {
     // SAFETY: a TLB invalidation has no memory safety effect.
     unsafe {
-        asm!("tlbi vae1is, {}", "dsb ish", "isb", in(reg) (va >> 12) as u64, options(nostack))
+        asm!("dsb ishst", "tlbi vae1is, {}", "dsb ish", "isb", in(reg) (va >> 12) as u64, options(nostack))
     };
 }
 
@@ -182,7 +198,15 @@ pub(crate) fn sync_icache(pa: u64) {
 /// Empties the TLB of every CPU.
 pub(crate) fn tlb_flush_all() {
     // SAFETY: as above.
-    unsafe { asm!("tlbi vmalle1is", "dsb ish", "isb", options(nostack)) };
+    unsafe {
+        asm!(
+            "dsb ishst",
+            "tlbi vmalle1is",
+            "dsb ish",
+            "isb",
+            options(nostack)
+        )
+    };
 }
 
 static RAM: Once<Regions> = Once::new();
