@@ -234,14 +234,15 @@ export class Connection {
   }
 }
 
-export const macOf = (addr) => [0x52, 0x54, 0x00, 0x00, 0x02, ip(addr)[3]];
+export const macOf = (addr) => [0x52, 0x54, 0x00, ...ip(addr).slice(1)];
 
 /**
- * The machine's router. network: { addr, mac?, members, find(name) }, the
- * machine's address and the others it reaches: members is a map of address
- * to { mac, deliver(frame) }. deliver(frame) hands it a frame. outside: how
+ * The machine's router. network: { addr, mac?, gateway?, dns?, prefix?,
+ * members, find(name) }, the machine's address, those of its router
+ * (10.0.2.2 and 10.0.2.3 of a /24 if not given) and the others it reaches:
+ * members is a map of address to { mac, deliver(frame) }. deliver(frame) hands it a frame. outside: how
  * it reaches the Internet, or nothing: { connect(connection, addr, port),
- * resolve(name) }. host: how it reaches this computer at the gateway's
+ * send(from, addr, port, bytes, reply), resolve(name) }. host: how it reaches this computer at the gateway's
  * address, or nothing: { connect(connection, port), send(from, port, bytes,
  * reply) }.
  */
@@ -254,8 +255,9 @@ export class Router {
     this.addr = network.addr;
     this.ip = ip(this.addr);
     this.mac = network.mac ?? macOf(this.addr);
-    this.gateway = "10.0.2.2";
-    this.dns = "10.0.2.3";
+    this.gateway = network.gateway ?? "10.0.2.2";
+    this.dns = network.dns ?? "10.0.2.3";
+    this.prefix = network.prefix ?? 24;
     this.connections = new Map();
     this.sockets = new Map();
     this.nextPort = 40000;
@@ -264,7 +266,7 @@ export class Router {
 
   /** What the machine's card needs to know. */
   get card() {
-    return { mac: this.mac, addr: this.addr, prefix: 24, gateway: this.gateway, transmit: (frame) => this.receive(frame) };
+    return { mac: this.mac, addr: this.addr, prefix: this.prefix, gateway: this.gateway, transmit: (frame) => this.receive(frame) };
   }
 
   stop() {
@@ -275,7 +277,7 @@ export class Router {
     for (let i = 0; i < 25000; i++) {
       const port = this.nextPort;
       this.nextPort = port === 64999 ? 40000 : port + 1;
-      if (!this.sockets.has(port) && ![...this.connections.keys()].some((k) => k.startsWith(`10.0.2.2:${port}:`))) return port;
+      if (!this.sockets.has(port) && ![...this.connections.keys()].some((k) => k.startsWith(`${this.gateway}:${port}:`))) return port;
     }
     throw new Error("no port left");
   }
@@ -402,7 +404,9 @@ export class Router {
       const socket = this.sockets.get(port);
       if (socket?.port === from) socket.onmessage(payload);
       else this.host?.send(from, port, payload, (reply) => this.udp(ip(this.gateway), port, from, reply));
-    } else if (to === this.dns && port === 53) this.question(payload, from);
+    } else if (to === this.dns) {
+      if (port === 53) this.question(payload, from);
+    } else this.outside?.send(from, to, port, payload, (addr, port, reply) => this.udp(ip(addr), port, from, reply));
   }
 
   async question(query, from) {

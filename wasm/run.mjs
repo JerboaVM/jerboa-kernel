@@ -99,7 +99,7 @@ if (options.switch) {
   const router = new Router({
     network,
     deliver,
-    outside: options.egress ? internet : undefined,
+    outside: options.egress ? internet() : undefined,
     host: options.loopback ? loopback() : undefined,
   });
   net = router.card;

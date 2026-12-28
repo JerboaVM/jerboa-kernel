@@ -120,7 +120,7 @@ export function switchCable(path, receive) {
 }
 
 /** Joins a connection of the machine (net.mjs) and a socket of this computer. */
-function join(connection, socket) {
+export function join(connection, socket) {
   socket.setNoDelay(true);
   connection.ondata = (bytes) => {
     socket.write(bytes, () => connection.consumed(bytes.length));
@@ -168,11 +168,55 @@ for (const [addr, bits] of [
 ])
   PRIVATE.addSubnet(addr, bits);
 
-/** The Internet, for a machine that may reach it: TCP to public addresses. */
-export const internet = {
+const DATAGRAM_MAX = 1472;
+const QUIET_MS = 120_000;
+
+/** Datagrams of one machine to public addresses: a socket for each port of its. */
+function datagrams() {
+  const sockets = new Map();
+  const sweep = () => {
+    for (const [from, one] of sockets)
+      if (Date.now() - one.used > QUIET_MS) {
+        sockets.delete(from);
+        one.socket.close();
+      }
+  };
+  return {
+    send(from, addr, port, bytes, reply) {
+      if (PRIVATE.check(addr) || !port) return;
+      let one = sockets.get(from);
+      if (!one) {
+        sweep();
+        if (sockets.size >= 1024) return;
+        const socket = dgram.createSocket("udp4");
+        one = { socket, asked: new Set() };
+        // Only those the machine wrote to may write to it. What does not
+        // fit its network's packets is lost.
+        socket.on("message", (bytes, { address, port }) => {
+          if (one.asked.has(`${address}:${port}`) && bytes.length <= DATAGRAM_MAX) reply(address, port, bytes);
+        });
+        socket.on("error", () => {});
+        socket.unref();
+        sockets.set(from, one);
+      }
+      one.used = Date.now();
+      if (one.asked.size >= 4096) one.asked.clear();
+      one.asked.add(`${addr}:${port}`);
+      one.socket.send(bytes, port, addr);
+    },
+    close() {
+      for (const { socket } of sockets.values()) socket.close();
+      sockets.clear();
+    },
+  };
+}
+
+/** The Internet, for a machine that may reach it: only public addresses. */
+export const internet = () => ({
+  ...datagrams(),
   resolve: async (name) => (await dns.resolve4(name)).filter((addr) => !PRIVATE.check(addr)),
   connect: (connection, addr, port) => (PRIVATE.check(addr) ? connection.refuse() : dial(connection, addr, port)),
-};
+});
 
 /** This computer's loopback, for a machine that may reach it. */
 export function loopback() {
