@@ -5,6 +5,8 @@ shows it; anything not run on a platform is listed as such.
 
 ## Unreleased
 
+## 0.2.5 - 2026-12-29
+
 ### Kernel
 
 - Writes through a descriptor with `O_SYNC` or `O_DSYNC` are durable when they
