@@ -56,6 +56,12 @@ shows it; anything not run on a platform is listed as such.
   loaded host, the kernel died of a general protection fault. Verified by
   300 ms of delay put there: every boot failed, and none does.
 
+### WebAssembly (experimental)
+
+- The kernel builds as a wasm64 module that runs unmodified ARM64 programs
+  and images under Node, on an emulated processor (`wasm/README.md`). Not in
+  the releases. Verified: `cargo xtask test --vmm wasm`, `wasm/suite.sh`.
+
 ## 0.2.4 - 2026-12-28
 
 ### Kernel

@@ -297,7 +297,7 @@ fn call(sys: Sys, a: [usize; 6], c: &Caller) -> SysResult {
         Sys::PidfdOpen => sig::pidfd_open(c, a[0], a[1]),
         Sys::PidfdSendSignal => sig::pidfd_send_signal(c, a[0], a[1], a[2], a[3]),
         Sys::Waitid => task::waitid(c, a[0], a[1], a[2], a[3], a[4]),
-        Sys::Clone3 | Sys::Rseq => Err(Errno::ENOSYS),
+        Sys::Clone3 | Sys::Rseq | Sys::GetMempolicy => Err(Errno::ENOSYS),
         Sys::Futex => task::futex(c, a),
         Sys::SetTidAddress => {
             c.thread.user.clear_tid.store(a[0], Ordering::Release);

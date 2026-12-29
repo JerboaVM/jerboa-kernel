@@ -39,6 +39,8 @@ pub mod timers;
 pub mod trap;
 pub mod uaccess;
 mod vdso;
+#[cfg(target_family = "wasm")]
+pub mod wasi;
 
 /// What the kernel command line asks for.
 struct Options {
@@ -304,7 +306,15 @@ fn start_program(payload: Option<loader::Image>) {
     let space = mm::AddressSpace::new(layout).expect("no memory for the program's address space");
     let mut seed = [0u8; 16];
     random::fill(&mut seed);
-    let start = match loader::load(&space, image, &args, &env, seed) {
+    // A program that is WebAssembly itself has no registers to start with:
+    // the host runs its entry.
+    let native = loader::is_wasm(&image);
+    let loaded = if native {
+        loader::load_wasm(&space, &image, &args, &env)
+    } else {
+        loader::load(&space, image, &args, &env, seed)
+    };
+    let start = match loaded {
         Ok(start) => start,
         Err(e) => {
             report!(crate::log::ERR, "cannot run {name}: {e:?}");
@@ -332,7 +342,13 @@ fn start_program(payload: Option<loader::Image>) {
             tls: None,
             inherit: false,
         },
-        move || jk_hal::thread::enter_user(&frame),
+        move || {
+            #[cfg(target_family = "wasm")]
+            if native {
+                wasi::run()
+            }
+            jk_hal::thread::enter_user(&frame)
+        },
     );
     assert!(main.is_some(), "no memory for the program's first thread");
     control::started(&running);

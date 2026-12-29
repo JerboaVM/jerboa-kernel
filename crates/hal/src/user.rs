@@ -24,7 +24,7 @@ pub fn copy_in(dst: &mut [u8], src: usize) -> Result<(), BadAddress> {
     check(src, dst.len())?;
     // SAFETY: the user range is below `USER_END`, the kernel buffer is valid
     // for writes, and `copy_user` turns faults into a non-zero result.
-    let failed = unsafe { arch::copy_user(dst.as_mut_ptr(), src as *const u8, dst.len()) };
+    let failed = unsafe { from_user(dst.as_mut_ptr(), src, dst.len()) };
     if failed == 0 { Ok(()) } else { Err(BadAddress) }
 }
 
@@ -69,7 +69,7 @@ pub fn compare_exchange_u32(addr: usize, expected: u32, new: u32) -> Result<u32,
 pub fn copy_out(dst: usize, src: &[u8]) -> Result<(), BadAddress> {
     check(dst, src.len())?;
     // SAFETY: as in `copy_in`, in the other direction.
-    let failed = unsafe { arch::copy_user(dst as *mut u8, src.as_ptr(), src.len()) };
+    let failed = unsafe { to_user(dst, src.as_ptr(), src.len()) };
     if failed == 0 { Ok(()) } else { Err(BadAddress) }
 }
 
@@ -91,7 +91,7 @@ pub fn copy_in_frame(pa: PhysAddr, off: usize, src: usize, len: usize) -> Result
     // the caller holds; the user range is below `USER_END` and faults in
     // it are turned into a non-zero result. Nothing borrows the frame as
     // a Rust reference, so a concurrent reader sees bytes, old or new.
-    let failed = unsafe { arch::copy_user(pa.as_ptr::<u8>().add(off), src as *const u8, len) };
+    let failed = unsafe { from_user(pa.as_ptr::<u8>().add(off), src, len) };
     if failed == 0 { Ok(()) } else { Err(BadAddress) }
 }
 
@@ -101,6 +101,30 @@ pub fn copy_out_frame(dst: usize, pa: PhysAddr, off: usize, len: usize) -> Resul
     check_frame(pa, off, len);
     check(dst, len)?;
     // SAFETY: as in `copy_in_frame`, in the other direction.
-    let failed = unsafe { arch::copy_user(dst as *mut u8, pa.as_ptr::<u8>().add(off), len) };
+    let failed = unsafe { to_user(dst, pa.as_ptr::<u8>().add(off), len) };
     if failed == 0 { Ok(()) } else { Err(BadAddress) }
 }
+
+/// Copies from the application. Returns 0, or non-zero when an access
+/// faulted and could not be resolved.
+///
+/// # Safety
+/// `dst` is valid for `len` bytes and `src..src + len` is below `USER_END`.
+#[cfg(not(target_family = "wasm"))]
+unsafe fn from_user(dst: *mut u8, src: usize, len: usize) -> usize {
+    // SAFETY: the caller's contract; faults are fixed up.
+    unsafe { arch::copy_user(dst, src as *const u8, len) }
+}
+
+/// Copies to the application; as [`from_user`], in the other direction.
+#[cfg(not(target_family = "wasm"))]
+unsafe fn to_user(dst: usize, src: *const u8, len: usize) -> usize {
+    // SAFETY: the caller's contract; faults are fixed up.
+    unsafe { arch::copy_user(dst as *mut u8, src, len) }
+}
+
+// On WebAssembly the application's memory is not in the kernel's address
+// space: the copy walks the page table, so it must know which side is the
+// application's.
+#[cfg(target_family = "wasm")]
+use arch::{from_user, to_user};

@@ -15,7 +15,12 @@ pub const PAGE_SHIFT: usize = 12;
 /// First address the application cannot map.
 pub const USER_END: usize = 0x0000_7fff_ffff_f000;
 /// Where physical address 0 appears in kernel space.
+#[cfg(not(target_family = "wasm"))]
 pub const PHYS_OFFSET: usize = 0xffff_8000_0000_0000;
+/// On WebAssembly the kernel has one address space, the module's linear
+/// memory, and a physical address is an address in it.
+#[cfg(target_family = "wasm")]
+pub const PHYS_OFFSET: usize = 0;
 /// Start of the kernel stack area.
 pub const KSTACK_BASE: usize = 0xffff_c000_0000_0000;
 /// Start of the area device registers are mapped in.

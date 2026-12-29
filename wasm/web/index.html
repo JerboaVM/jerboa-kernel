@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jerboa kernel in WebAssembly</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f6f5f2; --fg: #1c1b19; --dim: #6b6862; --line: #d9d6cf; --term: #16181c; --termfg: #d8dce3; --accent: #b4541f; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #121315; --fg: #e6e4df; --dim: #96928a; --line: #2c2e33; --term: #0b0c0e; --accent: #e08a4f; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.5 system-ui, sans-serif; }
+  main { max-width: 980px; margin: 0 auto; padding: 24px 16px 40px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  p { margin: 0 0 16px; color: var(--dim); }
+  form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; align-items: end; margin-bottom: 12px; }
+  label { display: grid; gap: 4px; font-size: 13px; color: var(--dim); }
+  select, input, button { font: inherit; padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--fg); min-width: 0; }
+  button { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  pre { margin: 0; padding: 14px; background: var(--term); color: var(--termfg); border-radius: 8px; font: 13px/1.45 ui-monospace, Menlo, monospace; height: 60vh; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+  #status { margin: 10px 0 0; font-size: 13px; color: var(--dim); min-height: 1.5em; }
+</style>
+<main>
+  <h1>Jerboa kernel in WebAssembly</h1>
+  <p>The kernel is a wasm64 module. The program is an unmodified static ARM64 Linux executable, run on an emulated processor linked into the kernel. Nothing leaves this page.</p>
+  <form id="form">
+    <label>Program
+      <select id="program"></select>
+    </label>
+    <label>Or a file of yours
+      <input id="file" type="file">
+    </label>
+    <label>Arguments
+      <input id="args" value="one two" spellcheck="false">
+    </label>
+    <label>Kernel options
+      <input id="options" value="env.GREETING=hola" spellcheck="false">
+    </label>
+    <button id="go">Run</button>
+  </form>
+  <pre id="out"></pre>
+  <div id="status"></div>
+</main>
+<script type="module">
+  import { missing, run } from "../host.mjs";
+
+  const $ = (id) => document.getElementById(id);
+  const programs = ["hello-std", "threads", "signals", "events", "conform", "forks", "shmem", "net", "usock", "bench"];
+  for (const name of programs) $("program").add(new Option(name, name));
+  const defaults = { forks: ["fork=64", ""], shmem: ["fork=64", ""], "hello-std": ["env.GREETING=hola", "one two"] };
+  $("program").onchange = () => {
+    const [options, args] = defaults[$("program").value] ?? ["", ""];
+    $("options").value = options;
+    $("args").value = args;
+  };
+
+  const lacks = missing();
+  if (lacks.length) {
+    $("status").textContent = `This browser lacks ${lacks.join(" and ")}.`;
+    $("go").disabled = true;
+  }
+
+  let kernel;
+  const decoder = new TextDecoder();
+  $("form").onsubmit = async (event) => {
+    event.preventDefault();
+    $("go").disabled = true;
+    $("out").textContent = "";
+    $("status").textContent = "Loading…";
+    try {
+      kernel ??= await WebAssembly.compileStreaming(fetch("dist/jkernel.wasm"));
+      const file = $("file").files[0];
+      const name = file ? file.name : $("program").value;
+      const program = new Uint8Array(
+        file ? await file.arrayBuffer() : await (await fetch(`dist/${name}`)).arrayBuffer(),
+      );
+      $("status").textContent = "Running…";
+      const { code, error, stats } = await run({
+        kernel,
+        program,
+        cmdline: `${$("options").value} -- ${name} ${$("args").value}`,
+        write(bytes) {
+          const out = $("out");
+          out.append(decoder.decode(bytes, { stream: true }));
+          out.scrollTop = out.scrollHeight;
+        },
+      });
+      $("status").textContent =
+        (error ? `Kernel trap: ${error}. ` : `Exit status ${code}. `) +
+        `Ran for ${stats.runMs.toFixed(0)} ms, ${stats.switches} thread switches.`;
+      window.lastRun = { code, error: error && String(error), stats };
+    } catch (e) {
+      $("status").textContent = String(e);
+    }
+    $("go").disabled = false;
+  };
+</script>
+</html>

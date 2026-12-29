@@ -10,7 +10,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 - **partial**: works for the common cases; the note says what is missing.
 - **stub**: accepted and answered with a fixed result; the note says which.
 
-225 calls: 126 full, 88 partial, 11 stubs.
+226 calls: 126 full, 88 partial, 12 stubs.
 
 | Call | x86_64 | ARM64 | Level | Note |
 |---|---|---|---|---|
@@ -167,6 +167,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `set_robust_list` | 273 | 99 | partial | locks of a dying thread are released with FUTEX_OWNER_DIED; priority-inheriting locks are not woken |
 | `get_robust_list` | 274 | 100 | partial | the calling thread only |
 | `rseq` | 334 | 293 | stub | ENOSYS: restartable sequences are optional |
+| `get_mempolicy` | 239 | 236 | stub | ENOSYS: one NUMA node, as Linux built without NUMA |
 | `getpid` | 39 | 172 | full |  |
 | `getppid` | 110 | 173 | full | 0 for the application: it has no parent |
 | `gettid` | 186 | 178 | full |  |

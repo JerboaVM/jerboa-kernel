@@ -1,0 +1,11 @@
+[package]
+name = "cpubench"
+description = "Benchmarks of pure computation: what the processor, not the kernel, decides."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]

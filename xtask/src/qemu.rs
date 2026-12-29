@@ -48,6 +48,7 @@ pub enum VmmKind {
     Qemu,
     Spark,
     Firecracker,
+    Wasm,
 }
 
 /// The VMM a VM runs on.
@@ -58,6 +59,9 @@ pub enum Vmm {
     /// The path of a Firecracker binary, which starts VMs on Linux with
     /// KVM and has PCI (1.13 and later).
     Firecracker(PathBuf),
+    /// No VM: the kernel as a WebAssembly module, with `wasm/run.mjs`
+    /// under Node for its machine.
+    Wasm,
 }
 
 impl Vmm {
@@ -73,6 +77,8 @@ impl Vmm {
         match asked {
             Some(VmmKind::Qemu) => Ok(Vmm::Qemu),
             Some(VmmKind::Firecracker) => firecracker(arch).map(Vmm::Firecracker),
+            Some(VmmKind::Wasm) if arch == Arch::Aarch64 => Ok(Vmm::Wasm),
+            Some(VmmKind::Wasm) => Err("the wasm kernel runs ARM64 programs only".into()),
             None if !needs_spark => Ok(Vmm::Qemu),
             _ if arch != Arch::host() => Err(format!(
                 "Spark only runs {} guests here",
@@ -257,7 +263,52 @@ impl Vm<'_> {
             Vmm::Qemu => self.qemu(),
             Vmm::Spark(spark) => self.spark(spark),
             Vmm::Firecracker(firecracker) => self.firecracker(firecracker),
+            Vmm::Wasm => self.wasm(),
         }
+    }
+
+    /// The machine of `wasm/run.mjs`: one CPU, the contract's disks, card
+    /// and control channel, and no folders of the host.
+    fn wasm(&self) -> Result<Command, String> {
+        use crate::netpeer::Link;
+        if !self.shares.is_empty() {
+            return Err("the wasm host has no virtio-9p".into());
+        }
+        let mut c = Command::new("node");
+        c.arg(root().join("wasm/run.mjs"))
+            .arg("--kernel")
+            .arg(self.kernel)
+            .args(["--mem", &self.mem_mib.to_string(), "--write"]);
+        for disk in self.disks {
+            c.arg("--disk").arg(disk);
+        }
+        if self.control().is_some() {
+            c.arg("--control").arg(self.control_socket());
+        }
+        if let Some(card) = &self.net {
+            let mac = card.mac.map(|b| format!("{b:02x}")).join(":");
+            c.args(["--mac", &mac]);
+            match &card.link {
+                Link::User { forward } => {
+                    c.arg("--loopback");
+                    for f in forward {
+                        if f.udp {
+                            return Err("the wasm host forwards TCP only".into());
+                        }
+                        c.args(["-p", &format!("{}:{}", f.host, f.guest)]);
+                    }
+                }
+                Link::Switch(socket) => {
+                    c.arg("--switch").arg(socket);
+                }
+                Link::Tap(_) => return Err("the wasm host has no tap devices".into()),
+            }
+        }
+        if let Some(payload) = self.payload {
+            c.arg(payload);
+        }
+        c.arg("--").arg(self.cmdline("")?);
+        Ok(c)
     }
 
     /// Firecracker with its devices on PCI, configured from a file. Its
@@ -618,7 +669,7 @@ impl Vm<'_> {
                 class: jk_core::control::MOUNT_VOLUME,
                 read_only: false,
                 // Firecracker puts devices in slots of its own choosing.
-                slot: if i % 2 == 0 && matches!(self.vmm, Vmm::Qemu) {
+                slot: if i % 2 == 0 && matches!(self.vmm, Vmm::Qemu | Vmm::Wasm) {
                     DISK_SLOT + 1 + i as u8
                 } else {
                     0

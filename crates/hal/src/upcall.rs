@@ -50,6 +50,14 @@ unsafe extern "Rust" {
     /// with interrupts off once there is nothing left to do (reschedule,
     /// deliver a signal).
     pub safe fn jk_user_return(frame: &mut TrapFrame);
+    /// A call of a WebAssembly program: the function's number (see
+    /// `program`) and its arguments. Interrupts are on.
+    #[cfg(target_family = "wasm")]
+    pub safe fn jk_program_call(number: usize, args: &[u64]) -> i64;
+    /// Called with interrupts on now and then before a return to such a
+    /// program: as [`jk_user_return`].
+    #[cfg(target_family = "wasm")]
+    pub safe fn jk_program_return();
     /// The timer of this CPU fired. Interrupts are off.
     pub safe fn jk_timer();
     /// A device interrupt. Interrupts are off.

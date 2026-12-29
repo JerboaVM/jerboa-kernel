@@ -42,6 +42,18 @@ fn jk_user_return(frame: &mut TrapFrame) {
     jk_kernel::trap::user_return(frame)
 }
 
+#[cfg(target_family = "wasm")]
+#[unsafe(no_mangle)]
+fn jk_program_call(number: usize, args: &[u64]) -> i64 {
+    jk_kernel::wasi::call(number, args)
+}
+
+#[cfg(target_family = "wasm")]
+#[unsafe(no_mangle)]
+fn jk_program_return() {
+    jk_kernel::wasi::before_return()
+}
+
 #[unsafe(no_mangle)]
 fn jk_timer() {
     jk_kernel::trap::timer()

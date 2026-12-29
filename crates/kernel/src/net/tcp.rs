@@ -375,6 +375,10 @@ impl TcpSock {
             queue: VecDeque::new(),
             pending: 0,
         });
+        // Not one for the program's own use, on the loopback.
+        if inner.local.0[0] != 127 {
+            jk_hal::serving(false, inner.local.1);
+        }
         Ok(())
     }
 

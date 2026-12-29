@@ -19,6 +19,10 @@ name = "conform"
 version = "0.1.0"
 
 [[package]]
+name = "cpubench"
+version = "0.1.0"
+
+[[package]]
 name = "ctl"
 version = "0.1.0"
 
@@ -36,6 +40,10 @@ version = "0.1.0"
 
 [[package]]
 name = "forks"
+version = "0.1.0"
+
+[[package]]
+name = "fpcheck"
 version = "0.1.0"
 
 [[package]]
@@ -108,4 +116,8 @@ version = "0.1.0"
 
 [[package]]
 name = "usock"
+version = "0.1.0"
+
+[[package]]
+name = "wasi"
 version = "0.1.0"

@@ -147,6 +147,7 @@ impl UdpSock {
     }
 
     pub fn bind(self: &Arc<Self>, addr: Ip4, port: u16) -> Result<(), Errno> {
+        let asked = port != 0;
         if addr != ANY && addr != [255; 4] && !super::is_local(addr) {
             return Err(Errno::EADDRNOTAVAIL);
         }
@@ -174,6 +175,11 @@ impl UdpSock {
         socks.entry(port).or_default().push(self.clone());
         inner.local = (addr, port);
         inner.bound = true;
+        // A port the program chose is one others are to know; one it was
+        // given, or on the loopback, is for its own use.
+        if asked && addr[0] != 127 {
+            jk_hal::serving(true, port);
+        }
         Ok(())
     }
 

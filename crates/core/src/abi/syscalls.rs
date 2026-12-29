@@ -205,6 +205,7 @@ syscalls! {
     SetRobustList, "set_robust_list", Some(273), Some(99), Partial, "locks of a dying thread are released with FUTEX_OWNER_DIED; priority-inheriting locks are not woken";
     GetRobustList, "get_robust_list", Some(274), Some(100), Partial, "the calling thread only";
     Rseq, "rseq", Some(334), Some(293), Stub, "ENOSYS: restartable sequences are optional";
+    GetMempolicy, "get_mempolicy", Some(239), Some(236), Stub, "ENOSYS: one NUMA node, as Linux built without NUMA";
     Getpid, "getpid", Some(39), Some(172), Full, "";
     Getppid, "getppid", Some(110), Some(173), Full, "0 for the application: it has no parent";
     Gettid, "gettid", Some(186), Some(178), Full, "";
