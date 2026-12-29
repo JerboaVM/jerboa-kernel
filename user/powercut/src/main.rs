@@ -18,7 +18,7 @@ mod model;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
 use model::{LEDGER, LEDGER_LEN, LEDGER_MAGIC, Model, NOISE, NOISE_SEED, Step, fill};
@@ -28,7 +28,18 @@ unsafe extern "C" {
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     fn msync(addr: *mut u8, len: usize, flags: i32) -> i32;
     fn munmap(addr: *mut u8, len: usize) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
 }
+
+const F_SETFL: i32 = 4;
+const EINVAL: i32 = 22;
+const O_DSYNC: i32 = 0o10000;
+const O_SYNC: i32 = 0o4010000;
+const O_DIRECT: i32 = if cfg!(target_arch = "x86_64") {
+    0o40000
+} else {
+    0o200000
+};
 
 const PROT_READ_WRITE: i32 = 3;
 const MAP_SHARED: i32 = 1;
@@ -64,6 +75,29 @@ fn rewrite_mapped(file: &File, data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Writes `data` over the start of the file with `O_DIRECT`, set on the
+/// open file as MySQL does, and does not sync it. Linux refuses what is
+/// not aligned, and promises less: there it is written and synced.
+fn rewrite_direct(file: &File, data: &[u8]) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let set = |flags: i32| {
+        // SAFETY: a descriptor and numbers.
+        match unsafe { fcntl(file.as_raw_fd(), F_SETFL, flags) } {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    };
+    set(O_DIRECT)?;
+    match file.write_all_at(data, 0) {
+        Err(e) if e.raw_os_error() == Some(EINVAL) => {
+            set(0)?;
+            file.write_all_at(data, 0)?;
+            file.sync_data()
+        }
+        done => done,
+    }
+}
+
 fn stream(seed: u64, from: u64, to: u64) -> Vec<u8> {
     let mut data = vec![0; (to - from) as usize];
     fill(seed, from, &mut data);
@@ -96,9 +130,15 @@ fn run(dir: &Path, steps: u64, seed: u64) -> std::io::Result<()> {
             }
             Step::Append { name, to } => {
                 let state = model.files[name];
-                let mut file = OpenOptions::new().append(true).open(dir.join(name))?;
+                let flags = if to % 2 == 1 { O_SYNC } else { 0 };
+                let mut file = OpenOptions::new()
+                    .append(true)
+                    .custom_flags(flags)
+                    .open(dir.join(name))?;
                 file.write_all(&stream(state.seed, state.len, *to))?;
-                file.sync_all()?;
+                if flags == 0 {
+                    file.sync_all()?;
+                }
             }
             Step::Rewrite { name, seed } => {
                 let file = OpenOptions::new()
@@ -109,6 +149,14 @@ fn run(dir: &Path, steps: u64, seed: u64) -> std::io::Result<()> {
                 // Half of them through a mapping of the file.
                 if seed % 2 == 1 && !data.is_empty() {
                     rewrite_mapped(&file, &data)?;
+                } else if seed % 8 == 2 {
+                    let file = OpenOptions::new()
+                        .write(true)
+                        .custom_flags(O_DSYNC)
+                        .open(dir.join(name))?;
+                    file.write_all_at(&data, 0)?;
+                } else if seed % 8 == 4 {
+                    rewrite_direct(&file, &data)?;
                 } else {
                     file.write_all_at(&data, 0)?;
                     file.sync_data()?;

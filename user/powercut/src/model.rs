@@ -57,10 +57,12 @@ pub struct FileState {
 pub enum Step {
     /// A new file, written whole. `fsync` of the file.
     Create { name: String, seed: u64, len: u64 },
-    /// More of the file's stream at its end. `fsync` of the file.
+    /// More of the file's stream at its end. `fsync` of the file, or a
+    /// file opened with `O_SYNC` when the new length is odd.
     Append { name: String, to: u64 },
-    /// Another stream over the same length. `fdatasync`, or `msync` of a
-    /// shared mapping when the seed is odd.
+    /// Another stream over the same length. `msync` of a shared mapping
+    /// when the seed is odd; if not `fdatasync`, or `O_DSYNC` or
+    /// `O_DIRECT` and nothing else, a fourth of the time each.
     Rewrite { name: String, seed: u64 },
     /// A new name. `fsync` of the directory.
     Rename { from: String, to: String },

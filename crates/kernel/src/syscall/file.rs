@@ -208,7 +208,12 @@ pub fn fcntl(c: &Caller, fd: usize, cmd: usize, arg: usize) -> SysResult {
         F_SETFD => files.set_cloexec(fd, arg & FD_CLOEXEC != 0).map(|()| 0),
         F_GETFL => files.get(fd).map(|f| (f.flags() | O_LARGEFILE) as usize),
         F_SETFL => {
-            files.get(fd)?.set_status_flags(arg as u32);
+            let file = files.get(fd)?;
+            // Of a pipe it would ask for packets, and of a device nothing.
+            if arg as u32 & fs::O_DIRECT != 0 && !file.file.seekable() {
+                return Err(Errno::EINVAL);
+            }
+            file.set_status_flags(arg as u32);
             Ok(0)
         }
         F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW => {

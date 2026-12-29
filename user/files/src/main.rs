@@ -30,6 +30,7 @@ unsafe extern "C" {
     fn ftruncate(fd: i32, len: i64) -> i32;
     fn syscall(number: i64, ...) -> i64;
     fn msync(addr: *mut c_void, len: usize, flags: i32) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn sync_file_range(fd: i32, offset: i64, len: i64, flags: u32) -> i32;
     fn mremap(addr: *mut c_void, old: usize, new: usize, flags: i32, ...) -> *mut c_void;
     fn sendfile(out_fd: i32, in_fd: i32, offset: *mut i64, count: usize) -> isize;
@@ -1104,6 +1105,67 @@ fn range_sync(root: &Path) {
     fs::remove_file(root.join("ranges")).unwrap();
 }
 
+/// The flags that ask for durable writes are kept and told. That they are
+/// kept to is what `cargo xtask powercut` checks.
+fn status_flags(root: &Path) {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    const F_GETFL: i32 = 3;
+    const F_SETFL: i32 = 4;
+    const O_APPEND: i32 = 0o2000;
+    const O_DSYNC: i32 = 0o10000;
+    const O_SYNC: i32 = 0o4010000;
+    const O_DIRECT: i32 = if cfg!(target_arch = "x86_64") {
+        0o40000
+    } else {
+        0o200000
+    };
+    const ALL: i32 = O_APPEND | O_SYNC | O_DIRECT;
+    let path = root.join("flags");
+    let open = |flags: i32| {
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(flags)
+            .open(&path)
+            .unwrap()
+    };
+    // SAFETY: a descriptor and numbers.
+    let told = |f: &File| unsafe { fcntl(f.as_raw_fd(), F_GETFL) } & ALL;
+    // SAFETY: as above.
+    let set = |f: &File, flags: i32| unsafe { fcntl(f.as_raw_fd(), F_SETFL, flags) };
+    check(
+        "a file says it was opened with O_SYNC, O_DSYNC or O_DIRECT",
+        [O_SYNC, O_DSYNC, O_DIRECT]
+            .iter()
+            .all(|&flags| told(&open(flags)) == flags),
+    );
+    let f = open(O_DSYNC);
+    check(
+        "O_DIRECT is set and taken away later, and O_DSYNC stays",
+        set(&f, O_DIRECT) == 0
+            && told(&f) == O_DIRECT | O_DSYNC
+            && set(&f, 0) == 0
+            && told(&f) == O_DSYNC,
+    );
+    let null = OpenOptions::new().write(true).open("/dev/null").unwrap();
+    check(
+        "a device has no O_DIRECT",
+        set(&null, O_DIRECT) == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(22)
+            && told(&null) == 0,
+    );
+    let mut f = open(O_SYNC | O_APPEND);
+    f.write_all(b"one ").unwrap();
+    f.write_all(b"two").unwrap();
+    check(
+        "what is written with O_SYNC is in the file",
+        fs::read(&path).unwrap() == b"one two",
+    );
+    fs::remove_file(&path).unwrap();
+}
+
 /// `sendfile`, as a web server sends a file: to a socket, to another
 /// file, from where the file is or from an offset of its own.
 fn send_file(root: &Path) {
@@ -1372,6 +1434,7 @@ fn main() {
     descriptor_width(&root);
     short_write(&root);
     range_sync(&root);
+    status_flags(&root);
     send_file(&root);
     watches(&root);
     attributes(&root);

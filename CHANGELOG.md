@@ -5,6 +5,16 @@ shows it; anything not run on a platform is listed as such.
 
 ## Unreleased
 
+### Kernel
+
+- Writes through a descriptor with `O_SYNC` or `O_DSYNC` are durable when they
+  return, and so are those with `O_DIRECT`, which `fcntl(F_SETFL)` now sets
+  and `F_GETFL` tells. All three were accepted and dropped: InnoDB, which with
+  `O_DIRECT` never syncs its doublewrite copy, could find after a power cut a
+  page half written and no copy to repair it, and not start. `O_DIRECT` on a
+  pipe, a socket or a device is `EINVAL`. Verified by `cargo xtask powercut`,
+  whose steps now use the three.
+
 ## 0.2.4 - 2026-12-28
 
 ### Kernel
