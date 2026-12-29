@@ -10,7 +10,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 - **partial**: works for the common cases; the note says what is missing.
 - **stub**: accepted and answered with a fixed result; the note says which.
 
-226 calls: 124 full, 89 partial, 13 stubs.
+226 calls: 126 full, 88 partial, 12 stubs.
 
 | Call | x86_64 | ARM64 | Level | Note |
 |---|---|---|---|---|
@@ -20,8 +20,8 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `writev` | 20 | 66 | full |  |
 | `pread64` | 17 | 67 | full |  |
 | `preadv` | 295 | 69 | full |  |
-| `pwrite64` | 18 | 68 | partial | with O_APPEND it writes at the offset given, where Linux appends |
-| `pwritev` | 296 | 70 | partial | as pwrite64 |
+| `pwrite64` | 18 | 68 | full |  |
+| `pwritev` | 296 | 70 | full |  |
 | `sendfile` | 40 | 71 | partial | the file read from must have positions, as before Linux 5.12 |
 | `lseek` | 8 | 62 | partial | SEEK_DATA and SEEK_HOLE report no holes |
 | `close` | 3 | 57 | full |  |
@@ -29,7 +29,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `dup` | 32 | 23 | full |  |
 | `dup2` | 33 | n/a | full |  |
 | `dup3` | 292 | 24 | full |  |
-| `fcntl` | 72 | 25 | partial | descriptor and status flags, duplication and record locks; a wait for a lock that can never come is not found out (no EDEADLK); no signals on readiness |
+| `fcntl` | 72 | 25 | partial | descriptor and status flags, duplication and record locks; a wait for a lock that can never come is not found out (no EDEADLK); no signals on readiness: O_ASYNC is refused |
 | `ioctl` | 16 | 29 | partial | FIONBIO, FIOCLEX and FIONCLEX; ENOTTY otherwise: no descriptor is a terminal |
 | `pipe` | 22 | n/a | full |  |
 | `pipe2` | 293 | 59 | partial | O_DIRECT (packet mode) is refused |
@@ -39,9 +39,9 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `eventfd2` | 290 | 19 | full |  |
 | `inotify_init` | 253 | n/a | full |  |
 | `inotify_init1` | 294 | 26 | full |  |
-| `inotify_add_watch` | 254 | 27 | partial | on a volume; a watch in a folder of the host is made and tells nothing, and a directory is not told of writes to the files in it |
+| `inotify_add_watch` | 254 | 27 | partial | on a volume; a watch in a folder of the host is made and tells nothing |
 | `inotify_rm_watch` | 255 | 28 | full |  |
-| `open` | 2 | n/a | partial | FIFOs, sockets and device nodes on disk cannot be opened; O_TMPFILE, O_PATH and O_DIRECT are not offered |
+| `open` | 2 | n/a | partial | FIFOs, sockets and device nodes on disk cannot be opened; O_TMPFILE is not offered, nor O_PATH of a symlink itself; O_DIRECT writes are durable, as with O_DSYNC, and need no alignment |
 | `openat` | 257 | 56 | partial | as open |
 | `creat` | 85 | n/a | full |  |
 | `stat` | 4 | n/a | full |  |
@@ -63,7 +63,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `fremovexattr` | 199 | 16 | partial | as setxattr |
 | `access` | 21 | n/a | partial | the program runs as root: only the execute bit and a read-only disk are checked |
 | `faccessat` | 269 | 48 | partial | as access |
-| `faccessat2` | 439 | 439 | partial | as access; the flags are ignored |
+| `faccessat2` | 439 | 439 | partial | as access |
 | `readlinkat` | 267 | 78 | full |  |
 | `readlink` | 89 | n/a | full |  |
 | `getcwd` | 79 | 17 | full |  |
@@ -91,7 +91,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `utimensat` | 280 | 88 | full |  |
 | `truncate` | 76 | 45 | full |  |
 | `ftruncate` | 77 | 46 | full |  |
-| `fallocate` | 285 | 47 | partial | mode 0 only, and it extends the file without setting space aside |
+| `fallocate` | 285 | 47 | partial | mode 0 only; the space is set aside until the machine ends, as the disk is not told; not in a folder of the host |
 | `fsync` | 74 | 82 | full |  |
 | `fdatasync` | 75 | 83 | full |  |
 | `sync` | 162 | 81 | full |  |
@@ -99,7 +99,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `getdents64` | 217 | 61 | full |  |
 | `statfs` | 137 | 43 | full |  |
 | `fstatfs` | 138 | 44 | partial | only for a file of a volume or of a folder of the host |
-| `flock` | 73 | 32 | partial | two opens of one file in a folder of the host do not exclude each other |
+| `flock` | 73 | 32 | partial | in a folder of the host the locks are the machine's own: the host does not see them |
 | `sync_file_range` | 277 | 84 | partial | with both waits it is fdatasync of the whole file; without, the kernel writes out when it would anyway |
 | `fadvise64` | 221 | 223 | stub | succeeds and changes nothing |
 | `readahead` | 187 | 213 | stub | succeeds and changes nothing |
@@ -126,17 +126,17 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `connect` | 42 | 203 | full |  |
 | `getsockname` | 51 | 204 | full |  |
 | `getpeername` | 52 | 205 | full |  |
-| `sendto` | 44 | 206 | partial | MSG_DONTWAIT and MSG_NOSIGNAL; MSG_MORE, MSG_OOB and MSG_ZEROCOPY are accepted without effect; a datagram larger than the MTU is refused, not fragmented |
-| `recvfrom` | 45 | 207 | partial | MSG_PEEK, MSG_DONTWAIT, MSG_WAITALL and MSG_TRUNC; no out-of-band data |
-| `sendmsg` | 46 | 211 | partial | as sendto; ancillary data is ignored, and refused on a Unix socket: descriptors and credentials are not passed |
-| `recvmsg` | 47 | 212 | partial | as recvfrom; no ancillary data is delivered |
+| `sendto` | 44 | 206 | partial | MSG_DONTWAIT and MSG_NOSIGNAL; MSG_OOB is refused, and MSG_MORE on a datagram; on a stream MSG_MORE and MSG_ZEROCOPY are hints; a datagram larger than the MTU is refused, not fragmented |
+| `recvfrom` | 45 | 207 | partial | MSG_PEEK, MSG_DONTWAIT, MSG_WAITALL and MSG_TRUNC; the queue of errors (MSG_ERRQUEUE) is always empty; no out-of-band data |
+| `sendmsg` | 46 | 211 | partial | as sendto; of ancillary data, IP_PKTINFO, IP_TTL, IP_TOS and IPV6_PKTINFO on a datagram, others of IP refused; refused on a Unix socket: descriptors and credentials are not passed |
+| `recvmsg` | 47 | 212 | partial | as recvfrom; of ancillary data, what IP_PKTINFO, IP_RECVTTL, IP_RECVTOS and IPV6_RECVPKTINFO ask for |
 | `sendmmsg` | 307 | 269 | partial | as sendmsg |
-| `recvmmsg` | 299 | 243 | partial | as recvmsg; the timeout is not looked at |
+| `recvmmsg` | 299 | 243 | partial | as recvmsg; as on Linux, the timeout is looked at when a message has come |
 | `shutdown` | 48 | 210 | full |  |
-| `setsockopt` | 54 | 208 | partial | SO_REUSEADDR, SO_KEEPALIVE, SO_SNDBUF, SO_RCVBUF, SO_LINGER, SO_RCVTIMEO, TCP_NODELAY, TCP_CORK and the TCP_KEEP* options act; SO_SNDTIMEO, SO_BROADCAST and every IP, IPv6 and other TCP option are accepted without effect |
-| `getsockopt` | 55 | 209 | partial | the options setsockopt acts on, SO_ERROR, SO_TYPE, SO_DOMAIN, SO_PROTOCOL, SO_ACCEPTCONN, TCP_MAXSEG and TCP_INFO (state, RTT, RTO, MSS, cwnd and retransmissions; the rest 0); other IP and TCP options read as 0 |
+| `setsockopt` | 54 | 208 | partial | SO_REUSEADDR, SO_KEEPALIVE, SO_SNDBUF, SO_RCVBUF, SO_LINGER (a close does not wait), SO_RCVTIMEO, SO_SNDTIMEO, SO_BROADCAST, TCP_NODELAY, TCP_CORK, TCP_MAXSEG, TCP_SYNCNT, TCP_USER_TIMEOUT, the TCP_KEEP* options, IP_TTL, IP_TOS and those recvmsg answers to act; hints (TCP_QUICKACK, TCP_FASTOPEN, IP_MTU_DISCOVER...) are kept and told back; the rest is ENOPROTOOPT, and joining a multicast group ENODEV |
+| `getsockopt` | 55 | 209 | partial | the options setsockopt takes, SO_ERROR, SO_TYPE, SO_DOMAIN, SO_PROTOCOL, SO_ACCEPTCONN, IP_MTU and TCP_INFO (state, RTT, RTO, MSS, cwnd and retransmissions; the rest 0) |
 | `brk` | 12 | 214 | full |  |
-| `mmap` | 9 | 222 | partial | anonymous memory, files and memory files (/dev/shm, memfd); shared anonymous memory is shared with the copies fork makes; of a file in a folder of the host, a private copy made at the call, and MAP_SHARED is ENODEV |
+| `mmap` | 9 | 222 | partial | anonymous memory, files and memory files (/dev/shm, memfd); shared anonymous memory is shared with the copies fork makes; of a file in a folder of the host, a private copy made at the call, and MAP_SHARED is ENODEV; MAP_HUGETLB finds no huge pages, MAP_SYNC is refused and MAP_GROWSDOWN does not grow |
 | `munmap` | 11 | 215 | full |  |
 | `memfd_create` | 319 | 279 | partial | no seals |
 | `shmget` | 29 | 194 | partial | permissions are kept and not checked: every process is the same user |
@@ -145,7 +145,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `shmctl` | 31 | 195 | partial | IPC_STAT, IPC_SET (the mode) and IPC_RMID |
 | `mprotect` | 10 | 226 | full |  |
 | `mremap` | 25 | 216 | partial | anonymous memory and files; MREMAP_DONTUNMAP is refused |
-| `madvise` | 28 | 233 | partial | MADV_DONTNEED and MADV_FREE release the pages; other advice is accepted without effect |
+| `madvise` | 28 | 233 | partial | MADV_DONTNEED, MADV_REMOVE (not of a file on a disk), MADV_DONTFORK, MADV_WIPEONFORK and their opposites act; MADV_FREE is refused; hints about reading ahead, huge pages and dumps are accepted without effect |
 | `mincore` | 27 | 232 | partial | reports every mapped page as resident |
 | `mlock` | 149 | 228 | stub | accepted: memory is never swapped |
 | `munlock` | 150 | 229 | stub | accepted: memory is never swapped |
@@ -194,9 +194,9 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `getgroups` | 115 | 158 | full |  |
 | `arch_prctl` | 158 | n/a | partial | ARCH_SET_FS and ARCH_GET_FS |
 | `prctl` | 157 | 167 | partial | PR_SET_NAME, PR_GET_NAME, PR_SET_PDEATHSIG, PR_GET_DUMPABLE, PR_SET_DUMPABLE, PR_SET_NO_NEW_PRIVS, PR_GET_NO_NEW_PRIVS |
-| `prlimit64` | 302 | 261 | partial | reports limits; setting one is accepted without effect |
-| `getrlimit` | 97 | 163 | partial | reports limits |
-| `setrlimit` | 160 | 164 | stub | accepted without effect |
+| `prlimit64` | 302 | 261 | partial | of the calling process; RLIMIT_NOFILE is kept to, the others are kept and told back, without effect |
+| `getrlimit` | 97 | 163 | partial | as prlimit64 |
+| `setrlimit` | 160 | 164 | partial | as prlimit64 |
 | `sched_yield` | 24 | 124 | full |  |
 | `sched_getaffinity` | 204 | 123 | partial | every thread may run on every CPU |
 | `sched_setaffinity` | 203 | 122 | stub | accepted without effect: threads are not pinned |

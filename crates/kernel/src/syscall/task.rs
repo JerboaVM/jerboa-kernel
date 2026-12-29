@@ -8,7 +8,7 @@ use jk_hal::TrapFrame;
 use jk_hal::time::now_ns;
 
 use super::{Caller, SysResult};
-use crate::process::{self, Process, Which};
+use crate::process::{self, Limits, Process, Which};
 use crate::sched::{self, Spawn};
 use crate::signal::SIGCHLD;
 use crate::uaccess::{self, put_u32, put_u64};
@@ -579,27 +579,34 @@ pub fn prctl(c: &Caller, option: usize, arg: usize) -> SysResult {
     }
 }
 
-/// `prlimit64` and `getrlimit`: reports the limit of `resource` to `old`.
-pub fn prlimit(c: &Caller, pid: usize, resource: usize, old: usize) -> SysResult {
-    const RLIMIT_STACK: usize = 3;
-    const RLIMIT_NOFILE: usize = 7;
-    const RLIM_NLIMITS: usize = 16;
-    const INFINITY: u64 = u64::MAX;
+/// `prlimit64`, and `getrlimit` and `setrlimit` by way of it: reports the
+/// limit of `resource` to `old` and sets it from `new`, where given.
+pub fn prlimit(c: &Caller, pid: usize, resource: usize, new: usize, old: usize) -> SysResult {
     if pid != 0 && pid != c.process.pid as usize {
         return Err(Errno::ESRCH);
     }
-    if resource >= RLIM_NLIMITS {
+    if resource >= Limits::COUNT {
         return Err(Errno::EINVAL);
     }
+    let was = c.process.limits.get(resource);
+    if new != 0 {
+        let raw = uaccess::read::<16>(new)?;
+        let (soft, hard) = (uaccess::get_u64(&raw, 0), uaccess::get_u64(&raw, 8));
+        if soft > hard {
+            return Err(Errno::EINVAL);
+        }
+        if resource == Limits::NOFILE {
+            if hard > crate::fs::MAX_FDS as u64 {
+                return Err(Errno::EPERM);
+            }
+            c.process.files.set_limit(soft as usize);
+        }
+        c.process.limits.set(resource, (soft, hard));
+    }
     if old != 0 {
-        let (soft, hard) = match resource {
-            RLIMIT_STACK => (mm::space::STACK_SIZE as u64, INFINITY),
-            RLIMIT_NOFILE => (crate::fs::MAX_FDS as u64, crate::fs::MAX_FDS as u64),
-            _ => (INFINITY, INFINITY),
-        };
         let mut out = [0u8; 16];
-        put_u64(&mut out, 0, soft);
-        put_u64(&mut out, 8, hard);
+        put_u64(&mut out, 0, was.0);
+        put_u64(&mut out, 8, was.1);
         uaccess::write(old, &out)?;
     }
     Ok(0)

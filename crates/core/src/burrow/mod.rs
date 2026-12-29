@@ -23,6 +23,7 @@ pub mod check;
 pub mod format;
 pub mod journal;
 mod ops;
+mod promise;
 pub mod space;
 mod tree;
 
@@ -201,7 +202,9 @@ pub struct Fs {
     /// Runs of blocks handed out by `place` and not mapped or given back
     /// yet. Each keeps one free block from everyone else: the leaf its
     /// extent may have to split when it is mapped.
+    /// The blocks promised to files count too (`promised`).
     held: u64,
+    promised: promise::Promises,
     /// Committed blocks not yet written in place, with their contents as
     /// committed. Reads go here before the disk.
     pinned: BTreeMap<u64, Arc<[u8]>>,
@@ -471,6 +474,7 @@ impl Fs {
             cut: BTreeSet::new(),
             cut_committing: BTreeSet::new(),
             held: 0,
+            promised: promise::Promises::default(),
             pinned,
             patched,
             committing: false,

@@ -193,6 +193,8 @@ pub struct Ipv4 {
     pub dst: Ip4,
     pub proto: u8,
     pub ttl: u8,
+    /// The type of service: what the packet asks of the way.
+    pub tos: u8,
     pub id: u16,
     /// The header's length: options are skipped, never read.
     pub header_len: usize,
@@ -232,6 +234,7 @@ impl Ipv4 {
             dst: ip_at(b, 16),
             proto: b[9],
             ttl: b[8],
+            tos: b[1],
             id: be16(b, 4),
             header_len,
             total_len,
@@ -242,7 +245,7 @@ impl Ipv4 {
     /// Writes a header without options, with "don't fragment" set.
     pub fn write(&self, out: &mut [u8]) {
         out[0] = 0x45;
-        out[1] = 0;
+        out[1] = self.tos;
         out[2..4].copy_from_slice(&(self.total_len as u16).to_be_bytes());
         out[4..6].copy_from_slice(&self.id.to_be_bytes());
         out[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
@@ -485,6 +488,7 @@ mod tests {
             dst: [10, 0, 0, 1],
             proto: PROTO_TCP,
             ttl: 64,
+            tos: 0x10,
             id: 7,
             header_len: IP4_LEN,
             total_len: 24,
@@ -508,6 +512,7 @@ mod tests {
             dst: [2, 2, 2, 2],
             proto: PROTO_UDP,
             ttl: 1,
+            tos: 0,
             id: 0,
             header_len: IP4_LEN,
             total_len: 40,

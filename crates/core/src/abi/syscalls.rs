@@ -54,8 +54,8 @@ syscalls! {
     Writev, "writev", Some(20), Some(66), Full, "";
     Pread64, "pread64", Some(17), Some(67), Full, "";
     Preadv, "preadv", Some(295), Some(69), Full, "";
-    Pwrite64, "pwrite64", Some(18), Some(68), Partial, "with O_APPEND it writes at the offset given, where Linux appends";
-    Pwritev, "pwritev", Some(296), Some(70), Partial, "as pwrite64";
+    Pwrite64, "pwrite64", Some(18), Some(68), Full, "";
+    Pwritev, "pwritev", Some(296), Some(70), Full, "";
     Sendfile, "sendfile", Some(40), Some(71), Partial, "the file read from must have positions, as before Linux 5.12";
     Lseek, "lseek", Some(8), Some(62), Partial, "SEEK_DATA and SEEK_HOLE report no holes";
     Close, "close", Some(3), Some(57), Full, "";
@@ -63,7 +63,7 @@ syscalls! {
     Dup, "dup", Some(32), Some(23), Full, "";
     Dup2, "dup2", Some(33), None, Full, "";
     Dup3, "dup3", Some(292), Some(24), Full, "";
-    Fcntl, "fcntl", Some(72), Some(25), Partial, "descriptor and status flags, duplication and record locks; a wait for a lock that can never come is not found out (no EDEADLK); no signals on readiness";
+    Fcntl, "fcntl", Some(72), Some(25), Partial, "descriptor and status flags, duplication and record locks; a wait for a lock that can never come is not found out (no EDEADLK); no signals on readiness: O_ASYNC is refused";
     Ioctl, "ioctl", Some(16), Some(29), Partial, "FIONBIO, FIOCLEX and FIONCLEX; ENOTTY otherwise: no descriptor is a terminal";
     Pipe, "pipe", Some(22), None, Full, "";
     Pipe2, "pipe2", Some(293), Some(59), Partial, "O_DIRECT (packet mode) is refused";
@@ -73,9 +73,9 @@ syscalls! {
     Eventfd2, "eventfd2", Some(290), Some(19), Full, "";
     InotifyInit, "inotify_init", Some(253), None, Full, "";
     InotifyInit1, "inotify_init1", Some(294), Some(26), Full, "";
-    InotifyAddWatch, "inotify_add_watch", Some(254), Some(27), Partial, "on a volume; a watch in a folder of the host is made and tells nothing, and a directory is not told of writes to the files in it";
+    InotifyAddWatch, "inotify_add_watch", Some(254), Some(27), Partial, "on a volume; a watch in a folder of the host is made and tells nothing";
     InotifyRmWatch, "inotify_rm_watch", Some(255), Some(28), Full, "";
-    Open, "open", Some(2), None, Partial, "FIFOs, sockets and device nodes on disk cannot be opened; O_TMPFILE, O_PATH and O_DIRECT are not offered";
+    Open, "open", Some(2), None, Partial, "FIFOs, sockets and device nodes on disk cannot be opened; O_TMPFILE is not offered, nor O_PATH of a symlink itself; O_DIRECT writes are durable, as with O_DSYNC, and need no alignment";
     Openat, "openat", Some(257), Some(56), Partial, "as open";
     Creat, "creat", Some(85), None, Full, "";
     Stat, "stat", Some(4), None, Full, "";
@@ -97,7 +97,7 @@ syscalls! {
     Fremovexattr, "fremovexattr", Some(199), Some(16), Partial, "as setxattr";
     Access, "access", Some(21), None, Partial, "the program runs as root: only the execute bit and a read-only disk are checked";
     Faccessat, "faccessat", Some(269), Some(48), Partial, "as access";
-    Faccessat2, "faccessat2", Some(439), Some(439), Partial, "as access; the flags are ignored";
+    Faccessat2, "faccessat2", Some(439), Some(439), Partial, "as access";
     Readlinkat, "readlinkat", Some(267), Some(78), Full, "";
     Readlink, "readlink", Some(89), None, Full, "";
     Getcwd, "getcwd", Some(79), Some(17), Full, "";
@@ -125,7 +125,7 @@ syscalls! {
     Utimensat, "utimensat", Some(280), Some(88), Full, "";
     Truncate, "truncate", Some(76), Some(45), Full, "";
     Ftruncate, "ftruncate", Some(77), Some(46), Full, "";
-    Fallocate, "fallocate", Some(285), Some(47), Partial, "mode 0 only, and it extends the file without setting space aside";
+    Fallocate, "fallocate", Some(285), Some(47), Partial, "mode 0 only; the space is set aside until the machine ends, as the disk is not told; not in a folder of the host";
     Fsync, "fsync", Some(74), Some(82), Full, "";
     Fdatasync, "fdatasync", Some(75), Some(83), Full, "";
     Sync, "sync", Some(162), Some(81), Full, "";
@@ -133,7 +133,7 @@ syscalls! {
     Getdents64, "getdents64", Some(217), Some(61), Full, "";
     Statfs, "statfs", Some(137), Some(43), Full, "";
     Fstatfs, "fstatfs", Some(138), Some(44), Partial, "only for a file of a volume or of a folder of the host";
-    Flock, "flock", Some(73), Some(32), Partial, "two opens of one file in a folder of the host do not exclude each other";
+    Flock, "flock", Some(73), Some(32), Partial, "in a folder of the host the locks are the machine's own: the host does not see them";
     SyncFileRange, "sync_file_range", Some(277), Some(84), Partial, "with both waits it is fdatasync of the whole file; without, the kernel writes out when it would anyway";
     Fadvise64, "fadvise64", Some(221), Some(223), Stub, "succeeds and changes nothing";
     Readahead, "readahead", Some(187), Some(213), Stub, "succeeds and changes nothing";
@@ -162,18 +162,18 @@ syscalls! {
     Connect, "connect", Some(42), Some(203), Full, "";
     Getsockname, "getsockname", Some(51), Some(204), Full, "";
     Getpeername, "getpeername", Some(52), Some(205), Full, "";
-    Sendto, "sendto", Some(44), Some(206), Partial, "MSG_DONTWAIT and MSG_NOSIGNAL; MSG_MORE, MSG_OOB and MSG_ZEROCOPY are accepted without effect; a datagram larger than the MTU is refused, not fragmented";
-    Recvfrom, "recvfrom", Some(45), Some(207), Partial, "MSG_PEEK, MSG_DONTWAIT, MSG_WAITALL and MSG_TRUNC; no out-of-band data";
-    Sendmsg, "sendmsg", Some(46), Some(211), Partial, "as sendto; ancillary data is ignored, and refused on a Unix socket: descriptors and credentials are not passed";
-    Recvmsg, "recvmsg", Some(47), Some(212), Partial, "as recvfrom; no ancillary data is delivered";
+    Sendto, "sendto", Some(44), Some(206), Partial, "MSG_DONTWAIT and MSG_NOSIGNAL; MSG_OOB is refused, and MSG_MORE on a datagram; on a stream MSG_MORE and MSG_ZEROCOPY are hints; a datagram larger than the MTU is refused, not fragmented";
+    Recvfrom, "recvfrom", Some(45), Some(207), Partial, "MSG_PEEK, MSG_DONTWAIT, MSG_WAITALL and MSG_TRUNC; the queue of errors (MSG_ERRQUEUE) is always empty; no out-of-band data";
+    Sendmsg, "sendmsg", Some(46), Some(211), Partial, "as sendto; of ancillary data, IP_PKTINFO, IP_TTL, IP_TOS and IPV6_PKTINFO on a datagram, others of IP refused; refused on a Unix socket: descriptors and credentials are not passed";
+    Recvmsg, "recvmsg", Some(47), Some(212), Partial, "as recvfrom; of ancillary data, what IP_PKTINFO, IP_RECVTTL, IP_RECVTOS and IPV6_RECVPKTINFO ask for";
     Sendmmsg, "sendmmsg", Some(307), Some(269), Partial, "as sendmsg";
-    Recvmmsg, "recvmmsg", Some(299), Some(243), Partial, "as recvmsg; the timeout is not looked at";
+    Recvmmsg, "recvmmsg", Some(299), Some(243), Partial, "as recvmsg; as on Linux, the timeout is looked at when a message has come";
     Shutdown, "shutdown", Some(48), Some(210), Full, "";
-    Setsockopt, "setsockopt", Some(54), Some(208), Partial, "SO_REUSEADDR, SO_KEEPALIVE, SO_SNDBUF, SO_RCVBUF, SO_LINGER, SO_RCVTIMEO, TCP_NODELAY, TCP_CORK and the TCP_KEEP* options act; SO_SNDTIMEO, SO_BROADCAST and every IP, IPv6 and other TCP option are accepted without effect";
-    Getsockopt, "getsockopt", Some(55), Some(209), Partial, "the options setsockopt acts on, SO_ERROR, SO_TYPE, SO_DOMAIN, SO_PROTOCOL, SO_ACCEPTCONN, TCP_MAXSEG and TCP_INFO (state, RTT, RTO, MSS, cwnd and retransmissions; the rest 0); other IP and TCP options read as 0";
+    Setsockopt, "setsockopt", Some(54), Some(208), Partial, "SO_REUSEADDR, SO_KEEPALIVE, SO_SNDBUF, SO_RCVBUF, SO_LINGER (a close does not wait), SO_RCVTIMEO, SO_SNDTIMEO, SO_BROADCAST, TCP_NODELAY, TCP_CORK, TCP_MAXSEG, TCP_SYNCNT, TCP_USER_TIMEOUT, the TCP_KEEP* options, IP_TTL, IP_TOS and those recvmsg answers to act; hints (TCP_QUICKACK, TCP_FASTOPEN, IP_MTU_DISCOVER...) are kept and told back; the rest is ENOPROTOOPT, and joining a multicast group ENODEV";
+    Getsockopt, "getsockopt", Some(55), Some(209), Partial, "the options setsockopt takes, SO_ERROR, SO_TYPE, SO_DOMAIN, SO_PROTOCOL, SO_ACCEPTCONN, IP_MTU and TCP_INFO (state, RTT, RTO, MSS, cwnd and retransmissions; the rest 0)";
     // Memory.
     Brk, "brk", Some(12), Some(214), Full, "";
-    Mmap, "mmap", Some(9), Some(222), Partial, "anonymous memory, files and memory files (/dev/shm, memfd); shared anonymous memory is shared with the copies fork makes; of a file in a folder of the host, a private copy made at the call, and MAP_SHARED is ENODEV";
+    Mmap, "mmap", Some(9), Some(222), Partial, "anonymous memory, files and memory files (/dev/shm, memfd); shared anonymous memory is shared with the copies fork makes; of a file in a folder of the host, a private copy made at the call, and MAP_SHARED is ENODEV; MAP_HUGETLB finds no huge pages, MAP_SYNC is refused and MAP_GROWSDOWN does not grow";
     Munmap, "munmap", Some(11), Some(215), Full, "";
     MemfdCreate, "memfd_create", Some(319), Some(279), Partial, "no seals";
     Shmget, "shmget", Some(29), Some(194), Partial, "permissions are kept and not checked: every process is the same user";
@@ -182,7 +182,7 @@ syscalls! {
     Shmctl, "shmctl", Some(31), Some(195), Partial, "IPC_STAT, IPC_SET (the mode) and IPC_RMID";
     Mprotect, "mprotect", Some(10), Some(226), Full, "";
     Mremap, "mremap", Some(25), Some(216), Partial, "anonymous memory and files; MREMAP_DONTUNMAP is refused";
-    Madvise, "madvise", Some(28), Some(233), Partial, "MADV_DONTNEED and MADV_FREE release the pages; other advice is accepted without effect";
+    Madvise, "madvise", Some(28), Some(233), Partial, "MADV_DONTNEED, MADV_REMOVE (not of a file on a disk), MADV_DONTFORK, MADV_WIPEONFORK and their opposites act; MADV_FREE is refused; hints about reading ahead, huge pages and dumps are accepted without effect";
     Mincore, "mincore", Some(27), Some(232), Partial, "reports every mapped page as resident";
     Mlock, "mlock", Some(149), Some(228), Stub, "accepted: memory is never swapped";
     Munlock, "munlock", Some(150), Some(229), Stub, "accepted: memory is never swapped";
@@ -232,9 +232,9 @@ syscalls! {
     Getgroups, "getgroups", Some(115), Some(158), Full, "";
     ArchPrctl, "arch_prctl", Some(158), None, Partial, "ARCH_SET_FS and ARCH_GET_FS";
     Prctl, "prctl", Some(157), Some(167), Partial, "PR_SET_NAME, PR_GET_NAME, PR_SET_PDEATHSIG, PR_GET_DUMPABLE, PR_SET_DUMPABLE, PR_SET_NO_NEW_PRIVS, PR_GET_NO_NEW_PRIVS";
-    Prlimit64, "prlimit64", Some(302), Some(261), Partial, "reports limits; setting one is accepted without effect";
-    Getrlimit, "getrlimit", Some(97), Some(163), Partial, "reports limits";
-    Setrlimit, "setrlimit", Some(160), Some(164), Stub, "accepted without effect";
+    Prlimit64, "prlimit64", Some(302), Some(261), Partial, "of the calling process; RLIMIT_NOFILE is kept to, the others are kept and told back, without effect";
+    Getrlimit, "getrlimit", Some(97), Some(163), Partial, "as prlimit64";
+    Setrlimit, "setrlimit", Some(160), Some(164), Partial, "as prlimit64";
     SchedYield, "sched_yield", Some(24), Some(124), Full, "";
     SchedGetaffinity, "sched_getaffinity", Some(204), Some(123), Partial, "every thread may run on every CPU";
     SchedSetaffinity, "sched_setaffinity", Some(203), Some(122), Stub, "accepted without effect: threads are not pinned";

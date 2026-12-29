@@ -3,10 +3,10 @@
 //!
 //! A watch is on a file of a volume, by volume and inode. The calls that
 //! change names (create, remove, rename, link) tell the directory they
-//! change, with the name; a write, a truncation, a change of attributes
-//! and the last close of a written file tell the file itself. A
-//! directory is not told of writes to the files in it, and a folder of
-//! the host tells nothing: what changes there changes on the host.
+//! change, with the name; what happens to a file (it is opened, read,
+//! written, cut, closed, its attributes change) tells the directory it is
+//! in, with its name, and the file itself (`disk::Node::tell`). A folder
+//! of the host tells nothing: what changes there changes on the host.
 //!
 //! With no watch anywhere, which is the usual case, every place that
 //! tells looks at one counter and goes on.
@@ -24,10 +24,12 @@ use jk_hal::sync::SpinLock;
 use super::{Events, File, POLLIN, POLLRDNORM, PollHub, wait_result};
 use crate::uaccess::{self, UserIo};
 
+pub const IN_ACCESS: u32 = 0x1;
 pub const IN_MODIFY: u32 = 0x2;
 pub const IN_ATTRIB: u32 = 0x4;
 pub const IN_CLOSE_WRITE: u32 = 0x8;
 pub const IN_CLOSE_NOWRITE: u32 = 0x10;
+pub const IN_OPEN: u32 = 0x20;
 pub const IN_MOVED_FROM: u32 = 0x40;
 pub const IN_MOVED_TO: u32 = 0x80;
 pub const IN_CREATE: u32 = 0x100;
@@ -235,6 +237,19 @@ pub fn cookie() -> u32 {
 /// Tells the watches of `key` that `mask` happened, to the entry `name`
 /// of it for a directory, or to itself for an empty name.
 pub fn tell(key: Key, mask: u32, cookie: u32, name: &[u8]) {
+    tell_if(key, mask, cookie, name, |_| true);
+}
+
+/// Tells the directory `key` that `mask` happened to the file it has, or
+/// had, as `name`. One that lost its name is not told to the watches
+/// that said so (`IN_EXCL_UNLINK`).
+pub fn tell_parent(key: Key, mask: u32, name: &[u8], unlinked: bool) {
+    tell_if(key, mask, 0, name, |watch| {
+        !unlinked || watch & IN_EXCL_UNLINK == 0
+    });
+}
+
+fn tell_if(key: Key, mask: u32, cookie: u32, name: &[u8], wanted: impl Fn(u32) -> bool) {
     if !active() {
         return;
     }
@@ -246,7 +261,7 @@ pub fn tell(key: Key, mask: u32, cookie: u32, name: &[u8]) {
         let mut i = 0;
         while i < watches.len() {
             let w = &watches[i];
-            if w.key != key || (w.mask & event == 0 && !gone) {
+            if w.key != key || (w.mask & event == 0 && !gone) || !wanted(w.mask) {
                 i += 1;
                 continue;
             }

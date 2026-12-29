@@ -501,14 +501,27 @@ impl Locked<'_> {
         }
     }
 
-    /// Changes attributes of an inode.
-    pub fn set_attr(&mut self, ino: u32, attr: &SetAttr) -> Result<(), Errno> {
-        self.set_attr_quietly(ino, attr)?;
-        inotify::tell(self.key(ino), inotify::IN_ATTRIB, 0, &[]);
-        Ok(())
+    /// The file a path led to, which is in use from now on.
+    pub fn found_node(&self, found: &Found, ino: u32, kind: u32) -> Arc<Node> {
+        let node = self.node(ino, kind);
+        node.shared.set_place(found.parent, &found.name);
+        node
     }
 
-    fn set_attr_quietly(&mut self, ino: u32, attr: &SetAttr) -> Result<(), Errno> {
+    /// The file `ino` went from one directory and name to another.
+    pub fn moved(&self, ino: u32, from: &Found, to: &Found) {
+        if let Some(entry) = self.vol.nodes.lock().get(&ino)
+            && entry
+                .shared
+                .place()
+                .is_some_and(|(dir, name)| dir == from.parent && name == from.name)
+        {
+            entry.shared.set_place(to.parent, &to.name);
+        }
+    }
+
+    /// Changes attributes of an inode. The caller tells who watches it.
+    pub fn set_attr(&mut self, ino: u32, attr: &SetAttr) -> Result<(), Errno> {
         self.fs
             .setattr(ino, attr, time::realtime_ns())
             .map_err(errno)?;
@@ -525,6 +538,7 @@ impl Locked<'_> {
     pub fn stat(&mut self, ino: u32) -> Result<Stat, Errno> {
         let inode = self.fs.getattr(ino).map_err(errno)?;
         let mut stat = stat_of(self.vol.dev, ino, &inode);
+        stat.blocks += self.fs.promised(ino) * 8;
         // A file with writes in the cache is larger and newer than its
         // inode says.
         if let Some(entry) = self.vol.nodes.lock().get(&ino) {
@@ -657,8 +671,27 @@ impl DiskFile {
         self.node.truncate(size)
     }
 
+    /// `fallocate`: the file reaches `end`, with space set aside from
+    /// `offset` to there.
+    pub fn allocate(&self, offset: u64, end: u64) -> Result<(), Errno> {
+        let node = &self.node;
+        if node.kind != S_IFREG {
+            return Err(Errno::ENODEV);
+        }
+        if node.is_text() {
+            return Err(Errno::ETXTBSY);
+        }
+        cache::set_aside(&node.vol, &node.shared, offset, end)?;
+        if end > cache::size(&node.vol, &node.shared)? {
+            node.truncate(end)?;
+        }
+        Ok(())
+    }
+
     pub fn set_attr(&self, attr: &SetAttr) -> Result<(), Errno> {
-        self.node.vol.lock().set_attr(self.node.ino, attr)
+        self.node.vol.lock().set_attr(self.node.ino, attr)?;
+        self.node.tell(inotify::IN_ATTRIB);
+        Ok(())
     }
 }
 
@@ -666,6 +699,25 @@ impl Node {
     /// The file as `inotify` watches it.
     pub fn key(&self) -> super::inotify::Key {
         (Arc::as_ptr(&self.vol) as usize, self.ino)
+    }
+
+    /// Tells who watches the file, and the directory it is in, that
+    /// `what` happened to it.
+    pub fn tell(&self, what: u32) {
+        if !inotify::active() {
+            return;
+        }
+        let what = if self.kind == S_IFDIR {
+            what | inotify::IN_ISDIR
+        } else {
+            what
+        };
+        if let Some((parent, name)) = self.shared.place() {
+            let unlinked = self.shared.removed.load(Ordering::Acquire);
+            let parent = (Arc::as_ptr(&self.vol) as usize, parent);
+            inotify::tell_parent(parent, what, &name, unlinked);
+        }
+        inotify::tell(self.key(), what, 0, &[]);
     }
 
     /// Marks the file as the program that runs: from now on it cannot be
@@ -703,7 +755,7 @@ impl Node {
             return Err(Errno::ETXTBSY);
         }
         cache::truncate(&self.vol, &self.shared, size)?;
-        inotify::tell(self.key(), inotify::IN_MODIFY, 0, &[]);
+        self.tell(inotify::IN_MODIFY);
         Ok(())
     }
 
@@ -741,7 +793,11 @@ impl File for DiskFile {
         if self.node.kind != S_IFREG {
             return Err(Errno::EINVAL);
         }
-        cache::read_user(&self.node.vol, &self.node.shared, io, offset)
+        let read = cache::read_user(&self.node.vol, &self.node.shared, io, offset)?;
+        if read > 0 {
+            self.node.tell(inotify::IN_ACCESS);
+        }
+        Ok(read)
     }
 
     fn write_at(&self, io: &mut UserIo, offset: Option<u64>) -> Result<(usize, u64), Errno> {
@@ -750,7 +806,7 @@ impl File for DiskFile {
         }
         let wrote = cache::write(&self.node.vol, &self.node.shared, io, offset)?;
         if wrote.0 > 0 {
-            inotify::tell(self.node.key(), inotify::IN_MODIFY, 0, &[]);
+            self.node.tell(inotify::IN_MODIFY);
         }
         Ok(wrote)
     }

@@ -696,7 +696,7 @@ impl UnixSock {
 
 fn deadline(timeout: &AtomicU64) -> Option<u64> {
     let timeout = timeout.load(Ordering::Relaxed);
-    (timeout != 0).then(|| now_ns() + timeout)
+    (timeout != 0).then(|| now_ns().saturating_add(timeout))
 }
 
 impl File for UnixSock {

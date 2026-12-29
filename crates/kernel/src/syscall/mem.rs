@@ -8,20 +8,45 @@ use jk_core::abi::stat::S_IFREG;
 
 use crate::fs::share::ShareFile;
 use crate::mm::shm::{self, MemFile};
-use crate::mm::{Backing, Perm, Place};
+use crate::mm::{Backing, Inherit, Perm, Place};
 use crate::process;
 use crate::uaccess;
 
 const MAP_SHARED: usize = 0x01;
 const MAP_PRIVATE: usize = 0x02;
 const MAP_FIXED: usize = 0x10;
+const MAP_SHARED_VALIDATE: usize = 0x03;
+const MAP_TYPE: usize = 0x0f;
 const MAP_ANONYMOUS: usize = 0x20;
+const MAP_32BIT: usize = 0x40;
+const MAP_HUGETLB: usize = 0x4_0000;
+/// The flags a mapping that asks to have them checked may bring: all
+/// that `MAP_SHARED` alone would take or ignore. Not `MAP_SYNC`: writes
+/// to a file here are not durable by themselves.
+const MAP_CHECKED: usize = 0x3_fff3;
 const MAP_FIXED_NOREPLACE: usize = 0x10_0000;
 
 pub fn mmap(c: &Caller, a: [usize; 6]) -> SysResult {
     let (addr, len, prot, flags) = (a[0], a[1], a[2], a[3]);
     if !a[5].is_multiple_of(PAGE_SIZE) {
         return Err(Errno::EINVAL);
+    }
+    if flags & MAP_TYPE == MAP_SHARED_VALIDATE {
+        if flags & MAP_ANONYMOUS != 0 {
+            return Err(Errno::EINVAL);
+        }
+        if flags & !MAP_CHECKED != 0 {
+            return Err(Errno::EOPNOTSUPP);
+        }
+    }
+    if flags & MAP_HUGETLB != 0 {
+        // Huge pages are set apart by who administers a machine: here
+        // nobody did, and there are none.
+        return Err(if flags & MAP_ANONYMOUS != 0 {
+            Errno::ENOMEM
+        } else {
+            Errno::EINVAL
+        });
     }
     let file = if flags & MAP_ANONYMOUS == 0 {
         let file = c.process.files.get(a[4])?;
@@ -56,15 +81,7 @@ pub fn mmap(c: &Caller, a: [usize; 6]) -> SysResult {
     if len > USER_END {
         return Err(Errno::ENOMEM);
     }
-    let place = if flags & MAP_FIXED_NOREPLACE != 0 {
-        Place::FixedNoReplace(addr)
-    } else if flags & MAP_FIXED != 0 {
-        Place::Fixed(addr)
-    } else if addr != 0 {
-        Place::Hint(addr)
-    } else {
-        Place::Any
-    };
+    let place = place_of(addr, flags);
     let perm = Perm(prot as u8 & 7);
     let Some((node, writable)) = file else {
         // Shared anonymous memory is only different from private once
@@ -108,6 +125,9 @@ fn place_of(addr: usize, flags: usize) -> Place {
         Place::Fixed(addr)
     } else if addr != 0 {
         Place::Hint(addr)
+    } else if cfg!(target_arch = "x86_64") && flags & MAP_32BIT != 0 {
+        // The first 2 GiB, where code can reach with a short jump.
+        Place::Below(1 << 31)
     } else {
         Place::Any
     }
@@ -292,15 +312,7 @@ fn map_share_file(c: &Caller, file: &crate::fs::OpenFile, a: [usize; 6]) -> SysR
     if len > USER_END {
         return Err(Errno::ENOMEM);
     }
-    let place = if flags & MAP_FIXED_NOREPLACE != 0 {
-        Place::FixedNoReplace(addr)
-    } else if flags & MAP_FIXED != 0 {
-        Place::Fixed(addr)
-    } else if addr != 0 {
-        Place::Hint(addr)
-    } else {
-        Place::Any
-    };
+    let place = place_of(addr, flags);
     let len = len.next_multiple_of(PAGE_SIZE);
     let offset = a[5] as u64;
     if offset.checked_add(len as u64).is_none() {
@@ -369,21 +381,32 @@ pub fn mremap(c: &Caller, a: [usize; 6]) -> SysResult {
 pub fn madvise(c: &Caller, addr: usize, len: usize, advice: usize) -> SysResult {
     const MADV_DONTNEED: usize = 4;
     const MADV_FREE: usize = 8;
+    const MADV_REMOVE: usize = 9;
+    const MADV_DONTFORK: usize = 10;
+    const MADV_DOFORK: usize = 11;
+    const MADV_WIPEONFORK: usize = 18;
+    const MADV_KEEPONFORK: usize = 19;
     if !addr.is_multiple_of(PAGE_SIZE) {
         return Err(Errno::EINVAL);
     }
     if len == 0 {
         return Ok(0);
     }
+    let space = &c.process.space;
     match advice {
-        MADV_DONTNEED => c.process.space.discard(addr, len).map(|()| 0),
+        MADV_DONTNEED => space.discard(addr, len).map(|()| 0),
         // Not there, as before Linux 4.5 and in the C kernel. Allocators
         // that are told so use MADV_DONTNEED, which is what it was here
         // anyway; and Redis on ARM64, which forks to test Linux for a bug
         // only when MADV_FREE exists, starts without the fork capability.
         MADV_FREE => Err(Errno::EINVAL),
-        // Read-ahead, huge pages, dump and fork hints: nothing to do.
-        0..=3 | 9..=21 | 25 => Ok(0),
+        MADV_REMOVE => space.punch(addr, len).map(|()| 0),
+        MADV_DONTFORK => space.set_inherit(addr, len, Inherit::Nothing).map(|()| 0),
+        MADV_WIPEONFORK => space.set_inherit(addr, len, Inherit::Wipe).map(|()| 0),
+        MADV_DOFORK | MADV_KEEPONFORK => space.set_inherit(addr, len, Inherit::Copy).map(|()| 0),
+        // Read-ahead, huge pages and what a dump has: hints, and nothing
+        // a program can tell from their being followed.
+        0..=3 | 12..=17 | 20 | 21 | 25 => Ok(0),
         _ => Err(Errno::EINVAL),
     }
 }

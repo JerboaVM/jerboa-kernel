@@ -115,6 +115,16 @@ fn main() {
     assert_eq!(f.read_at(&mut some, 3_000_000).unwrap(), 0);
     drop(f);
     assert!(fs::read(rw.join("made/big.bin")).unwrap() == data);
+    let open = || fs::File::open(rw.join("made/big.bin")).unwrap();
+    let (one, two) = (open(), open());
+    one.lock().unwrap();
+    assert!(
+        two.try_lock().is_err(),
+        "a lock is the file's, not the open's"
+    );
+    drop(one);
+    two.try_lock().unwrap();
+    drop(two);
     assert_eq!(
         code(
             OpenOptions::new()

@@ -385,6 +385,18 @@ extern "C" fn jk_hal_start(start_info: u64) -> ! {
         .filter(|&(_, len)| len > 0)
         .or_else(|| boot::payload_from_cmdline(cmdline, &ram));
 
+    // A PC's old interrupt controllers are masked before the APIC stops
+    // listening to them. One that raised its line before (the timer, 18
+    // times a second, from the reset on) would leave the CPU with an
+    // interrupt that nobody gives a number to: QEMU makes a general
+    // protection fault of it at the first `sti`. The contract's machine has
+    // neither of them, and ignores these.
+    // SAFETY: writing the masks of the two 8259, whose interrupts are not
+    // used.
+    unsafe {
+        super::outb(0x21, 0xff);
+        super::outb(0xa1, 0xff);
+    }
     let boot_apic_id = apic::init_cpu();
     let rsdp = if rsdp != 0 { rsdp } else { scan_for_rsdp() };
     let cpus = find_cpus(rsdp, boot_apic_id);
