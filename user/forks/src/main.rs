@@ -244,6 +244,22 @@ fn pidfds() {
         "a signal through a descriptor ends the child",
         pidfd_send_signal(fd, SIGTERM) == 0 && wait_for(sleeper) == (0, SIGTERM),
     );
+    // The C library blocks every signal around a fork: one that comes as the
+    // child unblocks them is not lost.
+    for n in 0..1000 {
+        let child = spawn(|| {
+            // SAFETY: waits for a signal.
+            unsafe { pause() };
+            0
+        });
+        for _ in 0..(n % 40) * 50 {
+            std::hint::spin_loop();
+        }
+        // SAFETY: plain call.
+        assert_eq!(unsafe { kill(child, SIGTERM) }, 0);
+        assert_eq!(wait_for(child), (0, SIGTERM));
+    }
+    println!("forks: a signal is not lost to a child that just began");
     check(
         "a process that is not there has no descriptor",
         pidfd_open(999_999) == -1 && errno() == ESRCH,

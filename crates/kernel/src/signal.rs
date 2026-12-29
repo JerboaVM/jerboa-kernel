@@ -382,19 +382,36 @@ pub fn send_thread(thread: &Arc<Thread>, info: SigInfo) {
 /// Sends a signal to a process: any one thread that does not block it
 /// takes it.
 pub fn send_process(process: &Arc<Process>, info: SigInfo) {
-    let threads = process.threads();
     let b = bit(info.signo);
-    let taker = threads.iter().find(|t| t.user.signals.lock().mask & b == 0);
-    let action = process.signals.action(info.signo);
-    if ignored(&action, info.signo) && taker.is_some() {
+    if ignored(&process.signals.action(info.signo), info.signo)
+        && process
+            .threads()
+            .iter()
+            .any(|t| t.user.signals.lock().mask & b == 0)
+    {
         return;
     }
+    // Pending first, and who takes it after: a thread that unblocks it in
+    // between, as the C library does on both sides of a `fork`, finds it.
     process.signals.pending.lock().add(info);
     crate::fs::signalfd::arrived(info.signo);
     trace!(Proc, "signal {} to process {}", info.signo, process.pid);
-    if let Some(thread) = taker {
-        thread.user.set_attention(true);
-        sched::kick(thread);
+    offer(process, b);
+}
+
+/// Tells a thread that does not block the signal of bit `b`, pending for
+/// the process, that it has a signal to take.
+fn offer(process: &Process, b: u64) {
+    for thread in process.threads() {
+        // Under the thread's lock, which `recalc` holds from its look at
+        // what is pending until it writes what it found.
+        let signals = thread.user.signals.lock();
+        if signals.mask & b == 0 {
+            thread.user.set_attention(true);
+            drop(signals);
+            sched::kick(&thread);
+            return;
+        }
     }
 }
 
@@ -540,7 +557,7 @@ pub fn change_mask(how: usize, set: Option<u64>) -> Result<u64, Errno> {
     const SIG_UNBLOCK: usize = 1;
     const SIG_SETMASK: usize = 2;
     let me = sched::current();
-    let old = {
+    let (old, now) = {
         let mut signals = me.user.signals.lock();
         let old = signals.mask;
         if let Some(set) = set {
@@ -551,10 +568,18 @@ pub fn change_mask(how: usize, set: Option<u64>) -> Result<u64, Errno> {
                 _ => return Err(Errno::EINVAL),
             } & !UNBLOCKABLE;
         }
-        old
+        (old, signals.mask)
     };
     if set.is_some() {
         recalc(&me);
+        // One this thread was told to take and now blocks is for another.
+        if let Some(process) = &me.process {
+            let mut left = process.signals.pending_set() & now & !old;
+            while left != 0 {
+                offer(process, left.isolate_lowest_one());
+                left &= left - 1;
+            }
+        }
     }
     Ok(old)
 }

@@ -620,6 +620,82 @@ fn keepalive_notices_a_dead_peer_and_not_a_quiet_one() {
 }
 
 #[test]
+fn a_user_timeout_bounds_how_long_data_goes_unanswered() {
+    let mut n = Net::established();
+    n.a.tcb.set_user_timeout(Some(3000 * MS));
+    // Data that is acknowledged, for longer than that: nothing happens.
+    for _ in 0..10 {
+        write(&mut n.a, b"hello");
+        n.secs(1);
+    }
+    assert_eq!(n.a.tcb.state(), State::Established);
+    // Nor when there is nothing on its way.
+    n.filter = Some(Box::new(|from_a, _, _| from_a));
+    n.secs(10);
+    assert_eq!(n.a.tcb.state(), State::Established);
+    write(&mut n.a, b"lost");
+    n.secs(2);
+    assert_eq!(n.a.tcb.state(), State::Established);
+    n.secs(2);
+    assert_eq!(n.a.tcb.error(), Some(Error::TimedOut));
+}
+
+#[test]
+fn a_user_timeout_starts_again_when_data_gets_through() {
+    let mut n = Net::established();
+    n.a.tcb.set_user_timeout(Some(3000 * MS));
+    n.filter = Some(Box::new(|from_a, _, _| from_a));
+    write(&mut n.a, b"late");
+    n.secs(1);
+    n.filter = None;
+    n.secs(2);
+    assert_eq!(read(&mut n.b), b"late");
+    n.filter = Some(Box::new(|from_a, _, _| from_a));
+    write(&mut n.a, b"late again");
+    n.secs(2);
+    assert_eq!(n.a.tcb.state(), State::Established);
+}
+
+#[test]
+fn a_user_timeout_longer_than_the_tries_outlasts_them() {
+    let mut n = Net::established();
+    n.a.tcb.set_user_timeout(Some(3_600_000 * MS));
+    n.filter = Some(Box::new(|from_a, _, _| from_a));
+    write(&mut n.a, b"lost");
+    n.secs(3000);
+    assert_eq!(n.a.tcb.state(), State::Established);
+    n.secs(700);
+    assert_eq!(n.a.tcb.error(), Some(Error::TimedOut));
+}
+
+#[test]
+fn a_user_timeout_counts_for_keepalive_instead_of_the_probes() {
+    let mut n = Net::established();
+    n.a.tcb.set_keepalive(Some(Keepalive {
+        idle: 1000 * MS,
+        interval: 1000 * MS,
+        count: 1,
+    }));
+    n.a.tcb.set_user_timeout(Some(8000 * MS));
+    n.filter = Some(Box::new(|from_a, _, _| from_a));
+    n.secs(6);
+    assert_eq!(n.a.tcb.state(), State::Established);
+    n.secs(4);
+    assert_eq!(n.a.tcb.error(), Some(Error::TimedOut));
+}
+
+#[test]
+fn an_attempt_gives_up_after_the_tries_it_was_told() {
+    let mut n = Net::new(cfg(), cfg());
+    n.a.tcb.set_syn_retries(1);
+    n.filter = Some(Box::new(|from_a, _, _| from_a));
+    n.secs(2);
+    assert_eq!(n.a.tcb.state(), State::SynSent);
+    n.secs(2);
+    assert_eq!(n.a.tcb.error(), Some(Error::TimedOut));
+}
+
+#[test]
 fn pieces_beyond_a_hole_are_bounded() {
     let mut n = Net::established();
     let base = n.b.tcb.rcv_nxt;

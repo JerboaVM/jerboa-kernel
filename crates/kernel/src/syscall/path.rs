@@ -25,6 +25,7 @@ const PATH_MAX: usize = 4096;
 /// "Relative to the working directory", where a call takes a directory
 /// descriptor.
 pub const AT_FDCWD: usize = -100isize as usize;
+const AT_EACCESS: usize = 0x200;
 const AT_SYMLINK_NOFOLLOW: usize = 0x100;
 const AT_REMOVEDIR: usize = 0x200;
 const AT_SYMLINK_FOLLOW: usize = 0x400;
@@ -266,7 +267,11 @@ fn leaf(found: &Found) -> Result<&[u8], Errno> {
 pub fn open(c: &Caller, dirfd: usize, path: usize, flags: usize, mode: usize) -> SysResult {
     let owner = c.process.owner_of_new_files();
     let path = read_path(path)?;
-    let flags = flags as u32;
+    let mut flags = flags as u32;
+    if flags & fs::O_PATH != 0 {
+        // Only a place to start from: nothing is made, cut or written.
+        flags &= fs::O_PATH | fs::O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    }
     let status = flags & fs::O_STATUS;
     if let Some(name) = shm::name_of(&path) {
         // `shm_open`: memory with a name, whatever the disk has there.
@@ -360,10 +365,14 @@ pub fn open(c: &Caller, dirfd: usize, path: usize, flags: usize, mode: usize) ->
             S_IFREG => {}
             // The link itself was asked for, and a link cannot be opened.
             S_IFLNK => return Err(Errno::ELOOP),
+            _ if flags & fs::O_PATH != 0 => {}
             // FIFOs, sockets and device nodes on disk are names only.
             _ => return Err(Errno::ENXIO),
         }
-        Ok(Opened::Disk(vol.node(ino, kind), found.entry.is_some()))
+        Ok(Opened::Disk(
+            vol.found_node(&found, ino, kind),
+            found.entry.is_some(),
+        ))
     };
     let (node, existed) = match with_place(c, dirfd, &path, follow, on_disk, in_share)? {
         Opened::Disk(node, existed) => (node, existed),
@@ -381,10 +390,13 @@ pub fn open(c: &Caller, dirfd: usize, path: usize, flags: usize, mode: usize) ->
     if flags & O_TRUNC != 0 && existed && node.kind == S_IFREG {
         node.truncate(0)?;
     }
-    let file: Arc<dyn File> = Arc::new(DiskFile { node });
-    c.process
+    let file: Arc<dyn File> = Arc::new(DiskFile { node: node.clone() });
+    let fd = c
+        .process
         .files
-        .install(OpenFile::new(file, status), flags & O_CLOEXEC != 0, 0)
+        .install(OpenFile::new(file, status), flags & O_CLOEXEC != 0, 0)?;
+    node.tell(inotify::IN_OPEN);
+    Ok(fd)
 }
 
 /// What `stat` says of `/` and `/dev` when no disk is mounted.
@@ -477,13 +489,17 @@ pub fn statx(c: &Caller, dirfd: usize, path: usize, flags: usize, buf: usize) ->
 
 /// `access`: everything runs as root, so what exists can be read and
 /// written; only executing asks for a permission bit.
-pub fn access(c: &Caller, dirfd: usize, path: usize, mode: usize) -> SysResult {
+pub fn access(c: &Caller, dirfd: usize, path: usize, mode: usize, flags: usize) -> SysResult {
     const X_OK: usize = 1;
     const W_OK: usize = 2;
     if mode & !7 != 0 {
         return Err(Errno::EINVAL);
     }
-    let stat = stat_at(c, dirfd, path, 0)?;
+    // The effective user and the real one can do the same.
+    if flags & !(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let stat = stat_at(c, dirfd, path, flags)?;
     if mode & X_OK != 0 && stat.mode & S_IFDIR == 0 && stat.mode & 0o111 == 0 {
         return Err(Errno::EACCES);
     }
@@ -751,6 +767,7 @@ pub fn rename(
             time::realtime_ns(),
         )
         .map_err(errno)?;
+    vol.moved(source, &from, &to);
     if inotify::active() {
         let dir = if kind == S_IFDIR {
             inotify::IN_ISDIR
@@ -900,8 +917,20 @@ fn set_attr(
         &path,
         follow,
         |vol, found| {
-            let (ino, _) = found.entry.ok_or(Errno::ENOENT)?;
+            let (ino, kind) = found.entry.ok_or(Errno::ENOENT)?;
             vol.set_attr(ino, attr)?;
+            if inotify::active() {
+                let dir = if kind == S_IFDIR {
+                    inotify::IN_ISDIR
+                } else {
+                    0
+                };
+                let what = inotify::IN_ATTRIB | dir;
+                if !found.name.is_empty() {
+                    inotify::tell(vol.key(found.parent), what, 0, &found.name);
+                }
+                inotify::tell(vol.key(ino), what, 0, &[]);
+            }
             Ok(0)
         },
         |pos| {
@@ -1016,7 +1045,7 @@ pub fn truncate(c: &Caller, path: usize, len: usize) -> SysResult {
         &path,
         true,
         |vol, found| match found.entry {
-            Some((ino, S_IFREG)) => Ok(Some(vol.node(ino, S_IFREG))),
+            Some((ino, S_IFREG)) => Ok(Some(vol.found_node(&found, ino, S_IFREG))),
             Some((_, S_IFDIR)) => Err(Errno::EISDIR),
             Some(_) => Err(Errno::EINVAL),
             None => Err(Errno::ENOENT),
@@ -1058,20 +1087,24 @@ pub fn ftruncate(c: &Caller, fd: usize, len: usize) -> SysResult {
 }
 
 /// `fallocate` with mode 0: the file is at least `offset + len` long
-/// afterwards. The space is not set aside: a later write can still find
-/// the disk full.
+/// afterwards, and what is written there does not find the disk full. The
+/// disk does not know that it was set aside: it is until the machine ends.
 pub fn fallocate(c: &Caller, fd: usize, mode: usize, offset: usize, len: usize) -> SysResult {
     let file = c.process.files.get(fd)?;
     if !file.writable() {
         return Err(Errno::EBADF);
     }
     let any = file.file.as_any();
-    let (disk, shared) = (
+    if any.is::<ShareFile>() {
+        // The host's folder has no such request: a C library that is told
+        // so writes the file full instead.
+        return Err(Errno::EOPNOTSUPP);
+    }
+    let (disk, memory) = (
         any.downcast_ref::<DiskFile>(),
-        any.downcast_ref::<ShareFile>(),
+        any.downcast_ref::<shm::MemFile>(),
     );
-    let memory = any.is::<shm::MemFile>();
-    if disk.is_none() && shared.is_none() && !memory {
+    if disk.is_none() && memory.is_none() {
         return Err(Errno::ENODEV);
     }
     if mode != 0 {
@@ -1081,13 +1114,13 @@ pub fn fallocate(c: &Caller, fd: usize, mode: usize, offset: usize, len: usize) 
         .checked_add(len)
         .filter(|_| len > 0 && offset as isize >= 0)
         .ok_or(Errno::EINVAL)?;
-    if end as u64 > file.file.size()? {
-        match (disk, shared) {
-            (Some(disk), _) => disk.truncate(end as u64)?,
-            (None, Some(shared)) => shared.truncate(end as u64)?,
-            // Memory: longer, and the pages come when they are touched.
-            (None, None) => file.file.truncate(end as u64)?,
-        }
+    if end as isize <= 0 {
+        return Err(Errno::EFBIG);
+    }
+    match (disk, memory) {
+        (Some(disk), _) => disk.allocate(offset as u64, end as u64)?,
+        (None, Some(memory)) => memory.object.allocate(offset as u64, end as u64)?,
+        (None, None) => {}
     }
     Ok(0)
 }
@@ -1190,6 +1223,9 @@ pub fn pwrite(c: &Caller, fd: usize, mut io: UserIo, offset: usize) -> SysResult
 /// `.` and `..` are not stored on disk: they are the first two.
 pub fn getdents(c: &Caller, fd: usize, buf: usize, len: usize) -> SysResult {
     let file = c.process.files.get(fd)?;
+    if !file.readable() {
+        return Err(Errno::EBADF);
+    }
     if let Some(dir) = file.file.as_any().downcast_ref::<ShareFile>() {
         return share_getdents(&file, dir, buf, len);
     }

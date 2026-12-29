@@ -14,6 +14,47 @@ shows it; anything not run on a platform is listed as such.
   page half written and no copy to repair it, and not start. `O_DIRECT` on a
   pipe, a socket or a device is `EINVAL`. Verified by `cargo xtask powercut`,
   whose steps now use the three.
+- Requests that were accepted and not carried out now are, or are refused.
+  Verified by `cargo xtask test` (`honest`, `fork-honest`, a program that
+  passes on Linux too) and `cargo test -p jk-core`.
+  - `pwrite` and `pwritev` through a descriptor with `O_APPEND` write at the
+    end, as on Linux; they overwrote what was at the offset.
+  - `SO_SNDTIMEO` bounds how long a TCP `send` and `connect` wait, and
+    `SO_RCVTIMEO` an `accept`: with a peer that stopped reading a `send`
+    never returned. `TCP_USER_TIMEOUT`, `TCP_SYNCNT` and `TCP_MAXSEG` act.
+  - `MADV_WIPEONFORK` and `MADV_DONTFORK`: the child of a `fork` had the
+    memory all the same, the state of a random number generator with it.
+    `MADV_REMOVE` empties shared memory.
+  - `fallocate` sets the space aside, or answers `ENOSPC`. The disk is not
+    told: it is until the machine ends. In a folder of the host it is
+    `EOPNOTSUPP`, for which C libraries have a way of their own.
+  - `setrlimit` and `prlimit64` keep what they are given and tell it back,
+    and `RLIMIT_NOFILE` is kept to.
+  - `inotify` tells a directory what happens to the files in it: opened,
+    read, written, closed, their attributes changed.
+  - `recvmsg` tells the address, interface, time to live and type of service
+    a datagram came with, when asked (`IP_PKTINFO`, `IP_RECVTTL`,
+    `IP_RECVTOS`, `IPV6_RECVPKTINFO`), and `sendmsg` takes them for one
+    datagram. `IP_TTL` and `IP_TOS` act. Sending to a broadcast address
+    needs `SO_BROADCAST`.
+  - `recvmmsg` looks at its timeout and at `MSG_WAITFORONE`, `faccessat2` at
+    its flags, and `O_PATH` gives a descriptor that does not read.
+    `MAP_32BIT` on x86_64 maps below 2 GiB. `flock` works between two opens
+    of a file in a folder of the host.
+  - Refused, as Linux does what it does not have: unknown socket options
+    (`ENOPROTOOPT`), joining a multicast group (`ENODEV`), a congestion
+    control other than `reno` (`ENOENT`), `SO_PASSCRED`, `MSG_OOB`,
+    `MSG_ERRQUEUE` with nothing queued (`EAGAIN`), `MAP_SYNC`,
+    `MAP_HUGETLB`, `O_ASYNC`. An option that is only a hint is kept and
+    told back.
+- A signal to a process was lost if the only thread that could take it
+  unblocked it at that instant, as the C library does in the child of a
+  `fork`: a `kill` right after a `fork` could leave the child alive for
+  ever. Verified by a thousand of them in the `fork` tests.
+- On a PC the old interrupt controllers are masked at boot. If its timer
+  fired before the kernel had its own interrupts set up, as in a QEMU on a
+  loaded host, the kernel died of a general protection fault. Verified by
+  300 ms of delay put there: every boot failed, and none does.
 
 ## 0.2.4 - 2026-12-28
 

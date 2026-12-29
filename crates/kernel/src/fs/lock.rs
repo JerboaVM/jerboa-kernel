@@ -10,10 +10,8 @@
 //! A program that takes no locks pays one load of [`FILES`] when it closes
 //! a descriptor.
 //!
-//! Two opens of one file in a folder of the host are two files here: the
-//! kernel has no name for the file that the server would not have to be
-//! asked for. Locks on them hold between descriptors of one open, which
-//! is what `fork` shares, and not between two opens.
+//! A file in a folder of the host is known by the number the server gave
+//! with it. Its locks are the machine's own: the host does not see them.
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -22,6 +20,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use jk_core::abi::errno::Errno;
 use jk_core::filelock::{Locks, Owner, Range, Refused};
 
+use super::share::ShareFile;
 use super::{File, OpenFile};
 use jk_hal::sync::SpinLock;
 
@@ -42,6 +41,9 @@ static WAITERS: WaitQueue = WaitQueue::new();
 fn key(file: &Arc<dyn File>) -> Key {
     match file.node() {
         Some(node) => (Arc::as_ptr(&node.vol) as usize, u64::from(node.ino)),
+        None if let Some(shared) = file.as_any().downcast_ref::<ShareFile>() => {
+            (Arc::as_ptr(shared.share()) as usize, shared.number())
+        }
         None => (Arc::as_ptr(file).cast::<()>() as usize, u64::MAX),
     }
 }

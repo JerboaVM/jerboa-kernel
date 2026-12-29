@@ -561,6 +561,11 @@ impl ShareFile {
         &self.names
     }
 
+    /// The number the server knows the file by, the same in every open.
+    pub fn number(&self) -> u64 {
+        self.qid.path
+    }
+
     pub fn is_dir(&self) -> bool {
         self.qid.is_dir()
     }

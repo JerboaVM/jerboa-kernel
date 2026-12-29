@@ -1,25 +1,32 @@
 //! A socket as a file: what a descriptor of one refers to.
 
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use core::any::Any;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use jk_core::abi::errno::Errno;
 use jk_core::abi::stat::{S_IFSOCK, Stat};
 use jk_core::net::wire::Ip4;
+use jk_hal::sync::SpinLock;
 use jk_hal::time::now_ns;
 
 use super::tcp::TcpSock;
-use super::udp::UdpSock;
+use super::udp::{Came, Going, UdpSock};
 use crate::fs::{Events, File, PollHub};
 use crate::signal::{self, SIGPIPE, SigInfo};
 use crate::uaccess::{self, UserIo};
 
+pub const MSG_OOB: u32 = 0x1;
 pub const MSG_PEEK: u32 = 0x2;
+pub const MSG_CTRUNC: u32 = 0x8;
 pub const MSG_TRUNC: u32 = 0x20;
 pub const MSG_DONTWAIT: u32 = 0x40;
 pub const MSG_WAITALL: u32 = 0x100;
+pub const MSG_ERRQUEUE: u32 = 0x2000;
 pub const MSG_NOSIGNAL: u32 = 0x4000;
+const MSG_MORE: u32 = 0x8000;
+pub const MSG_WAITFORONE: u32 = 0x1_0000;
 
 pub enum Proto {
     Tcp(Arc<TcpSock>),
@@ -37,7 +44,19 @@ pub struct Socket {
     /// How long a read and a write wait, in nanoseconds; 0 for ever.
     pub rcv_timeout: AtomicU64,
     pub snd_timeout: AtomicU64,
+    /// Options that ask for nothing this kernel would do differently, by
+    /// level and name: kept to be told back.
+    pub kept: SpinLock<BTreeMap<(usize, usize), i32>>,
+    /// What `recvmsg` says of a datagram besides its bytes: the `TELL_`
+    /// bits.
+    pub tells: AtomicU32,
 }
+
+/// `IP_PKTINFO`, `IP_RECVTTL`, `IP_RECVTOS` and `IPV6_RECVPKTINFO`.
+pub const TELL_PKTINFO: u32 = 1;
+pub const TELL_TTL: u32 = 2;
+pub const TELL_TOS: u32 = 4;
+pub const TELL_PKTINFO6: u32 = 8;
 
 /// What a read brought.
 pub struct Read {
@@ -47,6 +66,7 @@ pub struct Read {
     pub truncated: bool,
     /// The datagram's real length.
     pub len: usize,
+    pub came: Option<Came>,
 }
 
 impl Socket {
@@ -57,6 +77,23 @@ impl Socket {
             proto,
             rcv_timeout: AtomicU64::new(0),
             snd_timeout: AtomicU64::new(0),
+            kept: SpinLock::new(BTreeMap::new()),
+            tells: AtomicU32::new(0),
+        })
+    }
+
+    /// The socket of a connection this listener took: it starts with the
+    /// listener's options.
+    pub fn accepted(&self, child: Arc<TcpSock>) -> Arc<Socket> {
+        let timeout = |of: &AtomicU64| AtomicU64::new(of.load(Ordering::Relaxed));
+        Arc::new(Socket {
+            v6: self.v6,
+            v6only: AtomicBool::new(self.v6only.load(Ordering::Relaxed)),
+            proto: Proto::Tcp(child),
+            rcv_timeout: timeout(&self.rcv_timeout),
+            snd_timeout: timeout(&self.snd_timeout),
+            kept: SpinLock::new(self.kept.lock().clone()),
+            tells: AtomicU32::new(self.tells.load(Ordering::Relaxed)),
         })
     }
 
@@ -67,23 +104,42 @@ impl Socket {
         }
     }
 
+    /// When a write that starts now gives up: `SO_SNDTIMEO`.
+    pub fn send_deadline(&self) -> Option<u64> {
+        deadline(&self.snd_timeout)
+    }
+
+    /// When a read or an `accept` that starts now gives up:
+    /// `SO_RCVTIMEO`.
+    pub fn recv_deadline(&self) -> Option<u64> {
+        deadline(&self.rcv_timeout)
+    }
+
     pub fn send(
         &self,
         io: &mut UserIo,
         to: Option<(Ip4, u16)>,
+        going: Going,
         nonblock: bool,
         flags: u32,
     ) -> Result<usize, Errno> {
         let nonblock = nonblock || flags & MSG_DONTWAIT != 0;
+        if flags & MSG_OOB != 0 {
+            // Urgent data would arrive in line, as any other.
+            return Err(Errno::EOPNOTSUPP);
+        }
         let result = match &self.proto {
             Proto::Tcp(tcp) => {
                 if to.is_some() && tcp.remote().is_none() {
                     return Err(Errno::ENOTCONN);
                 }
-                tcp.wait_writable(nonblock)?;
-                tcp.send(io, nonblock)
+                let deadline = self.send_deadline();
+                tcp.wait_writable(nonblock, deadline)?;
+                tcp.send(io, nonblock, deadline)
             }
-            Proto::Udp(udp) => udp.send(to, io),
+            // One datagram out of several calls is not put together.
+            Proto::Udp(_) if flags & MSG_MORE != 0 => Err(Errno::EOPNOTSUPP),
+            Proto::Udp(udp) => udp.send(to, going, io),
         };
         if result == Err(Errno::EPIPE) && flags & MSG_NOSIGNAL == 0 {
             signal::send_thread(&crate::sched::current(), SigInfo::kernel(SIGPIPE));
@@ -94,8 +150,17 @@ impl Socket {
     pub fn recv(&self, io: &mut UserIo, nonblock: bool, flags: u32) -> Result<Read, Errno> {
         let nonblock = nonblock || flags & MSG_DONTWAIT != 0;
         let peek = flags & MSG_PEEK != 0;
-        let timeout = self.rcv_timeout.load(Ordering::Relaxed);
-        let deadline = (timeout != 0).then(|| now_ns() + timeout);
+        if flags & MSG_ERRQUEUE != 0 {
+            // No error is ever queued there.
+            return Err(Errno::EAGAIN);
+        }
+        if flags & MSG_OOB != 0 {
+            return Err(match &self.proto {
+                Proto::Tcp(_) => Errno::EINVAL,
+                Proto::Udp(_) => Errno::EOPNOTSUPP,
+            });
+        }
+        let deadline = self.recv_deadline();
         match &self.proto {
             Proto::Tcp(tcp) => {
                 let all = flags & MSG_WAITALL != 0 && !nonblock;
@@ -105,6 +170,7 @@ impl Socket {
                     from: None,
                     truncated: false,
                     len: copied,
+                    came: None,
                 })
             }
             Proto::Udp(udp) => {
@@ -114,10 +180,16 @@ impl Socket {
                     from: Some(d.from),
                     truncated: d.len > d.copied,
                     len: d.len,
+                    came: Some(d.came),
                 })
             }
         }
     }
+}
+
+fn deadline(timeout: &AtomicU64) -> Option<u64> {
+    let timeout = timeout.load(Ordering::Relaxed);
+    (timeout != 0).then(|| now_ns().saturating_add(timeout))
 }
 
 impl File for Socket {
@@ -126,7 +198,7 @@ impl File for Socket {
     }
 
     fn write(&self, io: &mut UserIo, nonblock: bool) -> Result<usize, Errno> {
-        self.send(io, None, nonblock, 0)
+        self.send(io, None, Going::default(), nonblock, 0)
     }
 
     fn poll(&self) -> Events {

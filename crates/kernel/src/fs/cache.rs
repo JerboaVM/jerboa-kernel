@@ -150,6 +150,9 @@ pub struct Shared {
     pub ino: u32,
     /// The file lost its last name while in use.
     pub removed: AtomicBool,
+    /// The directory and the name the file was last opened by, for the
+    /// watches of that directory. A rename changes it.
+    place: SpinLock<Option<(u32, Vec<u8>)>>,
     /// The file is the program that is running, whose pages are the
     /// program's memory: it is not to be written to.
     pub text: AtomicBool,
@@ -198,6 +201,7 @@ impl Shared {
         Self {
             ino,
             removed: AtomicBool::new(false),
+            place: SpinLock::new(None),
             text: AtomicBool::new(false),
             mappers: SpinLock::new(Vec::new()),
             size: AtomicU64::new(u64::MAX),
@@ -221,6 +225,18 @@ impl Shared {
     }
 
     /// The file's size, if it differs or may differ from the inode's.
+    /// Notes that the file is `name` in the directory `parent`.
+    pub fn set_place(&self, parent: u32, name: &[u8]) {
+        let place = (!name.is_empty()).then(|| (parent, name.to_vec()));
+        let old = core::mem::replace(&mut *self.place.lock(), place);
+        drop(old);
+    }
+
+    /// The directory the file is in and its name there, if known.
+    pub fn place(&self) -> Option<(u32, Vec<u8>)> {
+        self.place.lock().clone()
+    }
+
     /// Notes that `space` maps the file.
     pub fn add_mapper(&self, space: &Arc<AddressSpace>) {
         let mut mappers = self.mappers.lock();
@@ -1358,7 +1374,9 @@ pub fn truncate(vol: &Volume, shared: &Shared, size: u64) -> Result<(), Errno> {
         for space in shared.mappers() {
             space.cut_file(shared, size.div_ceil(PAGE));
         }
-        cache.drop_from(vol, size.div_ceil(PAGE) as u32);
+        let keep = size.div_ceil(PAGE) as u32;
+        cache.drop_from(vol, keep);
+        vol.fs.lock().unpromise(shared.ino, keep);
         // What stays of the last page is followed by zeros.
         let used = (size % PAGE) as usize;
         if used != 0
@@ -1381,6 +1399,57 @@ pub fn truncate(vol: &Volume, shared: &Shared, size: u64) -> Result<(), Errno> {
         cache.set_size(shared, size);
     }
     cache.stamp(shared);
+    Ok(())
+}
+
+/// Sets space aside for the bytes from `offset` to `end`, so that writing
+/// them does not find the disk full. All of it or, with `ENOSPC`, none.
+pub fn set_aside(vol: &Volume, shared: &Shared, offset: u64, end: u64) -> Result<(), Errno> {
+    if end > FILE_MAX {
+        return Err(Errno::EFBIG);
+    }
+    let (first, last) = ((offset / PAGE) as u32, end.div_ceil(PAGE) as u32);
+    let guard = lock_settled(shared);
+    // The dirty pages have their blocks already, which the file system
+    // does not know as the file's until they are written.
+    let mut placed: Vec<Range<u32>> = guard
+        .runs
+        .iter()
+        .map(|run| run.block..run.block + run.len)
+        .collect();
+    placed.sort_unstable_by_key(|run| run.start);
+    let mut holes: Vec<Range<u32>> = Vec::new();
+    let mut at = first;
+    for run in placed {
+        if run.start > at && at < last {
+            holes.push(at..run.start.min(last));
+        }
+        at = at.max(run.end);
+    }
+    if at < last {
+        holes.push(at..last);
+    }
+    let mut fs = vol.fs.lock();
+    let before = fs.promised(shared.ino);
+    for (i, hole) in holes.iter().enumerate() {
+        let mut result = fs.promise(shared.ino, hole.start, hole.end - hole.start);
+        if result == Err(FsError::NoSpace) {
+            // What was removed lately is free once the journal has let
+            // go of it.
+            result = fs
+                .sync()
+                .and_then(|()| fs.checkpoint())
+                .and_then(|()| fs.promise(shared.ino, hole.start, hole.end - hole.start));
+        }
+        if let Err(e) = result {
+            // A file that had nothing set aside is left so. Of one that
+            // had, more than it had may stay: it is the file's to use.
+            if before == 0 && i > 0 {
+                fs.unpromise(shared.ino, 0);
+            }
+            return Err(errno(e));
+        }
+    }
     Ok(())
 }
 

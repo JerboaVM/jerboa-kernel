@@ -9,7 +9,7 @@
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use jk_core::abi::errno::Errno;
 use jk_core::abi::stat::Stat;
@@ -65,8 +65,10 @@ pub const O_DIRECT: u32 = 0o200000;
 pub const O_DSYNC: u32 = 0o10000;
 /// `O_DSYNC` is one of its two bits.
 pub const O_SYNC: u32 = 0o4010000;
+/// The descriptor names the file and does not read or write it.
+pub const O_PATH: u32 = 0o10000000;
 /// What an open file remembers of the flags it was opened with.
-pub const O_STATUS: u32 = O_ACCMODE | O_APPEND | O_NONBLOCK | O_DIRECT | O_SYNC;
+pub const O_STATUS: u32 = O_ACCMODE | O_APPEND | O_NONBLOCK | O_DIRECT | O_SYNC | O_PATH;
 
 /// Something a descriptor can refer to. The defaults describe a file that
 /// supports nothing, so each kind only writes what it has.
@@ -238,7 +240,7 @@ impl Drop for OpenFile {
             } else {
                 inotify::IN_CLOSE_NOWRITE
             };
-            inotify::tell(node.key(), how, 0, &[]);
+            node.tell(how);
         }
     }
 }
@@ -270,11 +272,11 @@ impl OpenFile {
     }
 
     pub fn readable(&self) -> bool {
-        self.flags() & O_ACCMODE != O_WRONLY
+        self.flags() & O_ACCMODE != O_WRONLY && self.flags() & O_PATH == 0
     }
 
     pub fn writable(&self) -> bool {
-        self.flags() & O_ACCMODE != 0
+        self.flags() & O_ACCMODE != 0 && self.flags() & O_PATH == 0
     }
 
     pub fn read(&self, io: &mut UserIo) -> Result<usize, Errno> {
@@ -307,12 +309,14 @@ impl OpenFile {
         self.file.write(io, self.nonblocking())
     }
 
-    /// Writes at `offset`, wherever the descriptor is.
+    /// Writes at `offset`. With `O_APPEND`, at the end all the same:
+    /// POSIX has it otherwise, and Linux does this and says so.
     pub fn write_at(&self, io: &mut UserIo, offset: u64) -> Result<usize, Errno> {
         if !self.writable() {
             return Err(Errno::EBADF);
         }
-        let (n, _) = self.file.write_at(io, Some(offset))?;
+        let at = (self.flags() & O_APPEND == 0).then_some(offset);
+        let (n, _) = self.file.write_at(io, at)?;
         self.settled(n)
     }
 
@@ -336,12 +340,15 @@ struct Slot {
     cloexec: bool,
 }
 
-/// Most descriptors a process may have open: the hard `RLIMIT_NOFILE`.
+/// Most descriptors a process may have open, whatever it asks for: where
+/// `RLIMIT_NOFILE` starts and what it does not pass.
 pub const MAX_FDS: usize = 1 << 20;
 
 /// The descriptors of a process.
 pub struct FdTable {
     slots: SpinLock<Vec<Option<Slot>>>,
+    /// The soft `RLIMIT_NOFILE`: no descriptor is given from here on.
+    limit: AtomicUsize,
 }
 
 impl FdTable {
@@ -359,6 +366,7 @@ impl FdTable {
             .collect();
         Self {
             slots: SpinLock::new(slots),
+            limit: AtomicUsize::new(MAX_FDS),
         }
     }
 
@@ -367,7 +375,18 @@ impl FdTable {
     pub fn fork(&self) -> Self {
         Self {
             slots: SpinLock::new(self.slots.lock().clone()),
+            limit: AtomicUsize::new(self.limit()),
         }
+    }
+
+    /// The first number no new descriptor gets. The ones open already
+    /// past it stay.
+    pub fn limit(&self) -> usize {
+        self.limit.load(Ordering::Relaxed)
+    }
+
+    pub fn set_limit(&self, limit: usize) {
+        self.limit.store(limit.min(MAX_FDS), Ordering::Relaxed);
     }
 
     pub fn get(&self, fd: usize) -> Result<Arc<OpenFile>, Errno> {
@@ -383,14 +402,15 @@ impl FdTable {
 
     /// Installs `file` at the lowest free descriptor not below `min`.
     pub fn install(&self, file: Arc<OpenFile>, cloexec: bool, min: usize) -> Result<usize, Errno> {
-        if min >= MAX_FDS {
+        let limit = self.limit();
+        if min > 0 && min >= limit {
             return Err(Errno::EINVAL);
         }
         let mut slots = self.slots.lock();
         let fd = (min..slots.len())
             .find(|&i| slots[i].is_none())
             .unwrap_or(slots.len().max(min));
-        if fd >= MAX_FDS {
+        if fd >= limit {
             return Err(Errno::EMFILE);
         }
         if fd >= slots.len() {
@@ -403,7 +423,7 @@ impl FdTable {
     /// `dup2`/`dup3`: makes `new` refer to what `old` refers to, closing
     /// what `new` referred to.
     pub fn replace(&self, old: usize, new: usize, cloexec: bool) -> Result<usize, Errno> {
-        if new >= MAX_FDS {
+        if new >= self.limit() {
             return Err(Errno::EBADF);
         }
         let closed = {

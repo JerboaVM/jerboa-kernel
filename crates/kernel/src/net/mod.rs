@@ -320,7 +320,12 @@ pub struct Route {
     pub mtu: usize,
     /// Whoever carries the packets cuts TCP segments to size.
     pub segments: bool,
+    pub ttl: u8,
+    pub tos: u8,
 }
+
+/// The time to live of a packet whose socket asks for no other.
+pub const TTL: u8 = 64;
 
 /// The way to `dst`, from `src` if the socket is bound to an address.
 pub fn route(dst: Ip4, src: Ip4) -> Result<Route, Errno> {
@@ -332,6 +337,8 @@ pub fn route(dst: Ip4, src: Ip4) -> Result<Route, Errno> {
             src: if src == ANY { dst } else { src },
             mtu: LOOP_MTU,
             segments: false,
+            ttl: TTL,
+            tos: 0,
         });
     }
     let list = ifaces();
@@ -353,7 +360,27 @@ pub fn route(dst: Ip4, src: Ip4) -> Result<Route, Errno> {
         },
         mtu: iface.mtu,
         segments: iface.nic.segments(),
+        ttl: TTL,
+        tos: 0,
     })
+}
+
+/// The machine's own address that `to` reached on the interface numbered
+/// `interface`: `to` itself unless that is everybody's.
+pub fn own_address(to: Ip4, interface: u32) -> Ip4 {
+    if is_local(to) {
+        return to;
+    }
+    (interface as usize)
+        .checked_sub(2)
+        .and_then(|card| ifaces().get(card))
+        .map_or(LOCALHOST, |iface| iface.addr)
+}
+
+/// Whether everybody on a network this machine is on gets what is sent
+/// to `ip`.
+pub fn is_broadcast(ip: Ip4) -> bool {
+    ip == [255; 4] || ifaces().iter().any(|i| i.broadcast() == ip)
 }
 
 /// How many packets of data the way out takes now. With none, the TCP
@@ -377,7 +404,8 @@ pub fn send_ip(route: &Route, dst: Ip4, proto: u8, mut p: Packet) {
         src: route.src,
         dst,
         proto,
-        ttl: 64,
+        ttl: route.ttl,
+        tos: route.tos,
         id: IP_ID.fetch_add(1, Ordering::Relaxed),
         header_len: IP4_LEN,
         total_len: total,
@@ -631,7 +659,9 @@ fn ip_input(from: Option<usize>, head: &[u8], mut data: Bytes, csum_ok: bool) {
                     return;
                 }
             }
-            udp::input(ip.src, ip.dst, &udp, data);
+            // As `links` numbers them: the loopback is the first.
+            let index = from.map_or(1, |card| card as u32 + 2);
+            udp::input(&ip, index, &udp, data);
         }
         PROTO_ICMP => icmp_input(&ip, data),
         _ => {}

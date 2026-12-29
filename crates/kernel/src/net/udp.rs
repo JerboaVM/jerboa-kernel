@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use jk_core::abi::errno::Errno;
-use jk_core::net::wire::{Ip4, PROTO_UDP, Sum, UDP_LEN, Udp};
+use jk_core::net::wire::{Ip4, Ipv4, PROTO_UDP, Sum, UDP_LEN, Udp};
 use jk_hal::sync::SpinLock;
 
 use super::buf::Bytes;
@@ -33,14 +33,44 @@ const RCV_DEFAULT: usize = 256 * 1024;
 /// The sockets bound to each port, in the order they were bound.
 static SOCKS: SpinLock<BTreeMap<u16, Vec<Arc<UdpSock>>>> = SpinLock::new(BTreeMap::new());
 
+/// How a datagram came: what `recvmsg` can be asked to say of it.
+#[derive(Clone, Copy, Default)]
+pub struct Came {
+    /// The address it was sent to, and the interface it came in by.
+    pub to: Ip4,
+    pub interface: u32,
+    pub ttl: u8,
+    pub tos: u8,
+}
+
+/// How one datagram is to go, where the program says so with it.
+#[derive(Clone, Copy, Default)]
+pub struct Going {
+    /// The address it leaves from.
+    pub from: Option<Ip4>,
+    pub ttl: Option<u8>,
+    pub tos: Option<u8>,
+}
+
+#[derive(Clone)]
+struct Queued {
+    from: Addr,
+    came: Came,
+    data: Vec<u8>,
+}
+
 struct Inner {
     local: Addr,
     bound: bool,
     remote: Option<Addr>,
-    queue: VecDeque<(Addr, Vec<u8>)>,
+    queue: VecDeque<Queued>,
     queued: usize,
     rcv_buf: usize,
     shut_rd: bool,
+    /// It may send to everybody (`SO_BROADCAST`).
+    broadcast: bool,
+    ttl: u8,
+    tos: u8,
 }
 
 pub struct UdpSock {
@@ -55,6 +85,7 @@ pub struct UdpSock {
 pub struct Datagram {
     pub copied: usize,
     pub from: Addr,
+    pub came: Came,
     pub len: usize,
 }
 
@@ -71,6 +102,9 @@ impl UdpSock {
                 queued: 0,
                 rcv_buf: RCV_DEFAULT,
                 shut_rd: false,
+                broadcast: false,
+                ttl: super::TTL,
+                tos: 0,
             }),
         })
     }
@@ -89,6 +123,19 @@ impl UdpSock {
 
     pub fn rcv_buf(&self) -> usize {
         self.inner.lock().rcv_buf
+    }
+
+    pub fn set_broadcast(&self, on: bool) {
+        self.inner.lock().broadcast = on;
+    }
+
+    /// The time to live and the type of service of what it sends.
+    pub fn set_ttl(&self, ttl: u8) {
+        self.inner.lock().ttl = ttl;
+    }
+
+    pub fn set_tos(&self, tos: u8) {
+        self.inner.lock().tos = tos;
     }
 
     pub fn set_reuse(&self, on: bool) {
@@ -144,6 +191,9 @@ impl UdpSock {
     /// Fixes the peer: datagrams go to it and only its datagrams arrive.
     pub fn connect(self: &Arc<Self>, addr: Ip4, port: u16) -> Result<(), Errno> {
         let route = super::route(addr, ANY)?;
+        if super::is_broadcast(addr) && !self.inner.lock().broadcast {
+            return Err(Errno::EACCES);
+        }
         self.bound()?;
         let mut inner = self.inner.lock();
         if inner.local.0 == ANY {
@@ -157,18 +207,38 @@ impl UdpSock {
         self.inner.lock().remote = None;
     }
 
-    pub fn send(self: &Arc<Self>, to: Option<Addr>, io: &mut UserIo) -> Result<usize, Errno> {
+    pub fn send(
+        self: &Arc<Self>,
+        to: Option<Addr>,
+        going: Going,
+        io: &mut UserIo,
+    ) -> Result<usize, Errno> {
         let len = io.remaining();
         if len > MAX {
             return Err(Errno::EMSGSIZE);
         }
         self.bound()?;
-        let (local, remote) = {
+        let (local, remote, broadcast, ttl, tos) = {
             let inner = self.inner.lock();
-            (inner.local, inner.remote)
+            (
+                inner.local,
+                inner.remote,
+                inner.broadcast,
+                inner.ttl,
+                inner.tos,
+            )
         };
         let to = to.or(remote).ok_or(Errno::EDESTADDRREQ)?;
-        let route = super::route(to.0, local.0)?;
+        if super::is_broadcast(to.0) && !broadcast {
+            // As on Linux: who means to reach everybody says so.
+            return Err(Errno::EACCES);
+        }
+        if going.from.is_some_and(|from| !super::is_local(from)) {
+            return Err(Errno::ENETUNREACH);
+        }
+        let mut route = super::route(to.0, going.from.unwrap_or(local.0))?;
+        route.ttl = going.ttl.unwrap_or(ttl);
+        route.tos = going.tos.unwrap_or(tos);
         if 20 + UDP_LEN + len > route.mtu {
             return Err(Errno::EMSGSIZE);
         }
@@ -211,18 +281,19 @@ impl UdpSock {
                     inner.queue.front().cloned()
                 } else {
                     let taken = inner.queue.pop_front();
-                    if let Some((_, data)) = &taken {
-                        inner.queued -= data.len();
+                    if let Some(taken) = &taken {
+                        inner.queued -= taken.data.len();
                     }
                     taken
                 }
             };
-            if let Some((from, data)) = taken {
+            if let Some(Queued { from, came, data }) = taken {
                 let n = data.len().min(io.remaining());
                 io.put(&data[..n])?;
                 return Ok(Datagram {
                     copied: n,
                     from,
+                    came,
                     len: data.len(),
                 });
             }
@@ -230,6 +301,7 @@ impl UdpSock {
                 return Ok(Datagram {
                     copied: 0,
                     from: (ANY, 0),
+                    came: Came::default(),
                     len: 0,
                 });
             }
@@ -245,7 +317,7 @@ impl UdpSock {
 
     /// Bytes of the next datagram.
     pub fn readable(&self) -> usize {
-        self.inner.lock().queue.front().map_or(0, |(_, d)| d.len())
+        self.inner.lock().queue.front().map_or(0, |d| d.data.len())
     }
 
     pub fn shutdown(&self, read: bool) {
@@ -278,8 +350,9 @@ impl UdpSock {
     }
 }
 
-/// A datagram arrived.
-pub fn input(src: Ip4, dst: Ip4, h: &Udp, data: Bytes) {
+/// A datagram arrived, by the interface `interface`.
+pub fn input(ip: &Ipv4, interface: u32, h: &Udp, data: Bytes) {
+    let (src, dst) = (ip.src, ip.dst);
     let Some(held) = SOCKS.lock().get(&h.dst).cloned() else {
         return;
     };
@@ -309,7 +382,16 @@ pub fn input(src: Ip4, dst: Ip4, h: &Udp, data: Bytes) {
         let mut copy = vec![0u8; data.len()];
         data.peek(&mut copy);
         inner.queued += copy.len();
-        inner.queue.push_back((from, copy));
+        inner.queue.push_back(Queued {
+            from,
+            came: Came {
+                to: dst,
+                interface,
+                ttl: ip.ttl,
+                tos: ip.tos,
+            },
+            data: copy,
+        });
     }
     sock.hub.notify();
 }

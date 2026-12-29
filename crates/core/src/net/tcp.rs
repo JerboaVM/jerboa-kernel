@@ -278,6 +278,14 @@ pub struct Tcb<P> {
     keep_probes: u32,
     keep_probe: bool,
     last_rx: u64,
+
+    /// How long what was sent may go unanswered (RFC 5482), in place of
+    /// a number of retransmissions.
+    user_timeout: Option<u64>,
+    /// Since when it has, once it had to be sent again or the window
+    /// asked about.
+    stalled_since: Option<u64>,
+    syn_retries: u32,
 }
 
 impl<P: Payload> Tcb<P> {
@@ -337,6 +345,9 @@ impl<P: Payload> Tcb<P> {
             keep_probes: 0,
             keep_probe: false,
             last_rx: now,
+            user_timeout: None,
+            stalled_since: None,
+            syn_retries: SYN_RETRIES,
         }
     }
 
@@ -469,6 +480,21 @@ impl<P: Payload> Tcb<P> {
         self.keep_probes = 0;
     }
 
+    /// Ends the connection once what it sent, or a shut window, has gone
+    /// unanswered for `timeout`; `None` for the usual number of tries.
+    pub fn set_user_timeout(&mut self, timeout: Option<u64>) {
+        self.user_timeout = timeout;
+    }
+
+    /// How many times a SYN is sent again before giving up.
+    pub fn set_syn_retries(&mut self, retries: u32) {
+        self.syn_retries = retries;
+    }
+
+    fn user_deadline(&self) -> Option<u64> {
+        Some(self.stalled_since? + self.user_timeout?)
+    }
+
     /// Nobody will read or write any more: what arrives from here on is
     /// answered with a reset.
     pub fn orphan(&mut self) {
@@ -546,6 +572,7 @@ impl<P: Payload> Tcb<P> {
         self.rexmit_at = None;
         self.delack_at = None;
         self.timewait_at = None;
+        self.stalled_since = None;
         self.ack_now = false;
         self.ooo.clear();
     }
@@ -557,7 +584,8 @@ impl<P: Payload> Tcb<P> {
     /// The earliest time [`Tcb::on_timers`] has something to do.
     pub fn deadline(&self) -> Option<u64> {
         let keep = self.keep_deadline();
-        [self.rexmit_at, self.delack_at, self.timewait_at, keep]
+        let user = self.user_deadline();
+        [self.rexmit_at, self.delack_at, self.timewait_at, keep, user]
             .into_iter()
             .flatten()
             .min()
@@ -583,7 +611,13 @@ impl<P: Payload> Tcb<P> {
         }
         if self.keep_deadline().is_some_and(|t| t <= now) {
             let k = self.keepalive.expect("a deadline needs the setting");
-            if self.keep_probes >= k.count {
+            // With a user timeout it is the time that counts, not how
+            // often the peer was asked.
+            let dead = match self.user_timeout {
+                Some(limit) => self.keep_probes > 0 && now >= self.last_rx + limit,
+                None => self.keep_probes >= k.count,
+            };
+            if dead {
                 self.rst_out = Some(Out {
                     seq: self.snd_nxt,
                     ack: self.rcv_nxt,
@@ -600,6 +634,10 @@ impl<P: Payload> Tcb<P> {
             self.keep_probes += 1;
             self.keep_probe = true;
         }
+        if self.user_deadline().is_some_and(|t| t <= now) {
+            self.end(Some(Error::TimedOut));
+            return;
+        }
         if self.rexmit_at.is_some_and(|t| t <= now) {
             self.rexmit_at = None;
             self.on_rexmit(now);
@@ -607,11 +645,19 @@ impl<P: Payload> Tcb<P> {
     }
 
     fn on_rexmit(&mut self, now: u64) {
+        if !matches!(self.state, State::Closed | State::TimeWait) && self.stalled_since.is_none() {
+            // The timer ran since what it is for was sent.
+            self.stalled_since = Some(now.saturating_sub(self.rto));
+            if self.user_deadline().is_some_and(|t| t <= now) {
+                self.end(Some(Error::TimedOut));
+                return;
+            }
+        }
         match self.state {
             State::Closed | State::TimeWait => return,
             State::SynSent | State::SynRcvd => {
                 self.retries += 1;
-                if self.retries > SYN_RETRIES {
+                if self.retries > self.syn_retries {
                     self.end(Some(Error::TimedOut));
                     return;
                 }
@@ -620,7 +666,7 @@ impl<P: Payload> Tcb<P> {
             }
             _ if self.snd_una != self.snd_max && self.snd_wnd > 0 => {
                 self.retries += 1;
-                if self.retries > DATA_RETRIES {
+                if self.retries > DATA_RETRIES && self.user_timeout.is_none() {
                     self.end(Some(Error::TimedOut));
                     return;
                 }
@@ -1171,6 +1217,7 @@ impl<P: Payload> Tcb<P> {
         self.take_syn(h);
         if ack_ok {
             self.snd_una = h.ack;
+            self.stalled_since = None;
             self.snd_wl2 = h.ack;
             self.state = State::Established;
             self.changed = true;
@@ -1261,6 +1308,10 @@ impl<P: Payload> Tcb<P> {
             window_changed = wnd != self.snd_wnd;
             if wnd > self.snd_wnd {
                 self.changed = true;
+                if self.snd_wnd == 0 {
+                    // The window opened: that was what was waited for.
+                    self.stalled_since = None;
+                }
             }
             self.snd_wnd = wnd;
             self.max_wnd = self.max_wnd.max(wnd);
@@ -1299,6 +1350,7 @@ impl<P: Payload> Tcb<P> {
             self.measured(now.saturating_sub(at));
         }
         self.snd_una = h.ack;
+        self.stalled_since = None;
         if lt(self.snd_nxt, self.snd_una) {
             self.snd_nxt = self.snd_una;
         }

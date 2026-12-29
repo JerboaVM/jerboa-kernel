@@ -274,6 +274,7 @@ impl Fs {
         self.dirs.remove(&ino);
         // The number will be used again, by a file that was never cut.
         self.cut.remove(&ino);
+        self.unpromise(ino, 0);
         self.free_inode(ino)
     }
 
@@ -1011,6 +1012,61 @@ impl Fs {
         })
     }
 
+    /// Sets blocks aside for the holes file `ino` has among the `count`
+    /// blocks from `block`: a write there ([`Fs::place`]) will not find
+    /// the disk full because of what others wrote. All of them or, with
+    /// `NoSpace`, none. Nothing changes on disk: the promise lasts until
+    /// the holes are written, the file is cut or removed, or the machine
+    /// ends.
+    pub fn promise(&mut self, ino: u32, block: u32, count: u32) -> Result<(), FsError> {
+        self.writable()?;
+        let inode = self.iget(ino)?;
+        if inode.kind() != S_IFREG {
+            return Err(FsError::Invalid);
+        }
+        let end = u64::from(block) + u64::from(count);
+        if end > FILE_BLOCKS_MAX + 1 {
+            return Err(FsError::TooLarge);
+        }
+        let root = self.extent_root(&inode)?;
+        let mut holes: Vec<(u32, u32)> = Vec::new();
+        let mut blocks = 0;
+        let mut at = u64::from(block);
+        while at < end {
+            match self.tree_lookup(&root, ino, at as u32)? {
+                Mapping::Mapped { len, .. } => at += u64::from(len),
+                Mapping::Hole { until } => {
+                    let to = until.map_or(end, |until| u64::from(until).min(end));
+                    let (from, to) = (at as u32, to as u32);
+                    blocks += u64::from(to - from) - self.promised.count(ino, from, to);
+                    holes.push((from, to));
+                    at = u64::from(to);
+                }
+            }
+        }
+        if blocks == 0 {
+            return Ok(());
+        }
+        if self.alloc.free() < HEADROOM + self.held + self.promised.cost(ino, blocks) {
+            return Err(FsError::NoSpace);
+        }
+        for (from, to) in holes {
+            self.held += self.promised.add(ino, from, to);
+        }
+        Ok(())
+    }
+
+    /// Gives up what file `ino` was promised from logical block `block`
+    /// on: it was cut there.
+    pub fn unpromise(&mut self, ino: u32, block: u32) {
+        self.held -= self.promised.end(ino, block, u32::MAX);
+    }
+
+    /// Blocks set aside for file `ino` and not written yet.
+    pub fn promised(&self, ino: u32) -> u64 {
+        self.promised.of(ino)
+    }
+
     /// Says where `count` blocks of file `ino` from logical block `block`
     /// are to be written: the blocks the file already has there, and, for
     /// its holes, blocks reserved now (near `goal`, or after the file's
@@ -1038,6 +1094,8 @@ impl Fs {
         }
         let root = self.extent_root(&inode)?;
         let mut runs: Vec<Run> = Vec::new();
+        // Promises that these runs keep.
+        let mut kept: Vec<(u32, u32)> = Vec::new();
         let mut goal = goal;
         let (mut at, end) = (block, block + count);
         while at < end {
@@ -1058,14 +1116,25 @@ impl Fs {
                         };
                         // The run holds back a block for its extent, and
                         // the reservation must leave that one too.
-                        self.held += 1;
-                        let (physical, got) = match self.reserve(goal, u64::from(want)) {
+                        // What the file was promised here is for it.
+                        let own = self.promised.count(ino, at, at + want);
+                        let spare = own > 0 && self.promised.take_spare(ino);
+                        self.held = self.held + u64::from(!spare) - own;
+                        let reserved = self.reserve(goal, u64::from(want));
+                        self.held += own;
+                        let (physical, got) = match reserved {
                             Ok(reserved) => reserved,
                             Err(e) => {
                                 self.held -= 1;
                                 return Err(e);
                             }
                         };
+                        if own > 0 {
+                            let got = at + got as u32;
+                            self.promised
+                                .each(ino, at, got, |from, to| kept.push((from, to)));
+                            self.held -= self.promised.end(ino, at, got);
+                        }
                         Ok(Run {
                             block: at,
                             physical,
@@ -1083,6 +1152,9 @@ impl Fs {
                 }
                 Err(e) => {
                     self.unplace(&runs);
+                    for (from, to) in kept {
+                        self.held += self.promised.add(ino, from, to);
+                    }
                     return Err(e);
                 }
             }
@@ -1220,7 +1292,9 @@ impl Fs {
             }
             inode.mtime = now_ns;
             inode.ctime = now_ns;
-            fs.iput(ino, &inode)
+            fs.iput(ino, &inode)?;
+            fs.held += fs.promised.return_spare(ino, new);
+            Ok(())
         })
     }
 
