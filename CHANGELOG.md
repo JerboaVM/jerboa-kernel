@@ -47,6 +47,10 @@ shows it; anything not run on a platform is listed as such.
     `MSG_ERRQUEUE` with nothing queued (`EAGAIN`), `MAP_SYNC`,
     `MAP_HUGETLB`, `O_ASYNC`. An option that is only a hint is kept and
     told back.
+- A signal to a process was lost if the only thread that could take it
+  unblocked it at that instant, as the C library does in the child of a
+  `fork`: a `kill` right after a `fork` could leave the child alive for
+  ever. Verified by a thousand of them in the `fork` tests.
 - On a PC the old interrupt controllers are masked at boot. If its timer
   fired before the kernel had its own interrupts set up, as in a QEMU on a
   loaded host, the kernel died of a general protection fault. Verified by
