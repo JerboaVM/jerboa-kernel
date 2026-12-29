@@ -1321,6 +1321,76 @@ fn placed_blocks_cut_before_they_are_written_go_back() {
     fs.check().unwrap();
 }
 
+/// Writes block `block` of `file` as a cache does.
+fn put(fs: &mut Fs, dev: &Arc<dyn BlockDevice>, file: u32, block: u32) -> Result<(), FsError> {
+    let runs = fs.place(file, block, 1, None)?;
+    let page = vec![block as u8; BLOCK];
+    dev.write(runs[0].physical * BLOCK_SECTORS, &page).unwrap();
+    let size = (u64::from(block) + 1) * BLOCK as u64;
+    fs.written(file, &runs, size, 9, None)
+}
+
+#[test]
+fn space_that_was_promised_is_there_when_the_disk_is_full() {
+    let dev = mem(1024);
+    let mut fs = new_fs(&dev);
+    let mut make = |name: &[u8]| {
+        fs.create(ROOT_INODE, name, S_IFREG | 0o644, 0, 0, 0, 1)
+            .unwrap()
+    };
+    let (file, other) = (make(b"f"), make(b"other"));
+    assert_eq!(fs.promise(file, 0, 5000), Err(FsError::NoSpace));
+    assert_eq!((fs.held, fs.promised(file)), (0, 0));
+    fs.promise(file, 0, 300).unwrap();
+    // Twice is once.
+    let held = fs.held;
+    fs.promise(file, 100, 200).unwrap();
+    assert_eq!((fs.held, fs.promised(file)), (held, 300));
+    // Somebody else fills the disk.
+    let mut n = 0;
+    while put(&mut fs, &dev, other, n).is_ok() {
+        n += 1;
+    }
+    assert!(n > 200, "{n} blocks were left for others");
+    assert_eq!(fs.promise(other, 0, 1000), Err(FsError::NoSpace));
+    // Every other block first, so that each is an extent of its own.
+    for block in (0..300).step_by(2).chain((1..300).step_by(2)) {
+        put(&mut fs, &dev, file, block).unwrap_or_else(|e| panic!("block {block}: {e:?}"));
+    }
+    assert_eq!((fs.held, fs.promised(file)), (0, 0), "all of it was used");
+    fs.sync().unwrap();
+    fs.check().unwrap();
+    let mut b = vec![0u8; BLOCK];
+    fs.read(file, 299 * BLOCK as u64, &mut b).unwrap();
+    assert!(b.iter().all(|x| *x == 299u32 as u8));
+}
+
+#[test]
+fn a_promise_ends_with_the_file_or_with_what_is_cut_of_it() {
+    let dev = mem(1024);
+    let mut fs = new_fs(&dev);
+    let file = fs
+        .create(ROOT_INODE, b"f", S_IFREG | 0o644, 0, 0, 0, 1)
+        .unwrap();
+    fs.write(file, 10 * BLOCK as u64, &[1; BLOCK], 2).unwrap();
+    // The block the file has needs nothing set aside.
+    fs.promise(file, 0, 100).unwrap();
+    assert_eq!(fs.promised(file), 99);
+    fs.unpromise(file, 50);
+    assert_eq!(fs.promised(file), 49);
+    // A write that asks for more than there is leaves the promise as it was.
+    let held = fs.held;
+    assert_eq!(fs.place(file, 0, 5000, None), Err(FsError::NoSpace));
+    assert!((50..=held).contains(&fs.held));
+    assert_eq!(fs.promised(file), 49);
+    let gone = fs.unlink(ROOT_INODE, b"f", false, 3).unwrap();
+    assert!(gone.last);
+    fs.release(file).unwrap();
+    assert_eq!(fs.held, 0);
+    fs.sync().unwrap();
+    fs.check().unwrap();
+}
+
 #[test]
 #[cfg_attr(miri, ignore = "minutes under Miri; runs natively")]
 fn a_crash_with_files_removed_but_not_released_leaves_a_commit() {
