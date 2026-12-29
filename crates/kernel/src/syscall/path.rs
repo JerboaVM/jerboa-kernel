@@ -13,9 +13,7 @@ use super::{Caller, SysResult};
 use crate::fs::disk::{self, DiskFile, Found, Locked, NAME_MAX, ROOT, Target, Tree, Volume, errno};
 use crate::fs::inotify;
 use crate::fs::share::{self, Pos, Share, ShareFile};
-use crate::fs::{
-    self, File, O_ACCMODE, O_CLOEXEC, O_CREAT, O_EXCL, O_NONBLOCK, O_TRUNC, OpenFile, devices,
-};
+use crate::fs::{self, File, O_ACCMODE, O_CLOEXEC, O_CREAT, O_EXCL, O_TRUNC, OpenFile, devices};
 use crate::mm::shm;
 use crate::process::Cwd;
 use crate::uaccess::{self, UserIo};
@@ -269,7 +267,7 @@ pub fn open(c: &Caller, dirfd: usize, path: usize, flags: usize, mode: usize) ->
     let owner = c.process.owner_of_new_files();
     let path = read_path(path)?;
     let flags = flags as u32;
-    let status = flags & (O_ACCMODE | O_NONBLOCK | fs::O_APPEND);
+    let status = flags & fs::O_STATUS;
     if let Some(name) = shm::name_of(&path) {
         // `shm_open`: memory with a name, whatever the disk has there.
         if flags & fs::O_DIRECTORY != 0 {
@@ -292,6 +290,9 @@ pub fn open(c: &Caller, dirfd: usize, path: usize, flags: usize, mode: usize) ->
     if let Some(file) = device(&path) {
         if flags & fs::O_DIRECTORY != 0 {
             return Err(Errno::ENOTDIR);
+        }
+        if flags & fs::O_DIRECT != 0 {
+            return Err(Errno::EINVAL);
         }
         return c
             .process
@@ -1182,9 +1183,7 @@ pub fn pwrite(c: &Caller, fd: usize, mut io: UserIo, offset: usize) -> SysResult
     if (offset as isize) < 0 {
         return Err(Errno::EINVAL);
     }
-    file.file
-        .write_at(&mut io, Some(offset as u64))
-        .map(|(n, _)| n)
+    file.write_at(&mut io, offset as u64)
 }
 
 /// `getdents64`: the entries of a directory as `linux_dirent64` records.

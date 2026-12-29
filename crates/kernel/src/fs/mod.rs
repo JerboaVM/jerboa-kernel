@@ -58,6 +58,15 @@ pub const O_CLOEXEC: u32 = 0o2000000;
 pub const O_DIRECTORY: u32 = 0o200000;
 #[cfg(target_arch = "aarch64")]
 pub const O_DIRECTORY: u32 = 0o40000;
+#[cfg(target_arch = "x86_64")]
+pub const O_DIRECT: u32 = 0o40000;
+#[cfg(target_arch = "aarch64")]
+pub const O_DIRECT: u32 = 0o200000;
+pub const O_DSYNC: u32 = 0o10000;
+/// `O_DSYNC` is one of its two bits.
+pub const O_SYNC: u32 = 0o4010000;
+/// What an open file remembers of the flags it was opened with.
+pub const O_STATUS: u32 = O_ACCMODE | O_APPEND | O_NONBLOCK | O_DIRECT | O_SYNC;
 
 /// Something a descriptor can refer to. The defaults describe a file that
 /// supports nothing, so each kind only writes what it has.
@@ -247,9 +256,10 @@ impl OpenFile {
         self.flags.load(Ordering::Relaxed)
     }
 
-    /// `fcntl(F_SETFL)`: only the status flags change.
+    /// `fcntl(F_SETFL)`: only the status flags change, and not `O_SYNC`
+    /// nor `O_DSYNC`, which Linux leaves as they are too.
     pub fn set_status_flags(&self, flags: u32) {
-        const SETTABLE: u32 = O_APPEND | O_NONBLOCK;
+        const SETTABLE: u32 = O_APPEND | O_NONBLOCK | O_DIRECT;
         let keep = self.flags() & !SETTABLE;
         self.flags
             .store(keep | (flags & SETTABLE), Ordering::Relaxed);
@@ -285,13 +295,38 @@ impl OpenFile {
             return Err(Errno::EBADF);
         }
         if self.file.seekable() {
-            let mut pos = self.pos.lock();
-            let at = (self.flags() & O_APPEND == 0).then_some(*pos);
-            let (n, end) = self.file.write_at(io, at)?;
-            *pos = end;
-            return Ok(n);
+            let n = {
+                let mut pos = self.pos.lock();
+                let at = (self.flags() & O_APPEND == 0).then_some(*pos);
+                let (n, end) = self.file.write_at(io, at)?;
+                *pos = end;
+                n
+            };
+            return self.settled(n);
         }
         self.file.write(io, self.nonblocking())
+    }
+
+    /// Writes at `offset`, wherever the descriptor is.
+    pub fn write_at(&self, io: &mut UserIo, offset: u64) -> Result<usize, Errno> {
+        if !self.writable() {
+            return Err(Errno::EBADF);
+        }
+        let (n, _) = self.file.write_at(io, Some(offset))?;
+        self.settled(n)
+    }
+
+    /// What a write of `n` bytes answers: with `O_SYNC` or `O_DSYNC`, not
+    /// before they are durable. With `O_DIRECT` neither. Linux promises
+    /// less there, that they do not stay in its memory, but a program
+    /// that asks for it may order its writes by it and never sync:
+    /// InnoDB does with the copy that repairs a page half written.
+    fn settled(&self, n: usize) -> Result<usize, Errno> {
+        let flags = self.flags();
+        if n > 0 && flags & (O_DIRECT | O_SYNC) != 0 {
+            self.file.sync(flags & O_SYNC != O_SYNC)?;
+        }
+        Ok(n)
     }
 }
 

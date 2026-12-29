@@ -75,7 +75,7 @@ syscalls! {
     InotifyInit1, "inotify_init1", Some(294), Some(26), Full, "";
     InotifyAddWatch, "inotify_add_watch", Some(254), Some(27), Partial, "on a volume; a watch in a folder of the host is made and tells nothing, and a directory is not told of writes to the files in it";
     InotifyRmWatch, "inotify_rm_watch", Some(255), Some(28), Full, "";
-    Open, "open", Some(2), None, Partial, "FIFOs, sockets and device nodes on disk cannot be opened; O_TMPFILE, O_PATH and O_DIRECT are not offered";
+    Open, "open", Some(2), None, Partial, "FIFOs, sockets and device nodes on disk cannot be opened; O_TMPFILE and O_PATH are not offered; O_DIRECT writes are durable, as with O_DSYNC, and need no alignment";
     Openat, "openat", Some(257), Some(56), Partial, "as open";
     Creat, "creat", Some(85), None, Full, "";
     Stat, "stat", Some(4), None, Full, "";

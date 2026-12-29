@@ -41,7 +41,7 @@ A call that is not listed returns `ENOSYS` and is logged once per call number.
 | `inotify_init1` | 294 | 26 | full |  |
 | `inotify_add_watch` | 254 | 27 | partial | on a volume; a watch in a folder of the host is made and tells nothing, and a directory is not told of writes to the files in it |
 | `inotify_rm_watch` | 255 | 28 | full |  |
-| `open` | 2 | n/a | partial | FIFOs, sockets and device nodes on disk cannot be opened; O_TMPFILE, O_PATH and O_DIRECT are not offered |
+| `open` | 2 | n/a | partial | FIFOs, sockets and device nodes on disk cannot be opened; O_TMPFILE and O_PATH are not offered; O_DIRECT writes are durable, as with O_DSYNC, and need no alignment |
 | `openat` | 257 | 56 | partial | as open |
 | `creat` | 85 | n/a | full |  |
 | `stat` | 4 | n/a | full |  |
