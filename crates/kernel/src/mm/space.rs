@@ -96,11 +96,26 @@ pub enum Backing {
     },
 }
 
+/// What the child of a `fork` gets of a mapping.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Inherit {
+    /// Its contents.
+    #[default]
+    Copy,
+    /// The mapping, reading as zeroes: what a random number generator
+    /// asks for, so that two processes do not draw the same numbers
+    /// (`MADV_WIPEONFORK`).
+    Wipe,
+    /// Nothing: the range is not mapped (`MADV_DONTFORK`).
+    Nothing,
+}
+
 #[derive(Clone)]
 struct Mapping {
     end: usize,
     perm: Perm,
     backing: Backing,
+    inherit: Inherit,
 }
 
 impl Mapping {
@@ -110,6 +125,7 @@ impl Mapping {
             end: self.end,
             perm: self.perm,
             backing: self.backing.after(skip),
+            inherit: self.inherit,
         }
     }
 }
@@ -296,6 +312,8 @@ pub enum Place {
     Any,
     /// At this address if it is free, otherwise wherever there is room.
     Hint(usize),
+    /// Wherever there is room below this address.
+    Below(usize),
     /// Exactly here, replacing what is mapped (`MAP_FIXED`).
     Fixed(usize),
     /// Exactly here, or `EEXIST` if anything is mapped there
@@ -343,7 +361,12 @@ impl AddressSpace {
         let mut inner = self.inner.lock();
         let mut copy = Inner {
             table: PageTable::new()?,
-            mappings: inner.mappings.clone(),
+            mappings: inner
+                .mappings
+                .iter()
+                .filter(|(_, m)| m.inherit != Inherit::Nothing)
+                .map(|(start, m)| (*start, m.clone()))
+                .collect(),
             hidden: BTreeMap::new(),
             brk_start: inner.brk_start,
             brk: inner.brk,
@@ -363,7 +386,7 @@ impl AddressSpace {
         for (start, m) in mappings.iter() {
             // A page of a shared mapping is not copied on a write: the
             // copy finds it again when it touches it, as this one did.
-            if m.backing.is_shared() {
+            if m.backing.is_shared() || m.inherit != Inherit::Copy {
                 continue;
             }
             table.update(*start, m.end, &mut |va, pa, prot| {
@@ -389,8 +412,13 @@ impl AddressSpace {
             // here become writable again at their next write.
             return None;
         }
-        for (va, frame) in hidden.iter() {
-            copy.hidden.insert(*va, frame.clone());
+        for (start, m) in mappings.iter() {
+            if m.inherit != Inherit::Copy {
+                continue;
+            }
+            for (va, frame) in hidden.range(*start..m.end) {
+                copy.hidden.insert(*va, frame.clone());
+            }
         }
         drop(inner);
         let copy = Arc::new(Self {
@@ -479,6 +507,7 @@ impl AddressSpace {
             {
                 align_down(addr, PAGE_SIZE)
             }
+            Place::Below(top) => inner.find_gap_below(top, len).ok_or(Errno::ENOMEM)?,
             Place::Hint(_) | Place::Any => inner.find_gap(len).ok_or(Errno::ENOMEM)?,
         };
         inner.mappings.insert(
@@ -487,6 +516,7 @@ impl AddressSpace {
                 end: start + len,
                 perm,
                 backing,
+                inherit: Inherit::Copy,
             },
         );
         inner.merge(start);
@@ -526,6 +556,68 @@ impl AddressSpace {
             hidden.remove(&va);
         }
         Ok(())
+    }
+
+    /// Says what the child of a `fork` gets of `addr..addr + len`.
+    /// `EINVAL`, with nothing changed, if part of it is to be wiped and
+    /// is not private memory: what others see as well is not wiped.
+    pub fn set_inherit(&self, addr: usize, len: usize, inherit: Inherit) -> Result<(), Errno> {
+        let end = check_range(addr, len)?;
+        let mut inner = self.inner.lock();
+        let mut at = addr;
+        while at < end {
+            let (_, m) = inner.find(at).ok_or(Errno::ENOMEM)?;
+            if inherit == Inherit::Wipe && !matches!(m.backing, Backing::Anonymous) {
+                return Err(Errno::EINVAL);
+            }
+            at = m.end;
+        }
+        inner.split(addr);
+        inner.split(end);
+        let starts: alloc::vec::Vec<usize> =
+            inner.mappings.range(addr..end).map(|(s, _)| *s).collect();
+        for start in &starts {
+            if let Some(m) = inner.mappings.get_mut(start) {
+                m.inherit = inherit;
+            }
+        }
+        for start in starts {
+            inner.merge(start);
+        }
+        inner.merge(end);
+        Ok(())
+    }
+
+    /// Makes `addr..addr + len` zeroes for everybody who maps it, and
+    /// gives its pages back (`MADV_REMOVE`). `EINVAL` for a file on a
+    /// disk, whose blocks it would have to free.
+    pub fn punch(&self, addr: usize, len: usize) -> Result<(), Errno> {
+        let end = check_range(addr, len)?;
+        let mut pieces = alloc::vec::Vec::new();
+        {
+            let inner = self.inner.lock();
+            let mut at = addr;
+            while at < end {
+                let (start, m) = inner.find(at).ok_or(Errno::ENOMEM)?;
+                let upto = m.end.min(end);
+                match m.backing {
+                    // What was asked for as shared, in a machine where
+                    // there is nobody to share it with.
+                    Backing::Anonymous => {}
+                    Backing::Memory {
+                        object,
+                        offset,
+                        shared: true,
+                    } => pieces.push((object, offset + (at - start) as u64, upto - at)),
+                    _ => return Err(Errno::EINVAL),
+                }
+                at = upto;
+            }
+        }
+        for (object, offset, len) in pieces {
+            object.zero(offset, len as u64);
+        }
+        self.discard(addr, len)
     }
 
     /// Whether all of `addr..addr + len` is mapped.
@@ -573,7 +665,12 @@ impl AddressSpace {
             .after(old - start)
             .resized(old_len, new_len)
             .ok_or(Errno::EFAULT)?;
-        let perm = m.perm;
+        let like = Mapping {
+            end: 0,
+            perm: m.perm,
+            backing,
+            inherit: m.inherit,
+        };
         if let Some(target) = fixed {
             if target % PAGE_SIZE != 0
                 || target < MAP_MIN
@@ -586,7 +683,7 @@ impl AddressSpace {
                 return Err(Errno::EINVAL);
             }
             inner.remove(target, target + new_len);
-            inner.relocate(old, old_len.min(new_len), target, new_len, perm, backing)?;
+            inner.relocate(old, old_len.min(new_len), target, new_len, like)?;
             if old_len > new_len {
                 inner.remove(old + new_len, old_end);
             }
@@ -605,8 +702,7 @@ impl AddressSpace {
                 old_end,
                 Mapping {
                     end: old + new_len,
-                    perm,
-                    backing: backing.after(old_len),
+                    ..like.tail(old_len)
                 },
             );
             inner.merge(old_end);
@@ -617,7 +713,7 @@ impl AddressSpace {
             return Err(Errno::ENOMEM);
         }
         let target = inner.find_gap(new_len).ok_or(Errno::ENOMEM)?;
-        inner.relocate(old, old_len, target, new_len, perm, backing)?;
+        inner.relocate(old, old_len, target, new_len, like)?;
         Ok(target)
     }
 
@@ -736,6 +832,7 @@ impl AddressSpace {
                     end: new_end,
                     perm: Perm::RW,
                     backing: Backing::Anonymous,
+                    inherit: Inherit::Copy,
                 },
             );
             inner.merge(old_end);
@@ -1226,15 +1323,15 @@ impl Inner {
     }
 
     /// Moves the pages of `old..old + len` to `new` and maps `new_len`
-    /// bytes there with `perm`. The target range must be free.
+    /// bytes there, as `like` in all but where it ends. The target range
+    /// must be free.
     fn relocate(
         &mut self,
         old: usize,
         len: usize,
         new: usize,
         new_len: usize,
-        perm: Perm,
-        backing: Backing,
+        like: Mapping,
     ) -> Result<(), Errno> {
         self.split(old);
         self.split(old + len);
@@ -1246,12 +1343,12 @@ impl Inner {
         for s in moved {
             self.mappings.remove(&s);
         }
+        let perm = like.perm;
         self.mappings.insert(
             new,
             Mapping {
                 end: new + new_len,
-                perm,
-                backing,
+                ..like
             },
         );
         let mut pages = alloc::vec::Vec::new();
@@ -1335,6 +1432,7 @@ impl Inner {
         };
         if prev.end == at
             && prev.perm == next.perm
+            && prev.inherit == next.inherit
             && prev.backing.continues(at - *start, &next.backing)
         {
             if let (Backing::File { len, .. }, Backing::File { len: more, .. }) =
@@ -1371,7 +1469,12 @@ impl Inner {
     /// The highest free range of `len` bytes below the top of the area
     /// automatic placement uses.
     fn find_gap(&self, len: usize) -> Option<usize> {
-        let mut top = self.layout.map_top;
+        let start = self.find_gap_below(self.layout.map_top, len)?;
+        (start >= align_up(self.brk, PAGE_SIZE)).then_some(start)
+    }
+
+    fn find_gap_below(&self, top: usize, len: usize) -> Option<usize> {
+        let mut top = top;
         for (&start, m) in self.mappings.range(..top).rev() {
             if m.end <= top && top - m.end >= len {
                 break;
@@ -1379,7 +1482,7 @@ impl Inner {
             top = top.min(start);
         }
         let start = top.checked_sub(len)?;
-        (start >= MAP_MIN && start >= align_up(self.brk, PAGE_SIZE)).then_some(start)
+        (start >= MAP_MIN).then_some(start)
     }
 }
 

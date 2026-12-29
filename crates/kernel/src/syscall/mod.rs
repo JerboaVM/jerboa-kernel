@@ -24,6 +24,7 @@ mod net;
 mod path;
 mod poll;
 mod sig;
+mod sockopt;
 mod task;
 pub(crate) mod time;
 
@@ -160,8 +161,9 @@ fn call(sys: Sys, a: [usize; 6], c: &Caller) -> SysResult {
         Sys::Fstat => path::fstat(c, a[0], a[1]),
         Sys::Newfstatat => path::fstatat(c, a[0], a[1], a[2], a[3]),
         Sys::Statx => path::statx(c, a[0], a[1], a[2], a[4]),
-        Sys::Access => path::access(c, AT_FDCWD, a[0], a[1]),
-        Sys::Faccessat | Sys::Faccessat2 => path::access(c, a[0], a[1], a[2]),
+        Sys::Access => path::access(c, AT_FDCWD, a[0], a[1], 0),
+        Sys::Faccessat => path::access(c, a[0], a[1], a[2], 0),
+        Sys::Faccessat2 => path::access(c, a[0], a[1], a[2], a[3]),
         Sys::Readlink => path::readlink(c, AT_FDCWD, a[0], a[1], a[2]),
         Sys::Readlinkat => path::readlink(c, a[0], a[1], a[2], a[3]),
         Sys::Getcwd => path::getcwd(c, a[0], a[1]),
@@ -216,10 +218,10 @@ fn call(sys: Sys, a: [usize; 6], c: &Caller) -> SysResult {
         Sys::Sendmsg => net::sendmsg(c, a[0], a[1], a[2]),
         Sys::Recvmsg => net::recvmsg(c, a[0], a[1], a[2]),
         Sys::Sendmmsg => net::sendmmsg(c, a[0], a[1], a[2], a[3]),
-        Sys::Recvmmsg => net::recvmmsg(c, a[0], a[1], a[2], a[3]),
+        Sys::Recvmmsg => net::recvmmsg(c, a[0], a[1], a[2], a[3], a[4]),
         Sys::Shutdown => net::shutdown(c, a[0], a[1]),
-        Sys::Setsockopt => net::setsockopt(c, a[0], a[1], a[2], a[3], a[4]),
-        Sys::Getsockopt => net::getsockopt(c, a[0], a[1], a[2], a[3], a[4]),
+        Sys::Setsockopt => sockopt::setsockopt(c, a[0], a[1], a[2], a[3], a[4]),
+        Sys::Getsockopt => sockopt::getsockopt(c, a[0], a[1], a[2], a[3], a[4]),
         // Waiting for events.
         Sys::Poll => poll::poll(a[0], a[1], a[2] as i32),
         Sys::Ppoll => poll::ppoll(a[0], a[1], a[2], a[3], a[4]),
@@ -329,9 +331,9 @@ fn call(sys: Sys, a: [usize; 6], c: &Caller) -> SysResult {
         Sys::Setpgid => task::setpgid(c, a[0], a[1]),
         Sys::ArchPrctl => task::arch_prctl(a[0], a[1]),
         Sys::Prctl => task::prctl(c, a[0], a[1]),
-        Sys::Prlimit64 => task::prlimit(c, a[0], a[1], a[3]),
-        Sys::Getrlimit => task::prlimit(c, 0, a[0], a[1]),
-        Sys::Setrlimit => Ok(0),
+        Sys::Prlimit64 => task::prlimit(c, a[0], a[1], a[2], a[3]),
+        Sys::Getrlimit => task::prlimit(c, 0, a[0], 0, a[1]),
+        Sys::Setrlimit => task::prlimit(c, 0, a[0], a[1], 0),
         Sys::SchedYield => {
             sched::yield_now();
             Ok(0)

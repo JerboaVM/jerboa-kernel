@@ -94,6 +94,54 @@ impl Object {
         drop(gone);
     }
 
+    /// Gives the object its pages from `offset` to `end`, and that size
+    /// if it was smaller: touching them does not find the memory gone.
+    /// All of them or none.
+    pub fn allocate(&self, offset: u64, end: u64) -> Result<(), Errno> {
+        let page = PAGE_SIZE as u64;
+        let mut made = Vec::new();
+        for index in offset / page..end.div_ceil(page) {
+            if self.pages.lock().contains_key(&index) {
+                continue;
+            }
+            let frame = loop {
+                match Frame::alloc() {
+                    Some(frame) => break Some(frame),
+                    // The page cache has what nobody had asked for.
+                    None if crate::fs::cache::reclaim() => {}
+                    None => break None,
+                }
+            };
+            let Some(frame) = frame else {
+                return Err(Errno::ENOSPC);
+            };
+            made.push((index, frame));
+        }
+        let mut pages = self.pages.lock();
+        for (index, frame) in made {
+            // One that somebody touched meanwhile stays.
+            pages.entry(index).or_insert(frame);
+        }
+        self.size.fetch_max(end, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Makes `len` bytes from `offset` zeroes. The pages stay, zeroed:
+    /// whoever has one mapped has to see it.
+    pub fn zero(&self, offset: u64, len: u64) {
+        let page = PAGE_SIZE as u64;
+        let end = offset.saturating_add(len).min(self.size());
+        if offset >= end {
+            return;
+        }
+        let pages = self.pages.lock();
+        for (index, frame) in pages.range(offset / page..end.div_ceil(page)) {
+            let from = offset.saturating_sub(index * page) as usize;
+            let to = (end - index * page).min(page) as usize;
+            jk_hal::frame::zero_range(frame.addr(), from, to - from);
+        }
+    }
+
     fn read_at(&self, io: &mut UserIo, offset: u64) -> Result<usize, Errno> {
         let size = self.size();
         let mut at = offset;

@@ -109,6 +109,7 @@ pub const PROGRAMS: &[(&str, Kind)] = &[
     ("forks", Kind::Musl),
     ("shmem", Kind::Musl),
     ("locks", Kind::Musl),
+    ("honest", Kind::Musl),
     ("reclaim", Kind::Musl),
     ("hello-glibc", Kind::Glibc),
     ("threads-glibc", Kind::Glibc),

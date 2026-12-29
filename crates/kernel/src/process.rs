@@ -136,6 +136,35 @@ pub enum Cwd {
 /// policy instead of its parent's.
 pub const SCHED_RESET_ON_FORK: u32 = 0x4000_0000;
 
+/// What `setrlimit` set: for each resource, how much of it (the soft
+/// limit) and how far that may be raised (the hard one). The number of
+/// descriptors is kept to; the others are kept and told.
+pub struct Limits(SpinLock<[(u64, u64); Limits::COUNT]>);
+
+impl Limits {
+    pub const COUNT: usize = 16;
+    pub const INFINITY: u64 = u64::MAX;
+    pub const STACK: usize = 3;
+    pub const NOFILE: usize = 7;
+
+    pub fn get(&self, resource: usize) -> (u64, u64) {
+        self.0.lock()[resource]
+    }
+
+    pub fn set(&self, resource: usize, limit: (u64, u64)) {
+        self.0.lock()[resource] = limit;
+    }
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        let mut limits = [(Self::INFINITY, Self::INFINITY); Self::COUNT];
+        limits[Self::STACK].0 = crate::mm::space::STACK_SIZE as u64;
+        limits[Self::NOFILE] = (crate::fs::MAX_FDS as u64, crate::fs::MAX_FDS as u64);
+        Self(SpinLock::new(limits))
+    }
+}
+
 pub struct Process {
     pub pid: Tid,
     pub name: String,
@@ -196,6 +225,7 @@ pub struct Process {
     /// length of the mapping.
     pub attached: SpinLock<BTreeMap<usize, (u32, usize)>>,
     pub creds: SpinLock<Creds>,
+    pub limits: Limits,
 }
 
 /// Every process there is, the ended ones nobody has waited for included.
@@ -292,6 +322,7 @@ impl Process {
             nice: AtomicI32::new(0),
             sched: AtomicU64::new(0),
             attached: SpinLock::new(BTreeMap::new()),
+            limits: Limits::default(),
             creds: SpinLock::new(Creds {
                 uid: [uid; 3],
                 gid: [gid; 3],
@@ -348,6 +379,7 @@ impl Process {
             }),
             attached: SpinLock::new(BTreeMap::new()),
             creds: SpinLock::new(self.creds.lock().clone()),
+            limits: Limits(SpinLock::new(*self.limits.0.lock())),
         });
         {
             let _tree = TREE.lock();

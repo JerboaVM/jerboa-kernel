@@ -83,6 +83,17 @@ pub struct Options {
     pub reuse: bool,
     /// Seconds a close waits for the data to go; `Some(0)` resets.
     pub linger: Option<u32>,
+    /// Small writes wait for more (`TCP_CORK`), whatever `nodelay` says.
+    pub cork: bool,
+    /// Milliseconds what was sent may go unanswered; 0 for as long as
+    /// the tries last.
+    pub user_timeout: u32,
+    pub syn_retries: u32,
+    /// The most data a segment may carry, if the application said; for
+    /// connections made after that.
+    pub mss: Option<u16>,
+    pub ttl: u8,
+    pub tos: u8,
 }
 
 impl Default for Options {
@@ -97,6 +108,12 @@ impl Default for Options {
             rcv_buf: BUF_DEFAULT,
             reuse: false,
             linger: None,
+            cork: false,
+            user_timeout: 0,
+            syn_retries: 6,
+            mss: None,
+            ttl: super::TTL,
+            tos: 0,
         }
     }
 }
@@ -108,6 +125,18 @@ impl Options {
             interval: self.keep_interval * SECOND,
             count: self.keep_count,
         })
+    }
+
+    /// Makes a connection follow them.
+    fn apply(&self, tcb: &mut Tcb<Bytes>, route: &mut Route) {
+        tcb.set_nodelay(self.nodelay && !self.cork);
+        tcb.set_keepalive(self.keepalive());
+        tcb.set_user_timeout(
+            (self.user_timeout != 0).then(|| u64::from(self.user_timeout) * 1_000_000),
+        );
+        tcb.set_syn_retries(self.syn_retries);
+        route.ttl = self.ttl;
+        route.tos = self.tos;
     }
 }
 
@@ -223,9 +252,9 @@ impl TcpSock {
             inner.opts.snd_buf = inner.opts.snd_buf.clamp(BUF_MIN, BUF_MAX);
             inner.opts.rcv_buf = inner.opts.rcv_buf.clamp(BUF_MIN, BUF_MAX);
             let opts = inner.opts;
-            if let Some(tcb) = &mut inner.tcb {
-                tcb.set_nodelay(opts.nodelay);
-                tcb.set_keepalive(opts.keepalive());
+            let Inner { tcb, route, .. } = &mut *inner;
+            if let (Some(tcb), Some(route)) = (tcb, route) {
+                opts.apply(tcb, route);
                 tcb.set_rcv_buf(opts.rcv_buf);
             }
             self.pump(&mut inner)
@@ -240,6 +269,11 @@ impl TcpSock {
 
     pub fn mss(&self) -> usize {
         self.inner.lock().tcb.as_ref().map_or(536, |t| t.mss())
+    }
+
+    /// The largest packet the way to the peer takes, once there is one.
+    pub fn mtu(&self) -> Option<usize> {
+        self.inner.lock().route.map(|r| r.mtu)
     }
 
     /// What `TCP_INFO` reads: a listener, a connection, or a socket that
@@ -345,8 +379,8 @@ impl TcpSock {
     }
 
     /// Takes a connection that is set up, waiting for one unless
-    /// `nonblock`.
-    pub fn accept(&self, nonblock: bool) -> Result<Arc<TcpSock>, Errno> {
+    /// `nonblock`, up to `deadline`.
+    pub fn accept(&self, nonblock: bool, deadline: Option<u64>) -> Result<Arc<TcpSock>, Errno> {
         loop {
             {
                 let mut inner = self.inner.lock();
@@ -363,14 +397,22 @@ impl TcpSock {
             if nonblock {
                 return Err(Errno::EAGAIN);
             }
-            wait_result(self.hub.wait(None, || {
+            wait_result(self.hub.wait(deadline, || {
                 let inner = self.inner.lock();
                 inner.listen.as_ref().is_none_or(|l| !l.queue.is_empty())
             }))?;
         }
     }
 
-    pub fn connect(self: &Arc<Self>, addr: Ip4, port: u16, nonblock: bool) -> Result<(), Errno> {
+    /// Opens a connection. One that is not there by `deadline` goes on
+    /// being set up, and the call answers `EINPROGRESS`.
+    pub fn connect(
+        self: &Arc<Self>,
+        addr: Ip4,
+        port: u16,
+        nonblock: bool,
+        deadline: Option<u64>,
+    ) -> Result<(), Errno> {
         let after = {
             let mut inner = self.inner.lock();
             if inner.listen.is_some() {
@@ -383,7 +425,7 @@ impl TcpSock {
                         return Err(Errno::EALREADY);
                     }
                     drop(inner);
-                    return self.wait_connected(None);
+                    return self.wait_connected(deadline);
                 }
                 // An attempt that failed leaves the socket free to try
                 // again, as on Linux.
@@ -398,7 +440,7 @@ impl TcpSock {
                 // IPv6 only, and there is no IPv6 to go out by.
                 return Err(Errno::ENETUNREACH);
             }
-            let route = super::route(addr, inner.local.0)?;
+            let mut route = super::route(addr, inner.local.0)?;
             let remote = (if addr == ANY { super::LOCALHOST } else { addr }, port);
             let local_ip = route.src;
             let local_port = if inner.bound {
@@ -421,10 +463,9 @@ impl TcpSock {
             inner.local = key.0;
             inner.remote = remote;
             inner.in_table = true;
-            inner.route = Some(route);
             let mut tcb = Tcb::connect(config(&route, &inner.opts), random_u32(), now_ns());
-            tcb.set_nodelay(inner.opts.nodelay);
-            tcb.set_keepalive(inner.opts.keepalive());
+            inner.opts.apply(&mut tcb, &mut route);
+            inner.route = Some(route);
             inner.tcb = Some(tcb);
             self.pump(&mut inner)
         };
@@ -432,7 +473,7 @@ impl TcpSock {
         if nonblock {
             return Err(Errno::EINPROGRESS);
         }
-        self.wait_connected(None)
+        self.wait_connected(deadline)
     }
 
     fn wait_connected(&self, deadline: Option<u64>) -> Result<(), Errno> {
@@ -591,8 +632,14 @@ impl TcpSock {
         }
     }
 
-    /// Sends what `io` holds. Returns how much was taken.
-    pub fn send(self: &Arc<Self>, io: &mut UserIo, nonblock: bool) -> Result<usize, Errno> {
+    /// Sends what `io` holds, waiting for room up to `deadline`. Returns
+    /// how much was taken.
+    pub fn send(
+        self: &Arc<Self>,
+        io: &mut UserIo,
+        nonblock: bool,
+        deadline: Option<u64>,
+    ) -> Result<usize, Errno> {
         let _one = self.sending.lock();
         let mut sent = 0;
         loop {
@@ -615,7 +662,7 @@ impl TcpSock {
                         Err(Errno::EAGAIN)
                     };
                 }
-                let wake = self.hub.wait(None, || {
+                let wake = self.hub.wait(deadline, || {
                     let inner = self.inner.lock();
                     inner.broken
                         || inner.tcb.as_ref().is_none_or(|t| !t.can_send())
@@ -693,8 +740,8 @@ impl TcpSock {
     }
 
     /// Whether a write would not be turned away, waiting for a
-    /// connection in progress if `wait`.
-    pub fn wait_writable(&self, nonblock: bool) -> Result<(), Errno> {
+    /// connection in progress unless `nonblock`, up to `deadline`.
+    pub fn wait_writable(&self, nonblock: bool, deadline: Option<u64>) -> Result<(), Errno> {
         let connecting = self
             .inner
             .lock()
@@ -702,7 +749,10 @@ impl TcpSock {
             .as_ref()
             .is_some_and(|t| matches!(t.state(), State::SynSent | State::SynRcvd));
         if connecting && !nonblock {
-            return self.wait_connected(None);
+            return match self.wait_connected(deadline) {
+                Err(Errno::EINPROGRESS) => Err(Errno::EAGAIN),
+                connected => connected,
+            };
         }
         Ok(())
     }
@@ -946,6 +996,7 @@ impl TcpSock {
 
 fn config(route: &Route, opts: &Options) -> Config {
     let mss = (route.mtu - 40).min(0xffff) as u16;
+    let mss = opts.mss.map_or(mss, |most| most.min(mss));
     Config {
         mss,
         gso: match route.via {
@@ -1079,7 +1130,7 @@ fn input_new(src: Ip4, dst: Ip4, h: &Tcp, data: Bytes, now: u64) {
                 conns.insert(key, child.clone());
                 Some((child, route))
             });
-            let Some((child, route)) = made else {
+            let Some((child, mut route)) = made else {
                 if let Some(listen) = &mut listener.inner.lock().listen {
                     listen.pending -= 1;
                 }
@@ -1090,11 +1141,10 @@ fn input_new(src: Ip4, dst: Ip4, h: &Tcp, data: Bytes, now: u64) {
                 inner.local = key.0;
                 inner.remote = key.1;
                 inner.in_table = true;
-                inner.route = Some(route);
                 inner.parent = Some(Arc::downgrade(&listener));
                 let mut tcb = Tcb::accept(config(&route, &opts), random_u32(), h, now);
-                tcb.set_nodelay(opts.nodelay);
-                tcb.set_keepalive(opts.keepalive());
+                opts.apply(&mut tcb, &mut route);
+                inner.route = Some(route);
                 inner.tcb = Some(tcb);
                 child.pump(&mut inner)
             };

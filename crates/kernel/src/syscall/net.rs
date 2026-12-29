@@ -5,28 +5,36 @@ use core::sync::atomic::Ordering;
 
 use jk_core::abi::errno::Errno;
 use jk_core::net::wire::Ip4;
+use jk_hal::time::now_ns;
 
 use super::{Caller, SysResult};
 use crate::fs::{O_CLOEXEC, O_NONBLOCK, O_RDWR, OpenFile};
 use crate::net::netlink::NetlinkSock;
-use crate::net::socket::{MSG_TRUNC, Proto, Socket};
+use crate::net::socket::{
+    MSG_CTRUNC, MSG_DONTWAIT, MSG_ERRQUEUE, MSG_OOB, MSG_TRUNC, MSG_WAITFORONE, Proto, Socket,
+    TELL_PKTINFO, TELL_PKTINFO6, TELL_TOS, TELL_TTL,
+};
 use crate::net::tcp::TcpSock;
-use crate::net::udp::UdpSock;
+use crate::net::udp::{Came, Going, UdpSock};
 use crate::net::unix::{Kind, Name, UnixSock};
 use crate::net::{ANY, LOCALHOST};
 use crate::uaccess::{self, UserIo};
 
+use super::sockopt::{
+    IP_PKTINFO, IP_TOS, IP_TTL, IPPROTO_IP, IPPROTO_IPV6, IPV6_PKTINFO, SOL_SOCKET, SOL_UDP,
+};
+
 const AF_UNSPEC: u16 = 0;
-const AF_UNIX: u16 = 1;
-const AF_INET: u16 = 2;
-const AF_INET6: u16 = 10;
-const AF_NETLINK: u16 = 16;
-const SOCK_RAW: usize = 3;
+pub(super) const AF_UNIX: u16 = 1;
+pub(super) const AF_INET: u16 = 2;
+pub(super) const AF_INET6: u16 = 10;
+pub(super) const AF_NETLINK: u16 = 16;
+pub(super) const SOCK_RAW: usize = 3;
 /// `struct sockaddr_nl`: family, padding, port, groups.
 const NL_LEN: usize = 12;
-const SOCK_STREAM: usize = 1;
-const SOCK_DGRAM: usize = 2;
-const SOCK_SEQPACKET: usize = 5;
+pub(super) const SOCK_STREAM: usize = 1;
+pub(super) const SOCK_DGRAM: usize = 2;
+pub(super) const SOCK_SEQPACKET: usize = 5;
 /// The room for a name in `struct sockaddr_un`.
 const UN_PATH: usize = 108;
 const IN_LEN: usize = 16;
@@ -266,14 +274,14 @@ fn write_addr(v6: bool, from: Addr, addr: usize, len_ptr: usize) -> Result<(), E
 
 /// A socket of either family.
 #[derive(Clone, Copy)]
-enum Sock<'a> {
+pub(super) enum Sock<'a> {
     Inet(&'a Socket),
     Unix(&'a UnixSock),
     Netlink(&'a NetlinkSock),
 }
 
 /// Runs `f` on the socket behind `fd`.
-fn with_socket<T>(
+pub(super) fn with_socket<T>(
     c: &Caller,
     fd: usize,
     f: impl FnOnce(&OpenFile, Sock) -> Result<T, Errno>,
@@ -385,9 +393,9 @@ pub fn accept(c: &Caller, fd: usize, addr: usize, len_ptr: usize, flags: usize) 
             }
         };
         let listener = s.tcp().ok_or(Errno::EOPNOTSUPP)?;
-        let child = listener.accept(file.nonblocking())?;
+        let child = listener.accept(file.nonblocking(), s.recv_deadline())?;
         let peer = child.remote().unwrap_or((ANY, 0));
-        let socket = Socket::new(s.v6, Proto::Tcp(child));
+        let socket = s.accepted(child);
         let new = c.process.files.install(
             OpenFile::new(socket, (flags & O_NONBLOCK) | O_RDWR),
             flags & O_CLOEXEC != 0,
@@ -422,7 +430,9 @@ pub fn connect(c: &Caller, fd: usize, addr: usize, len: usize) -> SysResult {
         };
         let to = read_addr(addr, len)?;
         match (&s.proto, to) {
-            (Proto::Tcp(t), Some((ip, port))) => t.connect(ip, port, file.nonblocking())?,
+            (Proto::Tcp(t), Some((ip, port))) => {
+                t.connect(ip, port, file.nonblocking(), s.send_deadline())?;
+            }
             (Proto::Udp(u), Some((ip, port))) => u.connect(ip, port)?,
             (Proto::Udp(u), None) => u.disconnect(),
             (Proto::Tcp(_), None) => return Err(Errno::EAFNOSUPPORT),
@@ -488,6 +498,7 @@ pub fn sendto(
                 } else {
                     None
                 };
+                refuse_oob(flags as u32)?;
                 return u.send(&mut io, to.as_ref(), flags as u32, file.nonblocking());
             }
         };
@@ -496,7 +507,13 @@ pub fn sendto(
         } else {
             None
         };
-        s.send(&mut io, to, file.nonblocking(), flags as u32)
+        s.send(
+            &mut io,
+            to,
+            Going::default(),
+            file.nonblocking(),
+            flags as u32,
+        )
     })
 }
 
@@ -523,6 +540,7 @@ pub fn recvfrom(
             }
             Sock::Unix(u) => {
                 let flags = flags as u32;
+                refuse_special(flags)?;
                 let read = u.recv(&mut io, flags, file.nonblocking())?;
                 if u.kind != Kind::Stream {
                     write_unix(read.from.as_ref().map(|a| a.as_slice()), addr, len_ptr)?;
@@ -547,6 +565,22 @@ pub fn recvfrom(
     })
 }
 
+/// A Unix socket has no urgent data.
+fn refuse_oob(flags: u32) -> Result<(), Errno> {
+    if flags & MSG_OOB != 0 {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    Ok(())
+}
+
+/// Nor a queue of errors, which is always empty.
+fn refuse_special(flags: u32) -> Result<(), Errno> {
+    if flags & MSG_ERRQUEUE != 0 {
+        return Err(Errno::EAGAIN);
+    }
+    refuse_oob(flags)
+}
+
 /// One message of `sendmsg`: returns the bytes sent.
 fn send_one(c: &Caller, file: &OpenFile, s: Sock, msg: usize, flags: u32) -> SysResult {
     let raw = uaccess::read::<MSGHDR>(msg)?;
@@ -569,6 +603,7 @@ fn send_one(c: &Caller, file: &OpenFile, s: Sock, msg: usize, flags: u32) -> Sys
             } else {
                 None
             };
+            refuse_oob(flags)?;
             return u.send(&mut io, to.as_ref(), flags, file.nonblocking());
         }
     };
@@ -577,7 +612,146 @@ fn send_one(c: &Caller, file: &OpenFile, s: Sock, msg: usize, flags: u32) -> Sys
     } else {
         None
     };
-    s.send(&mut io, to, file.nonblocking(), flags)
+    let going = match &s.proto {
+        Proto::Udp(_) => read_control(
+            uaccess::get_u64(&raw, 32) as usize,
+            uaccess::get_u64(&raw, 40) as usize,
+        )?,
+        Proto::Tcp(_) => Going::default(),
+    };
+    s.send(&mut io, to, going, file.nonblocking(), flags)
+}
+
+/// `struct cmsghdr`: its length with the data, a level and a type.
+const CMSG: usize = 16;
+/// The most ancillary data a message may bring.
+const CONTROL_MAX: usize = 1024;
+
+/// What the ancillary data of a datagram asks of how it goes. One that
+/// is not known is refused, as it asks for something that would not be
+/// done.
+fn read_control(at: usize, len: usize) -> Result<Going, Errno> {
+    let mut going = Going::default();
+    if at == 0 || len < CMSG {
+        return Ok(going);
+    }
+    if len > CONTROL_MAX {
+        return Err(Errno::ENOBUFS);
+    }
+    let mut control = alloc::vec![0u8; len];
+    if UserIo::buffer(at, len).take(&mut control)? != len {
+        return Err(Errno::EFAULT);
+    }
+    let mut rest = control.as_slice();
+    while rest.len() >= CMSG {
+        let size = uaccess::get_u64(rest, 0) as usize;
+        if size < CMSG || size > rest.len() {
+            return Err(Errno::EINVAL);
+        }
+        let (level, kind) = (uaccess::get_u32(rest, 8), uaccess::get_u32(rest, 12));
+        let data = &rest[CMSG..size];
+        let int = || -> Result<u32, Errno> {
+            match data.len() {
+                1 => Ok(u32::from(data[0])),
+                4.. => Ok(uaccess::get_u32(data, 0)),
+                _ => Err(Errno::EINVAL),
+            }
+        };
+        match (level as usize, kind as usize) {
+            (IPPROTO_IP, IP_PKTINFO) => {
+                let from = data.get(4..8).ok_or(Errno::EINVAL)?;
+                let from = [from[0], from[1], from[2], from[3]];
+                going.from = (from != ANY).then_some(from);
+            }
+            (IPPROTO_IPV6, IPV6_PKTINFO) => {
+                let from = data.get(..20).ok_or(Errno::EINVAL)?;
+                if from[..16].iter().any(|b| *b != 0) {
+                    if from[..10].iter().any(|b| *b != 0) || from[10..12] != [0xff; 2] {
+                        return Err(Errno::EINVAL);
+                    }
+                    let from = [from[12], from[13], from[14], from[15]];
+                    going.from = (from != ANY).then_some(from);
+                }
+            }
+            (IPPROTO_IP, IP_TTL) => {
+                going.ttl = Some(
+                    u8::try_from(int()?)
+                        .ok()
+                        .filter(|ttl| *ttl != 0)
+                        .ok_or(Errno::EINVAL)?,
+                );
+            }
+            (IPPROTO_IP, IP_TOS) => {
+                going.tos = Some(u8::try_from(int()?).map_err(|_| Errno::EINVAL)?);
+            }
+            (IPPROTO_IP | SOL_SOCKET | SOL_UDP, _) => return Err(Errno::EINVAL),
+            // Of IPv6 and of others: Linux passes over what is not for
+            // the packet that goes.
+            _ => {}
+        }
+        rest = &rest[size.next_multiple_of(8).min(rest.len())..];
+    }
+    Ok(going)
+}
+
+/// Writes what the socket was asked to tell of a datagram into the
+/// ancillary data of `msg`. Returns `MSG_CTRUNC` if it did not all fit.
+fn write_control(s: &Socket, came: Option<&Came>, raw: &[u8], msg: usize) -> Result<u32, Errno> {
+    let tells = s.tells.load(Ordering::Relaxed);
+    let (at, room) = (
+        uaccess::get_u64(raw, 32) as usize,
+        uaccess::get_u64(raw, 40) as usize,
+    );
+    let mut out: Vec<u8> = Vec::new();
+    let mut put = |level: usize, kind: usize, data: &[u8]| {
+        out.resize(out.len().next_multiple_of(8), 0);
+        out.extend_from_slice(&((CMSG + data.len()) as u64).to_le_bytes());
+        out.extend_from_slice(&(level as u32).to_le_bytes());
+        out.extend_from_slice(&(kind as u32).to_le_bytes());
+        out.extend_from_slice(data);
+    };
+    if let Some(came) = came.filter(|_| tells != 0) {
+        if tells & TELL_PKTINFO6 != 0 {
+            let mut info = [0u8; 20];
+            info[10..12].copy_from_slice(&[0xff; 2]);
+            info[12..16].copy_from_slice(&came.to);
+            info[16..].copy_from_slice(&came.interface.to_le_bytes());
+            put(IPPROTO_IPV6, IPV6_PKTINFO, &info);
+        }
+        if tells & TELL_PKTINFO != 0 {
+            let mut info = [0u8; 12];
+            info[..4].copy_from_slice(&came.interface.to_le_bytes());
+            // The address to answer from, which for what was sent to
+            // everybody is the interface's own.
+            info[4..8].copy_from_slice(&crate::net::own_address(came.to, came.interface));
+            info[8..].copy_from_slice(&came.to);
+            put(IPPROTO_IP, IP_PKTINFO, &info);
+        }
+        if tells & TELL_TTL != 0 {
+            put(IPPROTO_IP, IP_TTL, &u32::from(came.ttl).to_le_bytes());
+        }
+        if tells & TELL_TOS != 0 {
+            put(IPPROTO_IP, IP_TOS, &[came.tos]);
+        }
+    }
+    if at == 0 || out.is_empty() {
+        uaccess::write_u64(msg + 40, 0)?;
+        return Ok(if out.is_empty() { 0 } else { MSG_CTRUNC });
+    }
+    // Whole items, and the one that does not fit left out.
+    let mut fits = 0;
+    let mut end = 0;
+    while end < out.len() {
+        let size = uaccess::get_u64(&out[end..], 0) as usize;
+        if end + size > room {
+            break;
+        }
+        fits = end + size;
+        end = fits.next_multiple_of(8);
+    }
+    uaccess::write(at, &out[..fits])?;
+    uaccess::write_u64(msg + 40, fits.next_multiple_of(8).min(room) as u64)?;
+    Ok(if fits < out.len() { MSG_CTRUNC } else { 0 })
 }
 
 /// One message of `recvmsg`: returns the bytes received.
@@ -606,6 +780,7 @@ fn recv_one(_: &Caller, file: &OpenFile, s: Sock, msg: usize, flags: u32) -> Sys
             });
         }
         Sock::Unix(u) => {
+            refuse_special(flags)?;
             let read = u.recv(&mut io, flags, file.nonblocking())?;
             match &read.from {
                 Some(from) if name != 0 => write_unix(Some(from.as_slice()), name, msg + 8)?,
@@ -627,9 +802,9 @@ fn recv_one(_: &Caller, file: &OpenFile, s: Sock, msg: usize, flags: u32) -> Sys
         Some(from) if name != 0 => write_addr(s.v6, from, name, msg + 8)?,
         _ => uaccess::write_u32(msg + 8, 0)?,
     }
-    // No ancillary data is ever delivered.
-    uaccess::write_u64(msg + 40, 0)?;
-    uaccess::write_u32(msg + 48, if read.truncated { MSG_TRUNC } else { 0 })?;
+    let cut = write_control(s, read.came.as_ref(), &raw, msg)?;
+    let short = if read.truncated { MSG_TRUNC } else { 0 };
+    uaccess::write_u32(msg + 48, cut | short)?;
     Ok(if flags & MSG_TRUNC != 0 {
         read.len
     } else {
@@ -647,6 +822,7 @@ pub fn recvmsg(c: &Caller, fd: usize, msg: usize, flags: usize) -> SysResult {
 
 /// `sendmmsg` and `recvmmsg`: one message after another until one cannot
 /// be moved; an error after the first is not reported, as on Linux.
+/// `next` says after each how to go on: with which flags, or not at all.
 fn many(
     c: &Caller,
     fd: usize,
@@ -654,29 +830,72 @@ fn many(
     count: usize,
     flags: usize,
     one: fn(&Caller, &OpenFile, Sock, usize, u32) -> SysResult,
+    next: impl Fn(u32) -> Option<u32>,
 ) -> SysResult {
     with_socket(c, fd, |file, s| {
+        let mut flags = flags as u32;
         let mut done = 0;
         for i in 0..count.min(MMSG_MAX) {
             let msg = vec + i * MMSGHDR;
-            match one(c, file, s, msg, flags as u32) {
+            match one(c, file, s, msg, flags) {
                 Ok(n) => uaccess::write_u32(msg + MSGHDR, n as u32)?,
                 Err(e) if done == 0 => return Err(e),
                 Err(_) => break,
             }
             done += 1;
+            match next(flags) {
+                Some(then) => flags = then,
+                None => break,
+            }
         }
         Ok(done)
     })
 }
 
 pub fn sendmmsg(c: &Caller, fd: usize, vec: usize, count: usize, flags: usize) -> SysResult {
-    many(c, fd, vec, count, flags, send_one)
+    many(c, fd, vec, count, flags, send_one, Some)
 }
 
-pub fn recvmmsg(c: &Caller, fd: usize, vec: usize, count: usize, flags: usize) -> SysResult {
-    // After the first message the rest are taken only if they are there.
-    many(c, fd, vec, count, flags, recv_one)
+/// `recvmmsg`: waits for each message, or with `MSG_WAITFORONE` for the
+/// first. `timeout` is looked at when a message has come and not while
+/// one is waited for, as on Linux, which documents it as a bug; what is
+/// left of it is written back.
+pub fn recvmmsg(
+    c: &Caller,
+    fd: usize,
+    vec: usize,
+    count: usize,
+    flags: usize,
+    timeout: usize,
+) -> SysResult {
+    let end = if timeout == 0 {
+        None
+    } else {
+        let raw = uaccess::read::<16>(timeout)?;
+        let (sec, nsec) = (uaccess::get_u64(&raw, 0), uaccess::get_u64(&raw, 8));
+        if sec > i64::MAX as u64 || nsec >= 1_000_000_000 {
+            return Err(Errno::EINVAL);
+        }
+        let ns = sec.saturating_mul(1_000_000_000).saturating_add(nsec);
+        Some(now_ns().saturating_add(ns))
+    };
+    let got = many(c, fd, vec, count, flags, recv_one, |flags| {
+        if end.is_some_and(|end| now_ns() >= end) {
+            None
+        } else if flags & MSG_WAITFORONE != 0 {
+            Some(flags | MSG_DONTWAIT)
+        } else {
+            Some(flags)
+        }
+    })?;
+    if let Some(end) = end {
+        let left = end.saturating_sub(now_ns());
+        let mut raw = [0u8; 16];
+        uaccess::put_u64(&mut raw, 0, left / 1_000_000_000);
+        uaccess::put_u64(&mut raw, 8, left % 1_000_000_000);
+        uaccess::write(timeout, &raw)?;
+    }
+    Ok(got)
 }
 
 /// Writes a netlink address: the kernel's is port 0.
@@ -739,318 +958,6 @@ pub fn shutdown(c: &Caller, fd: usize, how: usize) -> SysResult {
             Proto::Tcp(t) => t.shutdown(read, write)?,
             Proto::Udp(u) => u.shutdown(read),
         }
-        Ok(0)
-    })
-}
-
-const SOL_SOCKET: usize = 1;
-const SOL_NETLINK: usize = 270;
-const IPPROTO_IP: usize = 0;
-const IPPROTO_TCP: usize = 6;
-const IPPROTO_IPV6: usize = 41;
-const IPV6_V6ONLY: usize = 26;
-
-const SO_REUSEADDR: usize = 2;
-const SO_TYPE: usize = 3;
-const SO_ERROR: usize = 4;
-const SO_BROADCAST: usize = 6;
-const SO_SNDBUF: usize = 7;
-const SO_RCVBUF: usize = 8;
-const SO_KEEPALIVE: usize = 9;
-const SO_LINGER: usize = 13;
-const SO_REUSEPORT: usize = 15;
-const SO_PEERCRED: usize = 17;
-const SO_RCVTIMEO: usize = 20;
-const SO_SNDTIMEO: usize = 21;
-const SO_ACCEPTCONN: usize = 30;
-const SO_PROTOCOL: usize = 38;
-const SO_DOMAIN: usize = 39;
-
-const TCP_NODELAY: usize = 1;
-const TCP_MAXSEG: usize = 2;
-const TCP_CORK: usize = 3;
-const TCP_KEEPIDLE: usize = 4;
-const TCP_KEEPINTVL: usize = 5;
-const TCP_KEEPCNT: usize = 6;
-const TCP_INFO: usize = 11;
-
-fn read_timeval(addr: usize, len: usize) -> Result<u64, Errno> {
-    if len < 16 {
-        return Err(Errno::EINVAL);
-    }
-    let raw = uaccess::read::<16>(addr)?;
-    let (sec, usec) = (uaccess::get_u64(&raw, 0), uaccess::get_u64(&raw, 8));
-    if sec > i64::MAX as u64 / 2_000_000_000 || usec >= 1_000_000 {
-        return Err(Errno::EDOM);
-    }
-    Ok(sec * 1_000_000_000 + usec * 1000)
-}
-
-pub fn setsockopt(
-    c: &Caller,
-    fd: usize,
-    level: usize,
-    name: usize,
-    value: usize,
-    len: usize,
-) -> SysResult {
-    with_socket(c, fd, |_, sock| {
-        let s = match sock {
-            Sock::Inet(s) => s,
-            Sock::Netlink(_) => {
-                // Buffer sizes and the options of netlink itself
-                // (memberships, extended acknowledgements, strict checks)
-                // change nothing in what is answered.
-                return match level {
-                    SOL_SOCKET | SOL_NETLINK => Ok(0),
-                    _ => Err(Errno::ENOPROTOOPT),
-                };
-            }
-            Sock::Unix(u) => {
-                match (level, name) {
-                    (SOL_SOCKET, SO_RCVTIMEO) => {
-                        u.rcv_timeout
-                            .store(read_timeval(value, len)?, Ordering::Relaxed);
-                    }
-                    (SOL_SOCKET, SO_SNDTIMEO) => {
-                        u.snd_timeout
-                            .store(read_timeval(value, len)?, Ordering::Relaxed);
-                    }
-                    // The sizes are the kernel's own; credentials are
-                    // never passed, so asking for them changes nothing.
-                    (SOL_SOCKET, _) => {}
-                    _ => return Err(Errno::ENOPROTOOPT),
-                }
-                return Ok(0);
-            }
-        };
-        let int = || -> Result<i32, Errno> {
-            if len < 4 {
-                return Err(Errno::EINVAL);
-            }
-            Ok(uaccess::read_u32(value)? as i32)
-        };
-        match (level, name, &s.proto) {
-            (SOL_SOCKET, SO_RCVTIMEO, _) => {
-                s.rcv_timeout
-                    .store(read_timeval(value, len)?, Ordering::Relaxed);
-            }
-            (SOL_SOCKET, SO_SNDTIMEO, _) => {
-                s.snd_timeout
-                    .store(read_timeval(value, len)?, Ordering::Relaxed);
-            }
-            (SOL_SOCKET, SO_REUSEADDR | SO_REUSEPORT, Proto::Tcp(t)) => {
-                let on = int()? != 0;
-                t.set_options(|o| o.reuse = on);
-            }
-            (SOL_SOCKET, SO_REUSEADDR | SO_REUSEPORT, Proto::Udp(u)) => u.set_reuse(int()? != 0),
-            (SOL_SOCKET, SO_KEEPALIVE, Proto::Tcp(t)) => {
-                let on = int()? != 0;
-                t.set_options(|o| o.keepalive = on);
-            }
-            (SOL_SOCKET, SO_SNDBUF, Proto::Tcp(t)) => {
-                let n = int()?.max(0) as usize;
-                t.set_options(|o| o.snd_buf = n);
-            }
-            (SOL_SOCKET, SO_RCVBUF, Proto::Tcp(t)) => {
-                let n = int()?.max(0) as usize;
-                t.set_options(|o| o.rcv_buf = n);
-            }
-            (SOL_SOCKET, SO_RCVBUF, Proto::Udp(u)) => u.set_rcv_buf(int()?.max(0) as usize),
-            (SOL_SOCKET, SO_LINGER, Proto::Tcp(t)) => {
-                if len < 8 {
-                    return Err(Errno::EINVAL);
-                }
-                let raw = uaccess::read::<8>(value)?;
-                let on = uaccess::get_u32(&raw, 0) != 0;
-                let secs = uaccess::get_u32(&raw, 4);
-                t.set_options(|o| o.linger = on.then_some(secs));
-            }
-            // Accepted: what they ask for is how this kernel behaves, or
-            // changes nothing an application in a VM can observe.
-            (SOL_SOCKET, SO_BROADCAST | SO_KEEPALIVE | SO_SNDBUF | SO_LINGER, _) => {
-                int().or_else(|e| if name == SO_LINGER { Ok(0) } else { Err(e) })?;
-            }
-            (IPPROTO_TCP, TCP_NODELAY, Proto::Tcp(t)) => {
-                let on = int()? != 0;
-                t.set_options(|o| o.nodelay = on);
-            }
-            (IPPROTO_TCP, TCP_CORK, Proto::Tcp(t)) => {
-                // Corked is what a socket is without TCP_NODELAY.
-                let on = int()? != 0;
-                if on {
-                    t.set_options(|o| o.nodelay = false);
-                }
-            }
-            (IPPROTO_TCP, TCP_KEEPIDLE, Proto::Tcp(t)) => {
-                let n = int()?;
-                if !(1..=32767).contains(&n) {
-                    return Err(Errno::EINVAL);
-                }
-                t.set_options(|o| o.keep_idle = n as u64);
-            }
-            (IPPROTO_TCP, TCP_KEEPINTVL, Proto::Tcp(t)) => {
-                let n = int()?;
-                if !(1..=32767).contains(&n) {
-                    return Err(Errno::EINVAL);
-                }
-                t.set_options(|o| o.keep_interval = n as u64);
-            }
-            (IPPROTO_TCP, TCP_KEEPCNT, Proto::Tcp(t)) => {
-                let n = int()?;
-                if !(1..=127).contains(&n) {
-                    return Err(Errno::EINVAL);
-                }
-                t.set_options(|o| o.keep_count = n as u32);
-            }
-            (IPPROTO_IPV6, IPV6_V6ONLY, _) if s.v6 => {
-                s.v6only.store(int()? != 0, Ordering::Relaxed);
-            }
-            (IPPROTO_TCP, _, Proto::Tcp(_)) | (IPPROTO_IP | IPPROTO_IPV6, _, _) => {}
-            _ => return Err(Errno::ENOPROTOOPT),
-        }
-        Ok(0)
-    })
-}
-
-pub fn getsockopt(
-    c: &Caller,
-    fd: usize,
-    level: usize,
-    name: usize,
-    value: usize,
-    len_ptr: usize,
-) -> SysResult {
-    with_socket(c, fd, |_, sock| {
-        let s = match sock {
-            Sock::Inet(s) => s,
-            Sock::Netlink(_) => {
-                let value_of = match (level, name) {
-                    (SOL_SOCKET, SO_TYPE) => SOCK_RAW as i32,
-                    (SOL_SOCKET, SO_DOMAIN) => i32::from(AF_NETLINK),
-                    (SOL_SOCKET, SO_PROTOCOL | SO_ERROR | SO_ACCEPTCONN) => 0,
-                    (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => 212_992,
-                    _ => return Err(Errno::ENOPROTOOPT),
-                };
-                let room = uaccess::read_u32(len_ptr)? as usize;
-                uaccess::write(value, &value_of.to_le_bytes()[..4.min(room)])?;
-                uaccess::write_u32(len_ptr, 4)?;
-                return Ok(0);
-            }
-            Sock::Unix(u) => {
-                let room = uaccess::read_u32(len_ptr)? as usize;
-                let mut out = [0u8; 16];
-                let mut len = 4;
-                let mut int = |v: i32| out[..4].copy_from_slice(&v.to_le_bytes());
-                match (level, name) {
-                    (SOL_SOCKET, SO_TYPE) => int(match u.kind {
-                        Kind::Stream => SOCK_STREAM,
-                        Kind::Dgram => SOCK_DGRAM,
-                        Kind::SeqPacket => SOCK_SEQPACKET,
-                    } as i32),
-                    (SOL_SOCKET, SO_DOMAIN) => int(i32::from(AF_UNIX)),
-                    (SOL_SOCKET, SO_ACCEPTCONN) => int(i32::from(u.is_listening())),
-                    (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => int(212_992),
-                    (SOL_SOCKET, SO_PEERCRED) => {
-                        // One user and, without `fork`, one process: the
-                        // peer is this one.
-                        if u.kind != Kind::Dgram {
-                            u.remote()?;
-                        }
-                        out[..4].copy_from_slice(&c.process.pid.to_le_bytes());
-                        len = 12;
-                    }
-                    (SOL_SOCKET, SO_RCVTIMEO | SO_SNDTIMEO) => {
-                        let ns = if name == SO_RCVTIMEO {
-                            &u.rcv_timeout
-                        } else {
-                            &u.snd_timeout
-                        }
-                        .load(Ordering::Relaxed);
-                        out[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
-                        out[8..].copy_from_slice(&(ns % 1_000_000_000 / 1000).to_le_bytes());
-                        len = 16;
-                    }
-                    (SOL_SOCKET, _) => int(0),
-                    _ => return Err(Errno::ENOPROTOOPT),
-                }
-                let len = len.min(room);
-                uaccess::write(value, &out[..len])?;
-                uaccess::write_u32(len_ptr, len as u32)?;
-                return Ok(0);
-            }
-        };
-        let room = uaccess::read_u32(len_ptr)? as usize;
-        let mut out = [0u8; 16];
-        let mut len = 4;
-        let mut int = |v: i32| out[..4].copy_from_slice(&v.to_le_bytes());
-        let opts = s.tcp().map(|t| t.options());
-        match (level, name) {
-            (SOL_SOCKET, SO_TYPE) => int(match &s.proto {
-                Proto::Tcp(_) => SOCK_STREAM as i32,
-                Proto::Udp(_) => SOCK_DGRAM as i32,
-            }),
-            (SOL_SOCKET, SO_DOMAIN) => int(i32::from(if s.v6 { AF_INET6 } else { AF_INET })),
-            (SOL_SOCKET, SO_PROTOCOL) => int(match &s.proto {
-                Proto::Tcp(_) => 6,
-                Proto::Udp(_) => 17,
-            }),
-            (SOL_SOCKET, SO_ERROR) => {
-                int(s.tcp().and_then(|t| t.take_error()).map_or(0, |e| e.0));
-            }
-            (SOL_SOCKET, SO_ACCEPTCONN) => {
-                int(i32::from(s.tcp().is_some_and(|t| t.is_listening())))
-            }
-            (SOL_SOCKET, SO_REUSEADDR | SO_REUSEPORT) => int(i32::from(match &s.proto {
-                Proto::Tcp(_) => opts.is_some_and(|o| o.reuse),
-                Proto::Udp(u) => u.reuse(),
-            })),
-            (SOL_SOCKET, SO_KEEPALIVE) => int(i32::from(opts.is_some_and(|o| o.keepalive))),
-            (SOL_SOCKET, SO_SNDBUF) => int(opts.map_or(212_992, |o| o.snd_buf as i32)),
-            (SOL_SOCKET, SO_RCVBUF) => int(match &s.proto {
-                Proto::Tcp(t) => t.options().rcv_buf as i32,
-                Proto::Udp(u) => u.rcv_buf() as i32,
-            }),
-            (SOL_SOCKET, SO_BROADCAST) => int(0),
-            (SOL_SOCKET, SO_LINGER) => {
-                let linger = opts.and_then(|o| o.linger);
-                out[..4].copy_from_slice(&u32::from(linger.is_some()).to_le_bytes());
-                out[4..8].copy_from_slice(&linger.unwrap_or(0).to_le_bytes());
-                len = 8;
-            }
-            (SOL_SOCKET, SO_RCVTIMEO | SO_SNDTIMEO) => {
-                let ns = if name == SO_RCVTIMEO {
-                    &s.rcv_timeout
-                } else {
-                    &s.snd_timeout
-                }
-                .load(Ordering::Relaxed);
-                out[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
-                out[8..].copy_from_slice(&(ns % 1_000_000_000 / 1000).to_le_bytes());
-                len = 16;
-            }
-            (IPPROTO_TCP, TCP_NODELAY) => int(i32::from(opts.ok_or(Errno::ENOPROTOOPT)?.nodelay)),
-            (IPPROTO_TCP, TCP_MAXSEG) => int(s.tcp().ok_or(Errno::ENOPROTOOPT)?.mss() as i32),
-            (IPPROTO_TCP, TCP_KEEPIDLE) => int(opts.ok_or(Errno::ENOPROTOOPT)?.keep_idle as i32),
-            (IPPROTO_TCP, TCP_KEEPINTVL) => {
-                int(opts.ok_or(Errno::ENOPROTOOPT)?.keep_interval as i32)
-            }
-            (IPPROTO_TCP, TCP_KEEPCNT) => int(opts.ok_or(Errno::ENOPROTOOPT)?.keep_count as i32),
-            (IPPROTO_TCP, TCP_INFO) => {
-                let info = s.tcp().ok_or(Errno::ENOPROTOOPT)?.info().encode();
-                let len = info.len().min(room);
-                uaccess::write(value, &info[..len])?;
-                uaccess::write_u32(len_ptr, len as u32)?;
-                return Ok(0);
-            }
-            (IPPROTO_TCP, _) if s.tcp().is_some() => int(0),
-            (IPPROTO_IPV6, IPV6_V6ONLY) => int(i32::from(s.v6only.load(Ordering::Relaxed))),
-            (IPPROTO_IP | IPPROTO_IPV6, _) => int(0),
-            _ => return Err(Errno::ENOPROTOOPT),
-        }
-        let len = len.min(room);
-        uaccess::write(value, &out[..len])?;
-        uaccess::write_u32(len_ptr, len as u32)?;
         Ok(0)
     })
 }
